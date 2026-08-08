@@ -1,0 +1,9 @@
+[package]
+name = "android"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+# Loaded by the JVM via JNI. No JNI code yet — this just sets up the
+# crate-type correctly from the start (Milestone 0 requirement).
+crate-type = ["cdylib"]
