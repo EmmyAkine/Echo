@@ -33,7 +33,9 @@ async fn listen() {
     let (stream, peer) = listener.accept().await.expect("accept failed");
     tracing::info!(%peer, "accepted one connection");
 
-    let mut conn = Connection::from_stream(stream).await.expect("spawning Connection failed");
+    let mut conn = Connection::from_stream(stream)
+        .await
+        .expect("spawning Connection failed");
     tracing::info!(state = ?conn.state().await, "connection ready");
 
     // Manual send-on-receive logic. The event layer (Milestone 3) replaces
@@ -53,7 +55,12 @@ async fn listen() {
                 }
             }
             Packet::Pong => tracing::info!("received Pong"),
-            Packet::DeviceInfo { device_id, name, platform, .. } => {
+            Packet::DeviceInfo {
+                device_id,
+                name,
+                platform,
+                ..
+            } => {
                 tracing::info!(%device_id, %name, ?platform, "received DeviceInfo");
             }
             Packet::Error { message } => tracing::warn!(%message, "received Error packet"),
@@ -72,7 +79,9 @@ async fn connect() {
     let stream = tokio::net::TcpStream::connect(TCP_ADDR)
         .await
         .expect("connect failed");
-    let mut conn = Connection::from_stream(stream).await.expect("spawning Connection failed");
+    let mut conn = Connection::from_stream(stream)
+        .await
+        .expect("spawning Connection failed");
     tracing::info!(state = ?conn.state().await, "connection ready");
 
     tracing::info!("sending Hello then Ping");
@@ -91,7 +100,12 @@ async fn connect() {
             }
             Packet::Hello => tracing::info!("received Hello"),
             Packet::Ping => tracing::info!("received Ping"),
-            Packet::DeviceInfo { device_id, name, platform, .. } => {
+            Packet::DeviceInfo {
+                device_id,
+                name,
+                platform,
+                ..
+            } => {
                 tracing::info!(%device_id, %name, ?platform, "received DeviceInfo");
             }
             Packet::Error { message } => tracing::warn!(%message, "received Error packet"),

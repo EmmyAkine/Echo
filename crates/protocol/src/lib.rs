@@ -97,7 +97,10 @@ impl std::fmt::Display for FrameError {
                 "frame declares {declared} bytes, exceeding MAX_FRAME_SIZE ({MAX_FRAME_SIZE})"
             ),
             FrameError::BadProtocolVersion { got, expected } => {
-                write!(f, "unsupported protocol version {got} (this build speaks {expected})")
+                write!(
+                    f,
+                    "unsupported protocol version {got} (this build speaks {expected})"
+                )
             }
             FrameError::UnknownPacketType(t) => {
                 write!(f, "unknown packet type byte 0x{t:02x}")
@@ -365,12 +368,16 @@ mod tests {
     fn frame_layout_is_length_version_type_payload() {
         let bytes = encode_frame(&Packet::Ping);
         let declared = u32::from_le_bytes(bytes[..4].try_into().unwrap());
-        assert_eq!(declared as usize, bytes.len() - 4, "length covers version+type+payload");
+        assert_eq!(
+            declared as usize,
+            bytes.len() - 4,
+            "length covers version+type+payload"
+        );
         assert_eq!(bytes[4], PROTOCOL_VERSION);
         assert_eq!(bytes[5], Packet::TYPE_PING);
     }
 
-#[test]
+    #[test]
     fn rejects_frame_declaring_more_than_max_frame_size() {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&(MAX_FRAME_SIZE + 1).to_le_bytes());
@@ -392,13 +399,19 @@ mod tests {
         // Head truncated: not even the 4-byte length field is present.
         assert!(matches!(
             decode_frame(&[0x00, 0x01]),
-            Err(FrameError::Truncated { expected: 4, got: 2 })
+            Err(FrameError::Truncated {
+                expected: 4,
+                got: 2
+            })
         ));
 
         // Tail truncated: the length field claims more bytes than are present.
         let encoded = encode_frame(&Packet::Ping);
         let cut = &encoded[..encoded.len() - 2];
-        assert!(matches!(decode_frame(cut), Err(FrameError::Truncated { .. })));
+        assert!(matches!(
+            decode_frame(cut),
+            Err(FrameError::Truncated { .. })
+        ));
     }
 
     #[test]
