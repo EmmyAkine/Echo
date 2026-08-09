@@ -15,7 +15,10 @@ pub async fn broadcast_discovery(
     socket: &tokio::net::UdpSocket,
     broadcast_addr: SocketAddr,
 ) -> std::io::Result<()> {
-    socket.send_to(DISCOVERY_MAGIC, broadcast_addr).await.map(|_| ())
+    socket
+        .send_to(DISCOVERY_MAGIC, broadcast_addr)
+        .await
+        .map(|_| ())
 }
 
 /// Wait for the next discovery request and return the requester's address.

@@ -2,15 +2,9 @@ mod identity;
 
 use identity::FileIdentityStore;
 use protocol::{Capabilities, Packet, Platform, PROTOCOL_VERSION};
-use std::{
-    net::SocketAddr,
-    path::PathBuf,
-    time::Duration,
-};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use tracing_subscriber::EnvFilter;
-use transport::{
-    discovery, Connection, Event, IdentityStore, DISCOVERY_PORT, TCP_PORT,
-};
+use transport::{discovery, Connection, Event, IdentityStore, DISCOVERY_PORT, TCP_PORT};
 
 /// Loopback address the desktop binds and dials for Milestone 2.
 const TCP_ADDR: &str = "127.0.0.1:7420";
@@ -180,34 +174,32 @@ async fn discover() {
         }
 
         match tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf)).await {
-            Ok(Ok((n, peer))) => {
-                match protocol::decode_frame(&buf[..n]) {
-                    Ok(Packet::DeviceInfo {
-                        device_id,
-                        name,
-                        platform,
-                        protocol_version,
-                        tcp_port,
-                        capabilities,
-                    }) => {
-                        tracing::info!(
-                            %peer,
-                            %device_id,
-                            %name,
-                            ?platform,
-                            %protocol_version,
-                            %tcp_port,
-                            ?capabilities,
-                            "discovered device — stopping discovery"
-                        );
-                        break;
-                    }
-                    Ok(other) => {
-                        tracing::debug!(%peer, packet = ?other, "ignoring non-DeviceInfo reply");
-                    }
-                    Err(e) => tracing::debug!(%peer, error = %e, "ignoring unframed datagram"),
+            Ok(Ok((n, peer))) => match protocol::decode_frame(&buf[..n]) {
+                Ok(Packet::DeviceInfo {
+                    device_id,
+                    name,
+                    platform,
+                    protocol_version,
+                    tcp_port,
+                    capabilities,
+                }) => {
+                    tracing::info!(
+                        %peer,
+                        %device_id,
+                        %name,
+                        ?platform,
+                        %protocol_version,
+                        %tcp_port,
+                        ?capabilities,
+                        "discovered device — stopping discovery"
+                    );
+                    break;
                 }
-            }
+                Ok(other) => {
+                    tracing::debug!(%peer, packet = ?other, "ignoring non-DeviceInfo reply");
+                }
+                Err(e) => tracing::debug!(%peer, error = %e, "ignoring unframed datagram"),
+            },
             Ok(Err(e)) => tracing::warn!(error = %e, "discovery recv failed"),
             Err(_elapsed) => {} // no reply in time; broadcast again
         }
