@@ -23,6 +23,12 @@ struct PeerInfo {
 /// Owns the full connect lifecycle and reports transitions as events.
 pub struct ConnectionManager;
 
+impl Default for ConnectionManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ConnectionManager {
     /// Create an empty manager. State lives across a single `run` call.
     pub fn new() -> Self {
@@ -35,8 +41,12 @@ impl ConnectionManager {
     /// connected with a 5s heartbeat until a clean `Goodbye` disconnect ends
     /// the loop (timeout-driven reconnection lands in Milestone 7).
     pub async fn run(&mut self, event_tx: broadcast::Sender<Event>) {
-        self.transition(&event_tx, ConnectionState::Idle, ConnectionState::Discovering)
-            .await;
+        self.transition(
+            &event_tx,
+            ConnectionState::Idle,
+            ConnectionState::Discovering,
+        )
+        .await;
 
         let socket = match UdpSocket::bind(("0.0.0.0", 0)).await {
             Ok(s) => s,
@@ -58,8 +68,12 @@ impl ConnectionManager {
             }
         };
 
-        self.transition(&event_tx, ConnectionState::Discovering, ConnectionState::Connecting)
-            .await;
+        self.transition(
+            &event_tx,
+            ConnectionState::Discovering,
+            ConnectionState::Connecting,
+        )
+        .await;
 
         let conn = match self.connect(requester, info).await {
             Some(conn) => conn,
@@ -69,8 +83,12 @@ impl ConnectionManager {
             }
         };
 
-        self.transition(&event_tx, ConnectionState::Connecting, ConnectionState::Connected)
-            .await;
+        self.transition(
+            &event_tx,
+            ConnectionState::Connecting,
+            ConnectionState::Connected,
+        )
+        .await;
 
         self.run_connected(&event_tx, conn).await;
     }
@@ -107,7 +125,14 @@ impl ConnectionManager {
                             ?capabilities,
                             "discovered device"
                         );
-                        return Some((from, PeerInfo { device_id, name, tcp_port }));
+                        return Some((
+                            from,
+                            PeerInfo {
+                                device_id,
+                                name,
+                                tcp_port,
+                            },
+                        ));
                     }
                 }
                 Ok(Err(e)) => tracing::warn!(error = %e, "discovery recv failed"),
