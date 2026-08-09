@@ -12,6 +12,14 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{broadcast, mpsc, RwLock};
 use uuid::Uuid;
 
+pub mod discovery;
+
+/// TCP port used for Echo connections (advertised in `DeviceInfo`).
+pub const TCP_PORT: u16 = 7420;
+
+/// UDP port used for discovery broadcasts and replies.
+pub const DISCOVERY_PORT: u16 = 7421;
+
 /// Observable state of a [`Connection`].
 ///
 /// `Discovering` and `Reconnecting` join in later milestones; adding unused

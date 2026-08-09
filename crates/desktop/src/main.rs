@@ -1,10 +1,16 @@
 mod identity;
 
 use identity::FileIdentityStore;
-use protocol::Packet;
-use std::path::PathBuf;
+use protocol::{Capabilities, Packet, Platform, PROTOCOL_VERSION};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    time::Duration,
+};
 use tracing_subscriber::EnvFilter;
-use transport::{Connection, Event, IdentityStore};
+use transport::{
+    discovery, Connection, Event, IdentityStore, DISCOVERY_PORT, TCP_PORT,
+};
 
 /// Loopback address the desktop binds and dials for Milestone 2.
 const TCP_ADDR: &str = "127.0.0.1:7420";
@@ -27,8 +33,10 @@ async fn main() {
     match args.get(1).map(String::as_str) {
         Some("--listen") => listen().await,
         Some("--connect") => connect().await,
+        Some("--discover") => discover().await,
+        Some("--simulate-phone") => simulate_phone(&identity).await,
         _ => {
-            eprintln!("usage: desktop --listen | --connect");
+            eprintln!("usage: desktop --listen | --connect | --discover | --simulate-phone");
             std::process::exit(2);
         }
     }
@@ -146,5 +154,94 @@ async fn wait_for_ctrl_c() {
     match tokio::signal::ctrl_c().await {
         Ok(()) => tracing::info!("Ctrl-C received; exiting cleanly"),
         Err(e) => tracing::warn!(error = %e, "failed to wait for Ctrl-C"),
+    }
+}
+
+/// Broadcast discovery requests every 2s until a `DeviceInfo` reply arrives,
+/// then log it and stop broadcasting (Milestone 5).
+async fn discover() {
+    let socket = tokio::net::UdpSocket::bind(("0.0.0.0", 0))
+        .await
+        .expect("failed to bind discovery socket");
+    socket
+        .set_broadcast(true)
+        .expect("failed to enable broadcast");
+
+    let broadcast_addr: SocketAddr = format!("255.255.255.255:{DISCOVERY_PORT}")
+        .parse()
+        .expect("valid broadcast address");
+
+    let mut buf = vec![0u8; 2048];
+    tracing::info!("broadcasting discovery requests every 2s");
+
+    loop {
+        if let Err(e) = discovery::broadcast_discovery(&socket, broadcast_addr).await {
+            tracing::warn!(error = %e, "discovery broadcast failed");
+        }
+
+        match tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf)).await {
+            Ok(Ok((n, peer))) => {
+                match protocol::decode_frame(&buf[..n]) {
+                    Ok(Packet::DeviceInfo {
+                        device_id,
+                        name,
+                        platform,
+                        protocol_version,
+                        tcp_port,
+                        capabilities,
+                    }) => {
+                        tracing::info!(
+                            %peer,
+                            %device_id,
+                            %name,
+                            ?platform,
+                            %protocol_version,
+                            %tcp_port,
+                            ?capabilities,
+                            "discovered device — stopping discovery"
+                        );
+                        break;
+                    }
+                    Ok(other) => {
+                        tracing::debug!(%peer, packet = ?other, "ignoring non-DeviceInfo reply");
+                    }
+                    Err(e) => tracing::debug!(%peer, error = %e, "ignoring unframed datagram"),
+                }
+            }
+            Ok(Err(e)) => tracing::warn!(error = %e, "discovery recv failed"),
+            Err(_elapsed) => {} // no reply in time; broadcast again
+        }
+    }
+
+    tracing::info!("discovery complete; press Ctrl-C to exit");
+    wait_for_ctrl_c().await;
+}
+
+/// Stand-in for a phone: answers discovery requests over UDP with a framed
+/// `DeviceInfo` packet (Milestone 5). TCP handling arrives in Milestone 6.
+async fn simulate_phone(identity: &dyn IdentityStore) {
+    let socket = tokio::net::UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT))
+        .await
+        .expect("failed to bind discovery port");
+    tracing::info!("simulated phone listening for discovery on udp port {DISCOVERY_PORT}");
+
+    loop {
+        let requester = discovery::listen_for_discovery(&socket)
+            .await
+            .expect("listen_for_discovery failed");
+        tracing::info!(%requester, "received discovery request");
+
+        let device_info = Packet::DeviceInfo {
+            device_id: identity.get_or_create_device_id(),
+            name: "Simulated Phone".to_string(),
+            platform: Platform::Android,
+            protocol_version: PROTOCOL_VERSION,
+            tcp_port: TCP_PORT,
+            capabilities: Capabilities::CLIPBOARD | Capabilities::NOTIFICATIONS,
+        };
+        match discovery::send_device_info(&socket, requester, &device_info).await {
+            Ok(()) => tracing::info!("sent DeviceInfo reply"),
+            Err(e) => tracing::warn!(error = %e, "failed to send DeviceInfo reply"),
+        }
     }
 }
