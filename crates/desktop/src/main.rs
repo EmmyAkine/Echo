@@ -60,7 +60,9 @@ async fn listen() {
             }) => {
                 tracing::info!(%device_id, %name, ?platform, ?capabilities, "received DeviceInfo");
             }
-            Ok(Event::ErrorReceived { message }) => tracing::warn!(%message, "received Error event"),
+            Ok(Event::ErrorReceived { message }) => {
+                tracing::warn!(%message, "received Error event")
+            }
             Ok(Event::Disconnected { reason }) => {
                 tracing::info!(%reason, "disconnected; closing");
                 break;
@@ -109,7 +111,9 @@ async fn connect() {
             }) => {
                 tracing::info!(%device_id, %name, ?platform, ?capabilities, "received DeviceInfo");
             }
-            Ok(Event::ErrorReceived { message }) => tracing::warn!(%message, "received Error event"),
+            Ok(Event::ErrorReceived { message }) => {
+                tracing::warn!(%message, "received Error event")
+            }
             Ok(Event::Disconnected { reason }) => {
                 tracing::info!(%reason, "disconnected");
                 break;

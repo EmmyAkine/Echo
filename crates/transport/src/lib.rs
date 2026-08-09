@@ -34,8 +34,12 @@ pub enum Event {
     ///
     /// `device_id` becomes meaningful once a `DeviceInfo` has been seen;
     /// before the Milestone 6 handshake it is a placeholder (`Uuid::nil()`).
-    Connected { device_id: Uuid },
-    Disconnected { reason: String },
+    Connected {
+        device_id: Uuid,
+    },
+    Disconnected {
+        reason: String,
+    },
     PingReceived,
     PongReceived,
     DeviceInfoReceived {
@@ -44,7 +48,9 @@ pub enum Event {
         platform: protocol::Platform,
         capabilities: protocol::Capabilities,
     },
-    ErrorReceived { message: String },
+    ErrorReceived {
+        message: String,
+    },
 }
 
 /// Reason recorded when a clean `Goodbye` closes a connection. Used later to
