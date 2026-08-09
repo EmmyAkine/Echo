@@ -79,6 +79,10 @@ fn log_event(event: &Event) {
             capabilities,
         } => tracing::info!(%device_id, %name, ?platform, ?capabilities, "device info received"),
         Event::ErrorReceived { message } => tracing::warn!(%message, "error event"),
+        Event::ReconnectAttempt {
+            attempt,
+            next_delay,
+        } => tracing::info!(attempt, next_delay = ?next_delay, "reconnect attempt scheduled"),
     }
 }
 
@@ -177,9 +181,9 @@ async fn handle_phone_connection(
                     let _ = conn.send(Packet::Pong);
                 }
                 Ok(Event::PongReceived) => tracing::info!("received Pong"),
-                // StateChanged is emitted only by the manager's own event
-                // channel, never by a connection's read loop.
-                Ok(Event::StateChanged { .. }) => {}
+                // StateChanged/ReconnectAttempt are emitted only by the
+                // manager's own event channel, never by a connection's loop.
+                Ok(Event::StateChanged { .. }) | Ok(Event::ReconnectAttempt { .. }) => {}
                 Ok(Event::DeviceInfoReceived { device_id, name, .. }) => {
                     tracing::info!(%device_id, %name, "received DeviceInfo");
                 }

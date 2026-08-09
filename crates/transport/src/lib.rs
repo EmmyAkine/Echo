@@ -22,15 +22,13 @@ pub const TCP_PORT: u16 = 7420;
 pub const DISCOVERY_PORT: u16 = 7421;
 
 /// Observable state of a [`Connection`].
-///
-/// `Reconnecting` joins in Milestone 7; adding unused states invites
-/// unused-transition bugs, so it is deliberately absent until needed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
     Idle,
     Discovering,
     Connecting,
     Connected,
+    Reconnecting,
     Disconnected(String),
 }
 
@@ -65,6 +63,11 @@ pub enum Event {
     StateChanged {
         from: ConnectionState,
         to: ConnectionState,
+    },
+    /// Scheduled before each backoff wait in the reconnection loop.
+    ReconnectAttempt {
+        attempt: u32,
+        next_delay: std::time::Duration,
     },
 }
 
@@ -103,7 +106,12 @@ impl Connection {
             state.clone(),
             peer_device_id.clone(),
         ));
-        tokio::spawn(write_loop(write_half, outgoing_rx, state.clone()));
+        tokio::spawn(write_loop(
+            write_half,
+            outgoing_rx,
+            state.clone(),
+            event_tx.clone(),
+        ));
         set_state(&state, ConnectionState::Connected).await;
 
         Ok(Connection {
@@ -242,12 +250,17 @@ async fn write_loop(
     mut write_half: OwnedWriteHalf,
     mut outgoing: mpsc::UnboundedReceiver<Packet>,
     state: Arc<RwLock<ConnectionState>>,
+    event_tx: broadcast::Sender<Event>,
 ) {
     while let Some(packet) = outgoing.recv().await {
         let frame = protocol::encode_frame(&packet);
         if let Err(e) = write_half.write_all(&frame).await {
             tracing::warn!(error = %e, "write loop failed");
-            set_state(&state, ConnectionState::Disconnected(e.to_string())).await;
+            let reason = e.to_string();
+            set_state(&state, ConnectionState::Disconnected(reason.clone())).await;
+            // Surface the socket error as an "unexpectedly dead" signal so a
+            // connection manager can trigger reconnection (Milestone 7).
+            let _ = event_tx.send(Event::Disconnected { reason });
             break;
         }
     }
