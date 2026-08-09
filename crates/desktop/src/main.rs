@@ -2,12 +2,13 @@ mod identity;
 
 use identity::FileIdentityStore;
 use protocol::{Capabilities, Packet, Platform, PROTOCOL_VERSION};
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::path::PathBuf;
+use tokio::io::AsyncBufReadExt;
 use tracing_subscriber::EnvFilter;
-use transport::{discovery, Connection, Event, IdentityStore, DISCOVERY_PORT, TCP_PORT};
-
-/// Loopback address the desktop binds and dials for Milestone 2.
-const TCP_ADDR: &str = "127.0.0.1:7420";
+use transport::{
+    discovery, manager::ConnectionManager, Connection, Event, IdentityStore, DISCOVERY_PORT,
+    TCP_PORT,
+};
 
 #[tokio::main]
 async fn main() {
@@ -23,217 +24,184 @@ async fn main() {
     let device_id = identity.get_or_create_device_id();
     tracing::info!(%device_id, "device id loaded");
 
-    let args: Vec<String> = std::env::args().collect();
-    match args.get(1).map(String::as_str) {
-        Some("--listen") => listen().await,
-        Some("--connect") => connect().await,
-        Some("--discover") => discover().await,
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
         Some("--simulate-phone") => simulate_phone(&identity).await,
-        _ => {
-            eprintln!("usage: desktop --listen | --connect | --discover | --simulate-phone");
-            std::process::exit(2);
+        Some("--help") | Some("-h") => {
+            println!("usage: desktop [--simulate-phone]");
+            println!("  default: unified lifecycle mode (discover -> connect -> heartbeat)");
         }
+        // Unified lifecycle mode (Milestone 6): anything else drives the
+        // ConnectionManager through discovery, connect, heartbeat, and the
+        // clean-disconnect path.
+        _ => run_manager().await,
     }
 }
 
-async fn listen() {
-    let listener = tokio::net::TcpListener::bind(TCP_ADDR)
-        .await
-        .unwrap_or_else(|e| panic!("failed to bind {TCP_ADDR}: {e}"));
-    tracing::info!(addr = TCP_ADDR, "listening");
+/// Unified desktop mode: drive the [`ConnectionManager`], log every event it
+/// emits, and finish when the lifecycle reaches a terminal state.
+async fn run_manager() {
+    let (event_tx, _) = tokio::sync::broadcast::channel::<Event>(32);
+    let mut events = event_tx.subscribe();
+    let mut manager = ConnectionManager::new();
 
-    let (stream, peer) = listener.accept().await.expect("accept failed");
-    tracing::info!(%peer, "accepted one connection");
+    let mut run_task = tokio::spawn(async move { manager.run(event_tx).await });
 
-    let conn = Connection::from_stream(stream)
-        .await
-        .expect("spawning Connection failed");
-    let mut events = conn.subscribe();
-    tracing::info!(state = ?conn.state().await, "connection ready");
-
-    // Event-driven since Milestone 3: no branch below inspects a raw
-    // `protocol::Packet`; every network reaction happens on an `Event`.
     loop {
-        match events.recv().await {
-            Ok(Event::Connected { device_id }) => {
-                tracing::info!(%device_id, "peer connected; replying Hello");
-                let _ = conn.send(Packet::Hello);
-            }
-            Ok(Event::PingReceived) => {
-                tracing::info!("received Ping; replying Pong");
-                let _ = conn.send(Packet::Pong);
-            }
-            Ok(Event::PongReceived) => tracing::info!("received Pong"),
-            Ok(Event::DeviceInfoReceived {
-                device_id,
-                name,
-                platform,
-                capabilities,
-            }) => {
-                tracing::info!(%device_id, %name, ?platform, ?capabilities, "received DeviceInfo");
-            }
-            Ok(Event::ErrorReceived { message }) => {
-                tracing::warn!(%message, "received Error event")
-            }
-            Ok(Event::Disconnected { reason }) => {
-                tracing::info!(%reason, "disconnected; closing");
+        tokio::select! {
+            _ = &mut run_task => {
+                tracing::info!("connection manager finished; press Ctrl-C to exit");
                 break;
             }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                tracing::warn!(skipped, "event lag; skipping missed events");
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                tracing::warn!("event stream closed");
-                break;
-            }
+            res = events.recv() => match res {
+                Ok(event) => log_event(&event),
+                Err(_) => {
+                    tracing::warn!("event stream closed");
+                    break;
+                }
+            },
         }
     }
-
-    tracing::info!("listen loop ended; press Ctrl-C to exit");
     wait_for_ctrl_c().await;
 }
 
-async fn connect() {
-    let stream = tokio::net::TcpStream::connect(TCP_ADDR)
+fn log_event(event: &Event) {
+    match event {
+        Event::StateChanged { from, to } => tracing::info!(?from, ?to, "state change"),
+        Event::Connected { device_id } => tracing::info!(%device_id, "connected"),
+        Event::Disconnected { reason } => tracing::info!(%reason, "disconnected"),
+        Event::PingReceived => tracing::info!("ping received"),
+        Event::PongReceived => tracing::info!("pong received"),
+        Event::DeviceInfoReceived {
+            device_id,
+            name,
+            platform,
+            capabilities,
+        } => tracing::info!(%device_id, %name, ?platform, ?capabilities, "device info received"),
+        Event::ErrorReceived { message } => tracing::warn!(%message, "error event"),
+    }
+}
+
+/// Stand-in for a phone (Milestone 6): answers UDP discovery, accepts the TCP
+/// connection from the manager, runs the Hello/Pong side of the handshake, and
+/// sends a clean `Goodbye` when a line arrives on stdin.
+async fn simulate_phone(identity: &dyn IdentityStore) {
+    let udp = tokio::net::UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT))
         .await
-        .expect("connect failed");
+        .expect("failed to bind discovery port");
+    let tcp_listener = tokio::net::TcpListener::bind(("0.0.0.0", TCP_PORT))
+        .await
+        .expect("failed to bind TCP port");
+    tracing::info!(
+        "simulated phone ready (discovery udp {DISCOVERY_PORT}, tcp {TCP_PORT}); stdin line = clean shutdown"
+    );
+
+    // Clean-shutdown trigger: any non-empty stdin line sends `Goodbye`.
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    // Keep one sender alive here so stdin EOF (channel close) can never be
+    // mistaken for a shutdown request.
+    let _keep_alive = shutdown_tx.clone();
+    tokio::spawn(async move {
+        let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line).await {
+                Ok(0) => return, // stdin EOF: never triggered
+                Ok(_) if line.trim().is_empty() => continue,
+                Ok(_) => {
+                    let _ = shutdown_tx.send(());
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+    });
+
+    let mut buf = vec![0u8; 1024];
+    loop {
+        tokio::select! {
+            res = udp.recv_from(&mut buf) => {
+                let (n, requester) = res.expect("udp recv failed");
+                if buf[..n] == *discovery::DISCOVERY_MAGIC {
+                    tracing::info!(%requester, "received discovery request");
+                    let device_info = Packet::DeviceInfo {
+                        device_id: identity.get_or_create_device_id(),
+                        name: "Simulated Phone".to_string(),
+                        platform: Platform::Android,
+                        protocol_version: PROTOCOL_VERSION,
+                        tcp_port: TCP_PORT,
+                        capabilities: Capabilities::CLIPBOARD | Capabilities::NOTIFICATIONS,
+                    };
+                    match discovery::send_device_info(&udp, requester, &device_info).await {
+                        Ok(()) => tracing::info!("sent DeviceInfo reply"),
+                        Err(e) => tracing::warn!(error = %e, "failed to send DeviceInfo reply"),
+                    }
+                }
+            }
+            res = tcp_listener.accept() => {
+                let (stream, peer) = res.expect("tcp accept failed");
+                tracing::info!(%peer, "accepted TCP connection");
+                handle_phone_connection(stream, &mut shutdown_rx).await;
+            }
+        }
+    }
+}
+
+/// Serve one manager-initiated TCP connection from the phone side.
+async fn handle_phone_connection(
+    stream: tokio::net::TcpStream,
+    shutdown_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
     let conn = Connection::from_stream(stream)
         .await
         .expect("spawning Connection failed");
     let mut events = conn.subscribe();
-    tracing::info!(state = ?conn.state().await, "connection ready");
-
-    tracing::info!("sending Hello then Ping");
     let _ = conn.send(Packet::Hello);
-    let _ = conn.send(Packet::Ping);
+    tracing::info!("sent Hello; awaiting manager handshake and heartbeats");
 
     loop {
-        match events.recv().await {
-            Ok(Event::PongReceived) => {
-                tracing::info!("Pong received — Ping/Pong round trip complete");
-                break;
+        tokio::select! {
+            shutdown = shutdown_rx.recv() => {
+                if shutdown.is_some() {
+                    tracing::info!("clean shutdown requested; sending Goodbye");
+                    let _ = conn.send(Packet::Goodbye);
+                }
+                return;
             }
-            Ok(Event::Connected { device_id }) => tracing::info!(%device_id, "peer connected"),
-            Ok(Event::PingReceived) => tracing::info!("received Ping"),
-            Ok(Event::DeviceInfoReceived {
-                device_id,
-                name,
-                platform,
-                capabilities,
-            }) => {
-                tracing::info!(%device_id, %name, ?platform, ?capabilities, "received DeviceInfo");
-            }
-            Ok(Event::ErrorReceived { message }) => {
-                tracing::warn!(%message, "received Error event")
-            }
-            Ok(Event::Disconnected { reason }) => {
-                tracing::info!(%reason, "disconnected");
-                break;
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                tracing::warn!(skipped, "event lag; skipping missed events");
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                tracing::warn!("event stream closed");
-                break;
-            }
+            res = events.recv() => match res {
+                Ok(Event::Connected { device_id }) => {
+                    tracing::info!(%device_id, "manager handshake complete");
+                }
+                Ok(Event::PingReceived) => {
+                    tracing::info!("received Ping; replying Pong");
+                    let _ = conn.send(Packet::Pong);
+                }
+                Ok(Event::PongReceived) => tracing::info!("received Pong"),
+                // StateChanged is emitted only by the manager's own event
+                // channel, never by a connection's read loop.
+                Ok(Event::StateChanged { .. }) => {}
+                Ok(Event::DeviceInfoReceived { device_id, name, .. }) => {
+                    tracing::info!(%device_id, %name, "received DeviceInfo");
+                }
+                Ok(Event::ErrorReceived { message }) => {
+                    tracing::warn!(%message, "received Error event");
+                }
+                Ok(Event::Disconnected { reason }) => {
+                    tracing::info!(%reason, "manager disconnected");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!("event stream closed");
+                    return;
+                }
+            },
         }
     }
-
-    tracing::info!("connect loop ended; press Ctrl-C to exit");
-    wait_for_ctrl_c().await;
 }
 
 async fn wait_for_ctrl_c() {
     match tokio::signal::ctrl_c().await {
         Ok(()) => tracing::info!("Ctrl-C received; exiting cleanly"),
         Err(e) => tracing::warn!(error = %e, "failed to wait for Ctrl-C"),
-    }
-}
-
-/// Broadcast discovery requests every 2s until a `DeviceInfo` reply arrives,
-/// then log it and stop broadcasting (Milestone 5).
-async fn discover() {
-    let socket = tokio::net::UdpSocket::bind(("0.0.0.0", 0))
-        .await
-        .expect("failed to bind discovery socket");
-    socket
-        .set_broadcast(true)
-        .expect("failed to enable broadcast");
-
-    let broadcast_addr: SocketAddr = format!("255.255.255.255:{DISCOVERY_PORT}")
-        .parse()
-        .expect("valid broadcast address");
-
-    let mut buf = vec![0u8; 2048];
-    tracing::info!("broadcasting discovery requests every 2s");
-
-    loop {
-        if let Err(e) = discovery::broadcast_discovery(&socket, broadcast_addr).await {
-            tracing::warn!(error = %e, "discovery broadcast failed");
-        }
-
-        match tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf)).await {
-            Ok(Ok((n, peer))) => match protocol::decode_frame(&buf[..n]) {
-                Ok(Packet::DeviceInfo {
-                    device_id,
-                    name,
-                    platform,
-                    protocol_version,
-                    tcp_port,
-                    capabilities,
-                }) => {
-                    tracing::info!(
-                        %peer,
-                        %device_id,
-                        %name,
-                        ?platform,
-                        %protocol_version,
-                        %tcp_port,
-                        ?capabilities,
-                        "discovered device — stopping discovery"
-                    );
-                    break;
-                }
-                Ok(other) => {
-                    tracing::debug!(%peer, packet = ?other, "ignoring non-DeviceInfo reply");
-                }
-                Err(e) => tracing::debug!(%peer, error = %e, "ignoring unframed datagram"),
-            },
-            Ok(Err(e)) => tracing::warn!(error = %e, "discovery recv failed"),
-            Err(_elapsed) => {} // no reply in time; broadcast again
-        }
-    }
-
-    tracing::info!("discovery complete; press Ctrl-C to exit");
-    wait_for_ctrl_c().await;
-}
-
-/// Stand-in for a phone: answers discovery requests over UDP with a framed
-/// `DeviceInfo` packet (Milestone 5). TCP handling arrives in Milestone 6.
-async fn simulate_phone(identity: &dyn IdentityStore) {
-    let socket = tokio::net::UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT))
-        .await
-        .expect("failed to bind discovery port");
-    tracing::info!("simulated phone listening for discovery on udp port {DISCOVERY_PORT}");
-
-    loop {
-        let requester = discovery::listen_for_discovery(&socket)
-            .await
-            .expect("listen_for_discovery failed");
-        tracing::info!(%requester, "received discovery request");
-
-        let device_info = Packet::DeviceInfo {
-            device_id: identity.get_or_create_device_id(),
-            name: "Simulated Phone".to_string(),
-            platform: Platform::Android,
-            protocol_version: PROTOCOL_VERSION,
-            tcp_port: TCP_PORT,
-            capabilities: Capabilities::CLIPBOARD | Capabilities::NOTIFICATIONS,
-        };
-        match discovery::send_device_info(&socket, requester, &device_info).await {
-            Ok(()) => tracing::info!("sent DeviceInfo reply"),
-            Err(e) => tracing::warn!(error = %e, "failed to send DeviceInfo reply"),
-        }
     }
 }

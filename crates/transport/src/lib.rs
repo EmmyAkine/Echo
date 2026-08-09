@@ -13,6 +13,7 @@ use tokio::sync::{broadcast, mpsc, RwLock};
 use uuid::Uuid;
 
 pub mod discovery;
+pub mod manager;
 
 /// TCP port used for Echo connections (advertised in `DeviceInfo`).
 pub const TCP_PORT: u16 = 7420;
@@ -22,11 +23,12 @@ pub const DISCOVERY_PORT: u16 = 7421;
 
 /// Observable state of a [`Connection`].
 ///
-/// `Discovering` and `Reconnecting` join in later milestones; adding unused
-/// states invites unused-transition bugs, so they are deliberately absent.
+/// `Reconnecting` joins in Milestone 7; adding unused states invites
+/// unused-transition bugs, so it is deliberately absent until needed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
     Idle,
+    Discovering,
     Connecting,
     Connected,
     Disconnected(String),
@@ -58,6 +60,11 @@ pub enum Event {
     },
     ErrorReceived {
         message: String,
+    },
+    /// A lifecycle transition emitted by the [`ConnectionManager`].
+    StateChanged {
+        from: ConnectionState,
+        to: ConnectionState,
     },
 }
 
@@ -113,6 +120,12 @@ impl Connection {
     /// terminated and drained the channel).
     pub fn send(&self, packet: Packet) -> Result<(), Packet> {
         self.outgoing.send(packet).map_err(|err| err.0)
+    }
+
+    /// Clone of the outbound packet channel, for tasks that send on the
+    /// caller's behalf (e.g. the connection manager's heartbeat).
+    pub fn outgoing_sender(&self) -> mpsc::UnboundedSender<Packet> {
+        self.outgoing.clone()
     }
 
     /// Subscribe to the stream of events derived from inbound packets.
