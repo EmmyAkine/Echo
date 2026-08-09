@@ -1,6 +1,10 @@
+mod identity;
+
+use identity::FileIdentityStore;
 use protocol::Packet;
+use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
-use transport::{Connection, Event};
+use transport::{Connection, Event, IdentityStore};
 
 /// Loopback address the desktop binds and dials for Milestone 2.
 const TCP_ADDR: &str = "127.0.0.1:7420";
@@ -12,6 +16,12 @@ async fn main() {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+
+    // Stable device identity (Milestone 4): same UUID across restarts, so
+    // `DeviceInfo` advertisements identify this device consistently.
+    let identity = FileIdentityStore::new(PathBuf::from("echo_device_id"));
+    let device_id = identity.get_or_create_device_id();
+    tracing::info!(%device_id, "device id loaded");
 
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {

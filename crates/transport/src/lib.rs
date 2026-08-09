@@ -123,6 +123,17 @@ impl Connection {
     }
 }
 
+/// Source of a stable device identity that survives restarts.
+///
+/// Kept a trait so each platform can supply its own storage without
+/// `transport` knowing anything about filesystems or Android app-private
+/// storage — the dependency-injection principle applied concretely.
+pub trait IdentityStore: Send + Sync {
+    /// Return the persisted device UUID, creating and persisting a new one if
+    /// none exists yet.
+    fn get_or_create_device_id(&self) -> Uuid;
+}
+
 async fn set_state(state: &Arc<RwLock<ConnectionState>>, to: ConnectionState) {
     let mut guard = state.write().await;
     *guard = to;
