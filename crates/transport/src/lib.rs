@@ -1,16 +1,16 @@
 //! Echo transport layer — the actor that owns the socket.
 //!
-//! Milestone 2 scope: a [`Connection`] actor that owns a `TcpStream`, spawns
-//! dedicated read/write tasks, and exposes `send` / `recv` so callers drive a
-//! manual handshake over loopback TCP. Packets are logged by variant name as
-//! they arrive; the Packet → Event translation lands in Milestone 3.
+//! Milestone 3 introduces the event architecture seam: [`Connection`]
+//! translates every received [`Packet`] into an [`Event`] and fans it out over
+//! a broadcast channel. Application code consumes `Event`s, never raw packets.
 
 use std::sync::Arc;
 
 use protocol::Packet;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{broadcast, mpsc, RwLock};
+use uuid::Uuid;
 
 /// Observable state of a [`Connection`].
 ///
@@ -24,15 +24,44 @@ pub enum ConnectionState {
     Disconnected(String),
 }
 
+/// Application-facing events derived from received packets.
+///
+/// This is the architectural seam of Echo: features react to `Event`s, never
+/// to `Packet`s or sockets.
+#[derive(Debug, Clone)]
+pub enum Event {
+    /// The peer's `Hello` completed the handshake.
+    ///
+    /// `device_id` becomes meaningful once a `DeviceInfo` has been seen;
+    /// before the Milestone 6 handshake it is a placeholder (`Uuid::nil()`).
+    Connected { device_id: Uuid },
+    Disconnected { reason: String },
+    PingReceived,
+    PongReceived,
+    DeviceInfoReceived {
+        device_id: Uuid,
+        name: String,
+        platform: protocol::Platform,
+        capabilities: protocol::Capabilities,
+    },
+    ErrorReceived { message: String },
+}
+
+/// Reason recorded when a clean `Goodbye` closes a connection. Used later to
+/// distinguish clean disconnects from unexpected ones.
+pub const GOODBYE_REASON: &str = "peer sent Goodbye";
+
 /// An actor that owns one [`TcpStream`] and pumps [`Packet`]s over it.
 ///
-/// `from_stream` splits the socket, spawns a read task and a write task, and
-/// returns `Self`. Outbound packets go through [`Connection::send`]; inbound
-/// packets are surfaced one at a time through [`Connection::recv`].
+/// `from_stream` splits the socket and spawns a read task and a write task.
+/// Outbound packets go through [`Connection::send`]; inbound packets are
+/// translated to [`Event`]s and fanned out through [`Connection::subscribe`].
 pub struct Connection {
     outgoing: mpsc::UnboundedSender<Packet>,
-    incoming: mpsc::UnboundedReceiver<Packet>,
+    event_tx: broadcast::Sender<Event>,
     state: Arc<RwLock<ConnectionState>>,
+    /// Peer device id, learned from a received `DeviceInfo` when one is seen.
+    peer_device_id: Arc<RwLock<Option<Uuid>>>,
 }
 
 impl Connection {
@@ -43,17 +72,24 @@ impl Connection {
     pub async fn from_stream(stream: tokio::net::TcpStream) -> std::io::Result<Self> {
         let (read_half, write_half) = stream.into_split();
         let (outgoing_tx, outgoing_rx) = mpsc::unbounded_channel::<Packet>();
-        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel::<Packet>();
+        let (event_tx, _) = broadcast::channel::<Event>(32);
         let state = Arc::new(RwLock::new(ConnectionState::Idle));
+        let peer_device_id = Arc::new(RwLock::new(None));
 
-        tokio::spawn(read_loop(read_half, incoming_tx, state.clone()));
+        tokio::spawn(read_loop(
+            read_half,
+            event_tx.clone(),
+            state.clone(),
+            peer_device_id.clone(),
+        ));
         tokio::spawn(write_loop(write_half, outgoing_rx, state.clone()));
         set_state(&state, ConnectionState::Connected).await;
 
         Ok(Connection {
             outgoing: outgoing_tx,
-            incoming: incoming_rx,
+            event_tx,
             state,
+            peer_device_id,
         })
     }
 
@@ -65,17 +101,19 @@ impl Connection {
         self.outgoing.send(packet).map_err(|err| err.0)
     }
 
-    /// Wait for the next packet decoded from the socket.
-    ///
-    /// Returns `None` once the peer has closed the connection cleanly or the
-    /// read task has terminated.
-    pub async fn recv(&mut self) -> Option<Packet> {
-        self.incoming.recv().await
+    /// Subscribe to the stream of events derived from inbound packets.
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.event_tx.subscribe()
     }
 
     /// Snapshot of the current connection state.
     pub async fn state(&self) -> ConnectionState {
         self.state.read().await.clone()
+    }
+
+    /// The peer's device id, once a `DeviceInfo` has been received.
+    pub async fn peer_device_id(&self) -> Option<Uuid> {
+        *self.peer_device_id.read().await
     }
 }
 
@@ -122,38 +160,39 @@ async fn read_frame(read_half: &mut OwnedReadHalf) -> std::io::Result<Option<Pac
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
 }
 
-/// Read loop: decode frames, log the variant name, and hand each packet to the
-/// consumer. Any fatal read condition transitions state and ends the task.
+/// Read loop: decode frames, translate each packet to an [`Event`], and fan it
+/// out to subscribers. Any fatal read condition transitions state, emits a
+/// `Disconnected` event, and ends the task.
 async fn read_loop(
     mut read_half: OwnedReadHalf,
-    incoming: mpsc::UnboundedSender<Packet>,
+    event_tx: broadcast::Sender<Event>,
     state: Arc<RwLock<ConnectionState>>,
+    peer_device_id: Arc<RwLock<Option<Uuid>>>,
 ) {
     loop {
         match read_frame(&mut read_half).await {
             Ok(Some(packet)) => {
-                tracing::info!(packet_type = packet_name(&packet), "received packet");
-                if incoming.send(packet).is_err() {
-                    set_state(
-                        &state,
-                        ConnectionState::Disconnected("consumer dropped".to_string()),
-                    )
-                    .await;
-                    break;
+                if let Packet::DeviceInfo { device_id, .. } = &packet {
+                    *peer_device_id.write().await = Some(*device_id);
+                }
+                if let Some(event) = translate(packet, *peer_device_id.read().await) {
+                    tracing::debug!(event = ?event, "emitting event");
+                    // A broadcast with no live subscribers is not an error.
+                    let _ = event_tx.send(event);
                 }
             }
             Ok(None) => {
                 tracing::info!("peer closed the connection");
-                set_state(
-                    &state,
-                    ConnectionState::Disconnected("connection closed by peer".to_string()),
-                )
-                .await;
+                let reason = "connection closed by peer".to_string();
+                set_state(&state, ConnectionState::Disconnected(reason.clone())).await;
+                let _ = event_tx.send(Event::Disconnected { reason });
                 break;
             }
             Err(e) => {
                 tracing::warn!(error = %e, "read loop failed");
-                set_state(&state, ConnectionState::Disconnected(e.to_string())).await;
+                let reason = e.to_string();
+                set_state(&state, ConnectionState::Disconnected(reason.clone())).await;
+                let _ = event_tx.send(Event::Disconnected { reason });
                 break;
             }
         }
@@ -176,14 +215,33 @@ async fn write_loop(
     }
 }
 
-/// Stable, scannable packet type names used in logs.
-fn packet_name(packet: &Packet) -> &'static str {
+/// Translate a decoded packet into its application-facing [`Event`].
+///
+/// A `Hello` completes the handshake, so it becomes `Connected`. Because the
+/// pre-Milestone-6 flow has no `DeviceInfo` yet, the peer id is a placeholder
+/// (`Uuid::nil()`) until the real handshake supplies one.
+fn translate(packet: Packet, peer_device_id: Option<Uuid>) -> Option<Event> {
     match packet {
-        Packet::Hello => "Hello",
-        Packet::Goodbye => "Goodbye",
-        Packet::Ping => "Ping",
-        Packet::Pong => "Pong",
-        Packet::DeviceInfo { .. } => "DeviceInfo",
-        Packet::Error { .. } => "Error",
+        Packet::Hello => Some(Event::Connected {
+            device_id: peer_device_id.unwrap_or_else(Uuid::nil),
+        }),
+        Packet::Goodbye => Some(Event::Disconnected {
+            reason: GOODBYE_REASON.to_string(),
+        }),
+        Packet::Ping => Some(Event::PingReceived),
+        Packet::Pong => Some(Event::PongReceived),
+        Packet::DeviceInfo {
+            device_id,
+            name,
+            platform,
+            capabilities,
+            ..
+        } => Some(Event::DeviceInfoReceived {
+            device_id,
+            name,
+            platform,
+            capabilities,
+        }),
+        Packet::Error { message } => Some(Event::ErrorReceived { message }),
     }
 }

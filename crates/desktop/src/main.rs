@@ -1,6 +1,6 @@
 use protocol::Packet;
 use tracing_subscriber::EnvFilter;
-use transport::Connection;
+use transport::{Connection, Event};
 
 /// Loopback address the desktop binds and dials for Milestone 2.
 const TCP_ADDR: &str = "127.0.0.1:7420";
@@ -33,39 +33,43 @@ async fn listen() {
     let (stream, peer) = listener.accept().await.expect("accept failed");
     tracing::info!(%peer, "accepted one connection");
 
-    let mut conn = Connection::from_stream(stream)
+    let conn = Connection::from_stream(stream)
         .await
         .expect("spawning Connection failed");
+    let mut events = conn.subscribe();
     tracing::info!(state = ?conn.state().await, "connection ready");
 
-    // Manual send-on-receive logic. The event layer (Milestone 3) replaces
-    // this direct packet matching.
-    while let Some(packet) = conn.recv().await {
-        match packet {
-            Packet::Hello => {
-                tracing::info!("received Hello; replying Hello");
-                if let Err(rejected) = conn.send(Packet::Hello) {
-                    tracing::warn!(?rejected, "failed to send Hello");
-                }
+    // Event-driven since Milestone 3: no branch below inspects a raw
+    // `protocol::Packet`; every network reaction happens on an `Event`.
+    loop {
+        match events.recv().await {
+            Ok(Event::Connected { device_id }) => {
+                tracing::info!(%device_id, "peer connected; replying Hello");
+                let _ = conn.send(Packet::Hello);
             }
-            Packet::Ping => {
+            Ok(Event::PingReceived) => {
                 tracing::info!("received Ping; replying Pong");
-                if let Err(rejected) = conn.send(Packet::Pong) {
-                    tracing::warn!(?rejected, "failed to send Pong");
-                }
+                let _ = conn.send(Packet::Pong);
             }
-            Packet::Pong => tracing::info!("received Pong"),
-            Packet::DeviceInfo {
+            Ok(Event::PongReceived) => tracing::info!("received Pong"),
+            Ok(Event::DeviceInfoReceived {
                 device_id,
                 name,
                 platform,
-                ..
-            } => {
-                tracing::info!(%device_id, %name, ?platform, "received DeviceInfo");
+                capabilities,
+            }) => {
+                tracing::info!(%device_id, %name, ?platform, ?capabilities, "received DeviceInfo");
             }
-            Packet::Error { message } => tracing::warn!(%message, "received Error packet"),
-            Packet::Goodbye => {
-                tracing::info!("received Goodbye; closing");
+            Ok(Event::ErrorReceived { message }) => tracing::warn!(%message, "received Error event"),
+            Ok(Event::Disconnected { reason }) => {
+                tracing::info!(%reason, "disconnected; closing");
+                break;
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::warn!(skipped, "event lag; skipping missed events");
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                tracing::warn!("event stream closed");
                 break;
             }
         }
@@ -79,38 +83,42 @@ async fn connect() {
     let stream = tokio::net::TcpStream::connect(TCP_ADDR)
         .await
         .expect("connect failed");
-    let mut conn = Connection::from_stream(stream)
+    let conn = Connection::from_stream(stream)
         .await
         .expect("spawning Connection failed");
+    let mut events = conn.subscribe();
     tracing::info!(state = ?conn.state().await, "connection ready");
 
     tracing::info!("sending Hello then Ping");
-    if let Err(rejected) = conn.send(Packet::Hello) {
-        tracing::warn!(?rejected, "failed to send Hello");
-    }
-    if let Err(rejected) = conn.send(Packet::Ping) {
-        tracing::warn!(?rejected, "failed to send Ping");
-    }
+    let _ = conn.send(Packet::Hello);
+    let _ = conn.send(Packet::Ping);
 
-    while let Some(packet) = conn.recv().await {
-        match packet {
-            Packet::Pong => {
+    loop {
+        match events.recv().await {
+            Ok(Event::PongReceived) => {
                 tracing::info!("Pong received — Ping/Pong round trip complete");
                 break;
             }
-            Packet::Hello => tracing::info!("received Hello"),
-            Packet::Ping => tracing::info!("received Ping"),
-            Packet::DeviceInfo {
+            Ok(Event::Connected { device_id }) => tracing::info!(%device_id, "peer connected"),
+            Ok(Event::PingReceived) => tracing::info!("received Ping"),
+            Ok(Event::DeviceInfoReceived {
                 device_id,
                 name,
                 platform,
-                ..
-            } => {
-                tracing::info!(%device_id, %name, ?platform, "received DeviceInfo");
+                capabilities,
+            }) => {
+                tracing::info!(%device_id, %name, ?platform, ?capabilities, "received DeviceInfo");
             }
-            Packet::Error { message } => tracing::warn!(%message, "received Error packet"),
-            Packet::Goodbye => {
-                tracing::info!("received Goodbye; closing");
+            Ok(Event::ErrorReceived { message }) => tracing::warn!(%message, "received Error event"),
+            Ok(Event::Disconnected { reason }) => {
+                tracing::info!(%reason, "disconnected");
+                break;
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::warn!(skipped, "event lag; skipping missed events");
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                tracing::warn!("event stream closed");
                 break;
             }
         }
