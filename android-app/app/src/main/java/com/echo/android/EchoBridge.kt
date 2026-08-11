@@ -5,13 +5,16 @@ import android.util.Log
 /**
  * Kotlin front-end for the Rust `crates/android` JNI bridge.
  *
- * Milestone 8: [startDiscoveryListener] BLOCKS — it is a Rust function driven
- * by real UDP traffic — so it MUST be called off the main/UI thread.
+ * Milestone 9: [startEchoService] hands Kotlin's app-private storage path to
+ * Rust and spawns a background Rust thread that runs the shared phone-side
+ * lifecycle (discovery -> `DeviceInfo` reply -> TCP -> Hello/Pong heartbeat) —
+ * the same `transport::phone` code the desktop `--simulate-phone` mode runs.
+ * The role keeps running until [stopEchoService] fires Rust's shutdown channel.
  *
- * The JNI symbol this resolves to is
- * `Java_com_echo_android_EchoBridge_startDiscoveryListener`, and it loads the
- * library named `echo_android` (the `[lib] name` of the Rust crate), i.e.
- * libecho_android.so.
+ * The JNI symbols these resolve to are
+ * `Java_com_echo_android_EchoBridge_startEchoService` /
+ * `..._stopEchoService`, in the library named `echo_android`
+ * (libecho_android.so).
  */
 object EchoBridge {
     private const val TAG = "EchoBridge"
@@ -22,9 +25,12 @@ object EchoBridge {
     }
 
     /**
-     * Blocks until a discovery request arrives on the UDP discovery port, then
-     * returns the requester's IP string ("" on any error).
+     * Start the phone role, persisting the device UUID beneath `storagePath`
+     * (typically `filesDir.absolutePath`). Returns immediately; the role runs
+     * on its own Rust thread until [stopEchoService] is called.
      */
-    external fun startDiscoveryListener(): String
+    external fun startEchoService(storagePath: String)
 
+    /** Stop the running phone role. */
+    external fun stopEchoService()
 }

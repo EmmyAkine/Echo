@@ -1,14 +1,10 @@
 mod identity;
 
 use identity::FileIdentityStore;
-use protocol::{Capabilities, Packet, Platform, PROTOCOL_VERSION};
 use std::path::PathBuf;
 use tokio::io::AsyncBufReadExt;
 use tracing_subscriber::EnvFilter;
-use transport::{
-    discovery, manager::ConnectionManager, Connection, Event, IdentityStore, DISCOVERY_PORT,
-    TCP_PORT,
-};
+use transport::{manager::ConnectionManager, Event, IdentityStore};
 
 #[tokio::main]
 async fn main() {
@@ -86,24 +82,14 @@ fn log_event(event: &Event) {
     }
 }
 
-/// Stand-in for a phone (Milestone 6): answers UDP discovery, accepts the TCP
-/// connection from the manager, runs the Hello/Pong side of the handshake, and
-/// sends a clean `Goodbye` when a line arrives on stdin.
+/// Simulated phone mode — delegates to the shared [`transport::phone`] role so
+/// the desktop simulator and the Android device run identical phone-side code
+/// (Milestone 9). A non-empty line on stdin still triggers a clean shutdown,
+/// matching the pre de-duplication behaviour.
 async fn simulate_phone(identity: &dyn IdentityStore) {
-    let udp = tokio::net::UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT))
-        .await
-        .expect("failed to bind discovery port");
-    let tcp_listener = tokio::net::TcpListener::bind(("0.0.0.0", TCP_PORT))
-        .await
-        .expect("failed to bind TCP port");
-    tracing::info!(
-        "simulated phone ready (discovery udp {DISCOVERY_PORT}, tcp {TCP_PORT}); stdin line = clean shutdown"
-    );
-
-    // Clean-shutdown trigger: any non-empty stdin line sends `Goodbye`.
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-    // Keep one sender alive here so stdin EOF (channel close) can never be
-    // mistaken for a shutdown request.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    // Any non-empty stdin line requests a clean shutdown (a sender is kept
+    // alive here so stdin EOF can never be mistaken for a shutdown request).
     let _keep_alive = shutdown_tx.clone();
     tokio::spawn(async move {
         let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
@@ -121,86 +107,7 @@ async fn simulate_phone(identity: &dyn IdentityStore) {
         }
     });
 
-    let mut buf = vec![0u8; 1024];
-    loop {
-        tokio::select! {
-            res = udp.recv_from(&mut buf) => {
-                let (n, requester) = res.expect("udp recv failed");
-                if buf[..n] == *discovery::DISCOVERY_MAGIC {
-                    tracing::info!(%requester, "received discovery request");
-                    let device_info = Packet::DeviceInfo {
-                        device_id: identity.get_or_create_device_id(),
-                        name: "Simulated Phone".to_string(),
-                        platform: Platform::Android,
-                        protocol_version: PROTOCOL_VERSION,
-                        tcp_port: TCP_PORT,
-                        capabilities: Capabilities::CLIPBOARD | Capabilities::NOTIFICATIONS,
-                    };
-                    match discovery::send_device_info(&udp, requester, &device_info).await {
-                        Ok(()) => tracing::info!("sent DeviceInfo reply"),
-                        Err(e) => tracing::warn!(error = %e, "failed to send DeviceInfo reply"),
-                    }
-                }
-            }
-            res = tcp_listener.accept() => {
-                let (stream, peer) = res.expect("tcp accept failed");
-                tracing::info!(%peer, "accepted TCP connection");
-                handle_phone_connection(stream, &mut shutdown_rx).await;
-            }
-        }
-    }
-}
-
-/// Serve one manager-initiated TCP connection from the phone side.
-async fn handle_phone_connection(
-    stream: tokio::net::TcpStream,
-    shutdown_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
-) {
-    let conn = Connection::from_stream(stream)
-        .await
-        .expect("spawning Connection failed");
-    let mut events = conn.subscribe();
-    let _ = conn.send(Packet::Hello);
-    tracing::info!("sent Hello; awaiting manager handshake and heartbeats");
-
-    loop {
-        tokio::select! {
-            shutdown = shutdown_rx.recv() => {
-                if shutdown.is_some() {
-                    tracing::info!("clean shutdown requested; sending Goodbye");
-                    let _ = conn.send(Packet::Goodbye);
-                }
-                return;
-            }
-            res = events.recv() => match res {
-                Ok(Event::Connected { device_id }) => {
-                    tracing::info!(%device_id, "manager handshake complete");
-                }
-                Ok(Event::PingReceived) => {
-                    tracing::info!("received Ping; replying Pong");
-                    let _ = conn.send(Packet::Pong);
-                }
-                Ok(Event::PongReceived) => tracing::info!("received Pong"),
-                // StateChanged/ReconnectAttempt are emitted only by the
-                // manager's own event channel, never by a connection's loop.
-                Ok(Event::StateChanged { .. }) | Ok(Event::ReconnectAttempt { .. }) => {}
-                Ok(Event::DeviceInfoReceived { device_id, name, .. }) => {
-                    tracing::info!(%device_id, %name, "received DeviceInfo");
-                }
-                Ok(Event::ErrorReceived { message }) => {
-                    tracing::warn!(%message, "received Error event");
-                }
-                Ok(Event::Disconnected { reason }) => {
-                    tracing::info!(%reason, "manager disconnected");
-                    return;
-                }
-                Err(_) => {
-                    tracing::warn!("event stream closed");
-                    return;
-                }
-            },
-        }
-    }
+    transport::phone::run_phone(identity, "Simulated Phone", shutdown_rx, None).await;
 }
 
 async fn wait_for_ctrl_c() {

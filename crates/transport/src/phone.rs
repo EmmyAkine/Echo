@@ -1,0 +1,166 @@
+//! Echo "phone role" — the passive side of a connection.
+//!
+//! Both the desktop's `--simulate-phone` mode and the Android device run this
+//! exact same code (Milestone 9): answer UDP discovery with a `DeviceInfo`
+//! reply, accept the manager-initiated TCP connection, and run the Hello/Pong
+//! side of the handshake plus the heartbeat. A single implementation keeps the
+//! desktop simulator and the real device from drifting apart.
+
+use crate::{Connection, Event, IdentityStore, DISCOVERY_PORT, TCP_PORT};
+use protocol::{Capabilities, Packet, Platform, PROTOCOL_VERSION};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+/// Optional hook to report lifecycle milestones (running/connected/stopped) to
+/// a platform UI (e.g. the Android service's notification). `None` logs only.
+pub type StatusSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+fn report(status: &Option<StatusSink>, msg: &str) {
+    if let Some(f) = status {
+        f(msg);
+    }
+}
+
+/// Build the `DeviceInfo` advertisement a phone replies to discovery with.
+pub fn device_info(identity: &dyn IdentityStore, name: &str) -> Packet {
+    Packet::DeviceInfo {
+        device_id: identity.get_or_create_device_id(),
+        name: name.to_string(),
+        platform: Platform::Android,
+        protocol_version: PROTOCOL_VERSION,
+        tcp_port: TCP_PORT,
+        capabilities: Capabilities::CLIPBOARD | Capabilities::NOTIFICATIONS,
+    }
+}
+
+/// Run the phone role: answer discovery and serve manager-initiated TCP
+/// connections until `shutdown` fires.
+pub async fn run_phone(
+    identity: &dyn IdentityStore,
+    name: &str,
+    mut shutdown: mpsc::UnboundedReceiver<()>,
+    status: Option<StatusSink>,
+) {
+    let udp = match tokio::net::UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to bind discovery port; phone role cannot start");
+            return;
+        }
+    };
+    let tcp_listener = match tokio::net::TcpListener::bind(("0.0.0.0", TCP_PORT)).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to bind TCP port; phone role cannot start");
+            return;
+        }
+    };
+    let info = device_info(identity, name);
+    report(&status, &format!("ready (udp {}, tcp {})", DISCOVERY_PORT, TCP_PORT));
+    tracing::info!("phone role ready (discovery udp {DISCOVERY_PORT}, tcp {TCP_PORT}); awaiting requests");
+
+    let mut buf = vec![0u8; 1024];
+    loop {
+        tokio::select! {
+            _ = shutdown.recv() => {
+                tracing::info!("phone role shutting down");
+                report(&status, "stopped");
+                break;
+            }
+            res = udp.recv_from(&mut buf) => {
+                let (n, requester) = match res {
+                    Ok(x) => x,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "udp recv failed");
+                        continue;
+                    }
+                };
+                if buf[..n] == *crate::discovery::DISCOVERY_MAGIC {
+                    tracing::info!(%requester, "received discovery request");
+                    match crate::discovery::send_device_info(&udp, requester, &info).await {
+                        Ok(()) => {
+                            report(
+                                &status,
+                                &format!("discovered {}; replied DeviceInfo", requester.ip()),
+                            );
+                            tracing::info!("sent DeviceInfo reply");
+                        }
+                        Err(e) => tracing::warn!(error = %e, "failed to send DeviceInfo reply"),
+                    }
+                }
+            }
+            res = tcp_listener.accept() => {
+                let (stream, peer) = match res {
+                    Ok(x) => x,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "tcp accept failed");
+                        continue;
+                    }
+                };
+                tracing::info!(%peer, "accepted TCP connection");
+                handle_phone_connection(stream, &mut shutdown, &status).await;
+            }
+        }
+    }
+}
+
+
+/// Serve one manager-initiated TCP connection from the phone side: send
+/// `Hello`, reply `Pong` to heartbeats, and send a clean `Goodbye` on shutdown.
+async fn handle_phone_connection(
+    stream: tokio::net::TcpStream,
+    shutdown_rx: &mut mpsc::UnboundedReceiver<()>,
+    status: &Option<StatusSink>,
+) {
+    let conn = match Connection::from_stream(stream).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to spawn Connection");
+            return;
+        }
+    };
+    let mut events = conn.subscribe();
+    let _ = conn.send(Packet::Hello);
+    tracing::info!("sent Hello; awaiting manager handshake and heartbeats");
+
+    loop {
+        tokio::select! {
+            shutdown = shutdown_rx.recv() => {
+                if shutdown.is_some() {
+                    tracing::info!("clean shutdown requested; sending Goodbye");
+                    let _ = conn.send(Packet::Goodbye);
+                }
+                return;
+            }
+            res = events.recv() => match res {
+                Ok(Event::Connected { device_id }) => {
+                    tracing::info!(%device_id, "manager handshake complete");
+                    report(status, &format!("connected to {}", device_id));
+                }
+                Ok(Event::PingReceived) => {
+                    tracing::info!("received Ping; replying Pong");
+                    let _ = conn.send(Packet::Pong);
+                }
+                Ok(Event::PongReceived) => tracing::info!("received Pong"),
+                // StateChanged/ReconnectAttempt are emitted only by the
+                // manager's own event channel, never by a connection's loop.
+                Ok(Event::StateChanged { .. }) | Ok(Event::ReconnectAttempt { .. }) => {}
+                Ok(Event::DeviceInfoReceived { device_id, name, .. }) => {
+                    tracing::info!(%device_id, %name, "received DeviceInfo");
+                }
+                Ok(Event::ErrorReceived { message }) => {
+                    tracing::warn!(%message, "received Error event");
+                }
+                Ok(Event::Disconnected { reason }) => {
+                    tracing::info!(%reason, "manager disconnected");
+                    report(status, &format!("disconnected: {reason}"));
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!("event stream closed");
+                    return;
+                }
+            },
+        }
+    }
+}

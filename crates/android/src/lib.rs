@@ -1,53 +1,123 @@
 //! Echo Android front-end — the JNI bridge from Kotlin into the transport
 //! layer.
 //!
-//! Milestone 8 proves the raw-JNI boundary works end-to-end with the smallest
-//! possible surface: a single exported function receives a real UDP discovery
-//! request (via Milestone 5's `transport::discovery`) and returns the
-//! requester's IP to Kotlin. No reply is sent yet — replying with `DeviceInfo`
-//! and running the full lifecycle arrive in Milestone 9.
+//! Milestone 9 replaces Milestone 8's one-shot discovery probe with the real
+//! phone-side lifecycle: a background thread runs
+//! [`transport::phone::run_phone`] — the *same* shared module the desktop
+//! `--simulate-phone` mode uses — answering discovery with a [`DeviceInfo`]
+//! reply, accepting the manager's TCP connection, and serving the Hello/Pong
+//! heartbeat until [`stopEchoService`] fires the shutdown channel.
+//!
+//! Device identity is persisted into app-private storage. Kotlin supplies the
+//! directory path (Rust cannot call `Context.getFilesDir()` itself).
 
 use jni::objects::JObject;
 use jni::sys::jstring;
 use jni::JNIEnv;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use tokio::sync::mpsc;
+use transport::IdentityStore;
 
-/// JNI entry point used by `com.echo.android.EchoBridge`.
+/// Global handle used to signal a running phone role to stop, and to prevent a
+/// second role from starting while one is already listening.
+static SHUTDOWN_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<()>>>> = OnceLock::new();
+
+fn shutdown_tx() -> &'static Mutex<Option<mpsc::UnboundedSender<()>>> {
+    SHUTDOWN_TX.get_or_init(|| Mutex::new(None))
+}
+
+/// Device identity persisted inside app-private storage (Milestone 9).
 ///
-/// Blocks until a discovery request arrives on the UDP discovery port, then
-/// returns the requester's IP as a Java `String` (an empty string on any
-/// error). JNI calls made from Java are already on an attached thread, so no
-/// attach/detach is needed here.
-///
-/// A panic or `Err` must never unwind across the FFI boundary (that is
-/// undefined behavior), so the body is wrapped in `catch_unwind` and every
-/// error path falls back to an empty Java string.
-#[no_mangle]
-pub extern "system" fn Java_com_echo_android_EchoBridge_startDiscoveryListener<'local>(
-    env: JNIEnv<'local>,
-    _this: JObject<'local>,
-) -> jstring {
-    let result = std::panic::catch_unwind(listen_for_requester);
-    let ip = result.unwrap_or(None).unwrap_or_default();
-    match env.new_string(ip) {
-        Ok(s) => s.into_raw(),
-        Err(_) => std::ptr::null_mut(),
+/// The UUID lives in a plain-text file at `storage_path/echo_device_id`, the
+/// same persistence approach the desktop build uses, just rooted in app-private
+/// storage instead of the working directory.
+struct AndroidIdentityStore {
+    path: PathBuf,
+}
+
+impl AndroidIdentityStore {
+    fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
     }
 }
 
-/// Create a fresh runtime and block until a discovery request arrives,
-/// returning the requester's IP. Returns `None` on any error and never panics.
-fn listen_for_requester() -> Option<String> {
-    let rt = tokio::runtime::Runtime::new().ok()?;
-    let addr = rt.block_on(discovery_listener_once())?;
-    Some(addr.ip().to_string())
+impl IdentityStore for AndroidIdentityStore {
+    fn get_or_create_device_id(&self) -> uuid::Uuid {
+        if let Ok(contents) = std::fs::read_to_string(&self.path) {
+            if let Ok(id) = uuid::Uuid::parse_str(contents.trim()) {
+                return id;
+            }
+        }
+        let id = uuid::Uuid::new_v4();
+        let _ = std::fs::write(&self.path, id.to_string());
+        id
+    }
 }
 
-/// Bind the discovery port and wait for the first Echo discovery request.
-async fn discovery_listener_once() -> Option<std::net::SocketAddr> {
-    let socket = tokio::net::UdpSocket::bind(("0.0.0.0", transport::DISCOVERY_PORT))
-        .await
-        .ok()?;
-    transport::discovery::listen_for_discovery(&socket)
-        .await
-        .ok()
+/// Start the phone-side Echo lifecycle on a background thread.
+///
+/// `storage_path` is the app-private directory (typically
+/// `context.filesDir.absolutePath`); the device UUID is persisted to
+/// `storage_path/echo_device_id`. Returns immediately — the role keeps running
+/// until [`stopEchoService`] is called. The body never panics, so nothing can
+/// unwind across the FFI boundary.
+#[no_mangle]
+pub extern "system" fn Java_com_echo_android_EchoBridge_startEchoService<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    storage_path: jstring,
+) {
+    // Copy the path out of the JNI frame into an owned Rust String before the
+    // background thread starts, since the JNIEnv cannot outlive this call.
+    let js = unsafe { jni::objects::JString::from_raw(storage_path) };
+    let path = env
+        .get_string(&js)
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    start_phone_role(path);
 }
+
+/// Spawn a thread that runs the shared phone role until shutdown fires.
+fn start_phone_role(storage_path: String) {
+    let mut guard = shutdown_tx().lock().unwrap();
+    if guard.is_some() {
+        // A role is already running; don't stack another listening socket.
+        return;
+    }
+    let (tx, rx) = mpsc::unbounded_channel::<()>();
+    *guard = Some(tx);
+
+    let identity = AndroidIdentityStore::new(PathBuf::from(storage_path).join("echo_device_id"));
+
+    std::thread::Builder::new()
+        .name("echo-phone-role".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(_) => {
+                    *shutdown_tx().lock().unwrap() = None;
+                    return;
+                }
+            };
+            rt.block_on(transport::phone::run_phone(&identity, "Echo Phone", rx, None));
+            *shutdown_tx().lock().unwrap() = None;
+        })
+        .ok();
+}
+
+/// Signal the running phone role to stop and clear the global handle.
+#[no_mangle]
+pub extern "system" fn Java_com_echo_android_EchoBridge_stopEchoService<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+) {
+    let _ = env;
+    if let Some(tx) = shutdown_tx().lock().unwrap().take() {
+        let _ = tx.send(());
+    }
+}
+

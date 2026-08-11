@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 pub mod discovery;
 pub mod manager;
+pub mod phone;
 
 /// TCP port used for Echo connections (advertised in `DeviceInfo`).
 pub const TCP_PORT: u16 = 7420;

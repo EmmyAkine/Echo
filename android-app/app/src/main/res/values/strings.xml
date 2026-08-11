@@ -1,7 +1,5 @@
 <resources>
     <string name="app_name">Echo Test</string>
-    <string name="start_echo">Start Echo Discovery Listener</string>
-    <string name="initial_status">Tap the button, then run the desktop discoverer on the same LAN</string>
-    <string name="listening">Listening for discovery…</string>
-    <string name="discovered_from">Discovered desktop from IP: %1$s</string>
+    <string name="start_echo">Start Echo</string>
+    <string name="running">Echo is running</string>
 </resources>
