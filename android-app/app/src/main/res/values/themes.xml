@@ -1,0 +1,7 @@
+<resources>
+    <!-- AppCompatActivity requires a Theme.AppCompat descendant. Parented for
+         light/dark handling via AppCompat's DayNight support; a plain platform
+         theme like Theme.Material.Light crashes setContentView with
+         "You need to use a Theme.AppCompat theme (or descendant)". -->
+    <style name="Theme.Echo" parent="Theme.AppCompat.DayNight.DarkActionBar" />
+</resources>
