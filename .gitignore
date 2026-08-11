@@ -9,6 +9,7 @@
 *.apk
 .gradle/
 local.properties
+**/build/
 
 # Runtime identity file (created by FileIdentityStore during runs)
 /echo_device_id

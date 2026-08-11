@@ -1,0 +1,17 @@
+# Rust cross-compilation to Android (Milestone 8).
+#
+# This builds the `android` crate for the aarch64-linux-android target using
+# the NDK's bundled clang as the linker. The NDK path below is
+# MACHINE-SPECIFIC and WILL differ per developer — edit the single `linker`
+# line to point at YOUR installed NDK before building. This is exactly the
+# kind of thing that silently breaks between machines.
+#
+# Find your NDK path (typical Windows location):
+#   %LOCALAPPDATA%\Android\Sdk\ndk\<version>\toolchains\llvm\prebuilt\windows-x86_64\bin\
+# Install the target first:  rustup target add aarch64-linux-android
+# Then build:                cargo build -p android --target aarch64-linux-android --release
+#
+# (If you prefer, you can set the same linker via the environment variable
+#  CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER instead of editing this file.)
+[target.aarch64-linux-android]
+linker = "C:/Users/YOUR_USERNAME/AppData/Local/Android/Sdk/ndk/27.1.12297006/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android24-clang.cmd"

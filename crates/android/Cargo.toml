@@ -4,6 +4,13 @@ version = "0.1.0"
 edition = "2021"
 
 [lib]
-# Loaded by the JVM via JNI. No JNI code yet — this just sets up the
-# crate-type correctly from the start (Milestone 0 requirement).
+# Loaded by the JVM via JNI. The `name` gives the cdylib a stable,
+# unambiguous artifact name (libecho_android.so) so it cannot collide with the
+# platform's own libandroid.so.
+name = "echo_android"
 crate-type = ["cdylib"]
+
+[dependencies]
+jni = "0.21"
+tokio = { version = "1", features = ["rt-multi-thread", "net"] }
+transport = { path = "../transport" }
