@@ -19,6 +19,8 @@ use std::sync::{Mutex, OnceLock};
 use tokio::sync::mpsc;
 use transport::IdentityStore;
 
+mod logcat;
+
 /// Global handle used to signal a running phone role to stop, and to prevent a
 /// second role from starting while one is already listening.
 static SHUTDOWN_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<()>>>> = OnceLock::new();
@@ -77,9 +79,11 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_startEchoService<'local>
         .unwrap_or_default();
     start_phone_role(path);
 }
-
 /// Spawn a thread that runs the shared phone role until shutdown fires.
 fn start_phone_role(storage_path: String) {
+    // Make Rust logs visible in Logcat (idempotent; only the first call does
+    // anything). Without this, tracing::info! from transport::phone is dropped.
+    logcat::init();
     let mut guard = shutdown_tx().lock().unwrap();
     if guard.is_some() {
         // A role is already running; don't stack another listening socket.
