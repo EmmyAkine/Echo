@@ -14,6 +14,8 @@ import android.util.Log
  * libecho_android.so.
  */
 object EchoBridge {
+    private const val TAG = "EchoBridge"
+
     init {
         System.loadLibrary("echo_android")
         Log.d(TAG, "loaded libecho_android.so")
@@ -25,5 +27,4 @@ object EchoBridge {
      */
     external fun startDiscoveryListener(): String
 
-    private const val TAG = "EchoBridge"
 }
