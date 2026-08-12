@@ -11,12 +11,13 @@
 //! Device identity is persisted into app-private storage. Kotlin supplies the
 //! directory path (Rust cannot call `Context.getFilesDir()` itself).
 
-use jni::objects::JObject;
-use jni::sys::jstring;
-use jni::JNIEnv;
+use jni::objects::{GlobalRef, JObject, JString, JValue};
+use jni::sys::{jobject, jstring};
+use jni::{JNIEnv, JavaVM};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::mpsc;
+use transport::phone::StatusSink;
 use transport::IdentityStore;
 
 mod logcat;
@@ -57,30 +58,76 @@ impl IdentityStore for AndroidIdentityStore {
     }
 }
 
+/// Build a status callback that forwards Rust `transport::phone` lifecycle
+/// lines to a Kotlin object implementing `EchoStatusListener.onStatus(String)`.
+///
+/// The listener reference is held as a JNI *global* reference so it stays valid
+/// after this JNI frame returns. Each report attaches the current OS thread to
+/// the Java VM (as a daemon — no explicit detach needed), invokes `onStatus`,
+/// and drops the env, so it is safe to call from any tokio worker thread.
+fn build_status_sink(env: &mut JNIEnv, listener: jobject) -> Option<StatusSink> {
+    if listener.is_null() {
+        return None;
+    }
+    // Safety: `listener` is a non-null `jobject` passed from Kotlin and is a
+    // valid local reference for the duration of this call.
+    let local = unsafe { JObject::from_raw(listener) };
+    let global: GlobalRef = env.new_global_ref(local).ok()?;
+    let vm: JavaVM = env.get_java_vm().ok()?;
+
+    Some(Arc::new(move |line: &str| {
+        maybe_emit(&vm, &global, line);
+    }))
+}
+
+/// Attach the current thread and call `listener.onStatus(line)` best-effort.
+fn maybe_emit(vm: &JavaVM, callback: &GlobalRef, line: &str) {
+    if let Ok(mut env) = vm.attach_current_thread_as_daemon() {
+        let msg = match env.new_string(line) {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        if let Ok(class) = env.get_object_class(callback) {
+            let args = [JValue::Object(&msg)];
+            let _ = env.call_method(
+                callback,
+                "onStatus",
+                "(Ljava/lang/String;)V",
+                &args,
+            );
+            let _ = class;
+        }
+    }
+}
+
 /// Start the phone-side Echo lifecycle on a background thread.
 ///
 /// `storage_path` is the app-private directory (typically
 /// `context.filesDir.absolutePath`); the device UUID is persisted to
 /// `storage_path/echo_device_id`. Returns immediately — the role keeps running
-/// until [`stopEchoService`] is called. The body never panics, so nothing can
-/// unwind across the FFI boundary.
+/// until [`stopEchoService`] is called. `status`, if present, forwards the
+/// same lifecycle lines Rust logs to Kotlin. The body never panics, so nothing
+/// can unwind across the FFI boundary.
 #[no_mangle]
 pub extern "system" fn Java_com_echo_android_EchoBridge_startEchoService<'local>(
     mut env: JNIEnv<'local>,
     _this: JObject<'local>,
     storage_path: jstring,
+    listener: jobject,
 ) {
     // Copy the path out of the JNI frame into an owned Rust String before the
     // background thread starts, since the JNIEnv cannot outlive this call.
-    let js = unsafe { jni::objects::JString::from_raw(storage_path) };
+    let js = unsafe { JString::from_raw(storage_path) };
     let path = env
         .get_string(&js)
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    start_phone_role(path);
+    let status = build_status_sink(&mut env, listener);
+    start_phone_role(path, status);
 }
+
 /// Spawn a thread that runs the shared phone role until shutdown fires.
-fn start_phone_role(storage_path: String) {
+fn start_phone_role(storage_path: String, status: Option<StatusSink>) {
     // Make Rust logs visible in Logcat (idempotent; only the first call does
     // anything). Without this, tracing::info! from transport::phone is dropped.
     logcat::init();
@@ -107,7 +154,7 @@ fn start_phone_role(storage_path: String) {
                     return;
                 }
             };
-            rt.block_on(transport::phone::run_phone(&identity, "Echo Phone", rx, None));
+            rt.block_on(transport::phone::run_phone(&identity, "Echo Phone", rx, status));
             *shutdown_tx().lock().unwrap() = None;
         })
         .ok();

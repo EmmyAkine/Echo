@@ -3,13 +3,22 @@ package com.echo.android
 import android.util.Log
 
 /**
+ * Receives Rust-side phone-role lifecycle lines (the same ones logged to
+ * Logcat) so a UI can surface them on screen during development.
+ */
+fun interface EchoStatusListener {
+    fun onStatus(line: String)
+}
+
+/**
  * Kotlin front-end for the Rust `crates/android` JNI bridge.
  *
- * Milestone 9: [startEchoService] hands Kotlin's app-private storage path to
- * Rust and spawns a background Rust thread that runs the shared phone-side
- * lifecycle (discovery -> `DeviceInfo` reply -> TCP -> Hello/Pong heartbeat) —
- * the same `transport::phone` code the desktop `--simulate-phone` mode runs.
- * The role keeps running until [stopEchoService] fires Rust's shutdown channel.
+ * Dev build surface. [startEchoService] hands Kotlin's app-private storage path
+ * plus an [EchoStatusListener] to Rust and spawns a background Rust thread that
+ * runs the shared phone-side lifecycle (discovery -> `DeviceInfo` reply -> TCP
+ * -> Hello/Pong heartbeat) — the same `transport::phone` code the desktop
+ * `--simulate-phone` mode runs. The role keeps running until [stopEchoService]
+ * fires Rust's shutdown channel.
  *
  * The JNI symbols these resolve to are
  * `Java_com_echo_android_EchoBridge_startEchoService` /
@@ -26,10 +35,11 @@ object EchoBridge {
 
     /**
      * Start the phone role, persisting the device UUID beneath `storagePath`
-     * (typically `filesDir.absolutePath`). Returns immediately; the role runs
+     * (typically `filesDir.absolutePath`). `listener` receives the same
+     * lifecycle lines Rust logs to Logcat. Returns immediately; the role runs
      * on its own Rust thread until [stopEchoService] is called.
      */
-    external fun startEchoService(storagePath: String)
+    external fun startEchoService(storagePath: String, listener: EchoStatusListener)
 
     /** Stop the running phone role. */
     external fun stopEchoService()

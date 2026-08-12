@@ -34,7 +34,8 @@ class EchoService : Service() {
         Log.d("Echo", "EchoService started; starting phone role")
         Thread {
             // Quick-returning JNI call: spawns the Rust thread and returns.
-            EchoBridge.startEchoService(filesDir.absolutePath)
+            // EchoLog forwards the Rust lifecycle lines to the on-screen log.
+            EchoBridge.startEchoService(filesDir.absolutePath, EchoLog)
             Log.d("Echo", "EchoBridge.startEchoService returned")
         }.start()
         return START_STICKY
