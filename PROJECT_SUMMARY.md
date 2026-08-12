@@ -8,8 +8,23 @@
 
 **Status snapshot:** Milestone 9 complete and verified end-to-end on a real
 device. The desktop's `desktop.exe` successfully discovers, connects to, and
-heartbeats with a physical **Echo Phone** (Android) over Wi-Fi. Git tags
-`milestone-0` … `milestone-9` mark each verified state.
+heartbeats with a physical **Echo Phone** (Android) over Wi-Fi, and reconnects
+automatically when the phone's Wi-Fi is toggled or the desktop process is
+restarted. Git tags `milestone-0` … `milestone-9` mark each verified state.
+
+### Resuming in a fresh Cline instance
+This document is written to be a full context handoff. In a new instance,
+point Cline at this repo and use a first message like:
+
+> Read `PROJECT_SUMMARY.md`, then the workspace layout under `crates/` and
+> `android-app/`. Milestone 9 (desktop ⇄ Android discovery, connect,
+> heartbeat, and reconnection) is complete and verified. Confirm you
+> understand the architecture in §2 and the environment in §6 before
+> suggesting the next milestone (§8 lists the candidates).
+
+The doc plus the live source is enough to resume without the old conversation:
+every milestone, environment detail, build command, and known issue is here,
+and the code itself remains the ground truth for signatures and constants.
 
 ---
 
@@ -314,8 +329,10 @@ Verify via:
 ## 8. Current status & next steps
 
 **Done and verified:** M0–M9. Desktop ⇄ real Android device link works through
-discovery → connect → heartbeat, with clean shutdown and (in the manager) M7
-automatic reconnection with exponential backoff + jitter.
+discovery → connect → heartbeat, with clean shutdown, and reconnection is
+verified **on-device**: toggling the phone's Wi-Fi off/on (and restarting the
+desktop process) both drop and auto-reconnect through the manager's backoff +
+jitter loop without restarting either side.
 
 **Not yet implemented** (out of scope so far / natural next milestones):
 - **M10+**: notifications, clipboard / file transfer / SMS / battery / camera /
@@ -324,12 +341,10 @@ automatic reconnection with exponential backoff + jitter.
 - Real (non-dev) release companion app — this `android-app` is the dev harness
   ("Echo Test") with in-app status log; a separate polished app would use the
   same `transport`/JNI surface.
-- Reconnect-through-Wi-Fi-toggle / desktop-process-restart tests on-device
-  (M7 logic exists; not yet validated against the live app).
 - Per-user config-dir identity on desktop (currently `./echo_device_id`; TODO in
   `identity.rs`).
 
-**Suggested next action:** validate the on-device reconnect path (toggle the
-phone's Wi-Fi, watch desktop drop → backoff → reconnect), then proceed to the
-first real capability milestone.
+**Suggested next action:** proceed to the first real capability milestone (e.g.
+clipboard or notifications), reusing the verified discovery → connect →
+heartbeat → reconnect pipeline as the transport backbone.
 
