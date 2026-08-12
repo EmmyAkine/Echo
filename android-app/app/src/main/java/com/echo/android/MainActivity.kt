@@ -6,6 +6,7 @@ import android.util.Log
 import android.widget.Button
 import android.widget.LinearLayout
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 
 /**
  * Minimal Milestone 9 launcher: a single button starts the foreground
@@ -20,7 +21,10 @@ class MainActivity : AppCompatActivity() {
             text = getString(R.string.start_echo)
         }
         startButton.setOnClickListener {
-            startForegroundService(Intent(this, EchoService::class.java))
+            // ContextCompat.startForegroundService handles the API-26
+            // requirement internally (falls back to startService on 24-25),
+            // so this compiles and runs with minSdk = 24.
+            ContextCompat.startForegroundService(this, Intent(this, EchoService::class.java))
             Log.d("Echo", "requested to start EchoService")
         }
 
