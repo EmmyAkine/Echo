@@ -7,8 +7,9 @@
 use std::sync::Arc;
 
 use protocol::Packet;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{
+    split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf,
+};
 use tokio::sync::{broadcast, mpsc, RwLock};
 use uuid::Uuid;
 
@@ -76,11 +77,17 @@ pub enum Event {
 /// distinguish clean disconnects from unexpected ones.
 pub const GOODBYE_REASON: &str = "peer sent Goodbye";
 
-/// An actor that owns one [`TcpStream`] and pumps [`Packet`]s over it.
+/// An actor that owns one asynchronous byte stream and pumps [`Packet`]s over
+/// it.
 ///
-/// `from_stream` splits the socket and spawns a read task and a write task.
+/// `from_stream` splits the stream and spawns a read task and a write task.
 /// Outbound packets go through [`Connection::send`]; inbound packets are
 /// translated to [`Event`]s and fanned out through [`Connection::subscribe`].
+///
+/// The stream is generic over `S: AsyncRead + AsyncWrite` (e.g. `TcpStream`
+/// today, `TlsStream<TcpStream>` from Milestone 12) — framing, the read loop,
+/// and the write loop only ever touch the stream through the tokio async I/O
+/// traits, so the transport does not care whether the bytes are encrypted.
 pub struct Connection {
     outgoing: mpsc::UnboundedSender<Packet>,
     event_tx: broadcast::Sender<Event>,
@@ -94,8 +101,11 @@ impl Connection {
     ///
     /// The shared state is set to [`ConnectionState::Connected`] as soon as
     /// both tasks have been spawned.
-    pub async fn from_stream(stream: tokio::net::TcpStream) -> std::io::Result<Self> {
-        let (read_half, write_half) = stream.into_split();
+    pub async fn from_stream<S>(stream: S) -> std::io::Result<Self>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (read_half, write_half) = split(stream);
         let (outgoing_tx, outgoing_rx) = mpsc::unbounded_channel::<Packet>();
         let (event_tx, _) = broadcast::channel::<Event>(32);
         let state = Arc::new(RwLock::new(ConnectionState::Idle));
@@ -170,11 +180,14 @@ async fn set_state(state: &Arc<RwLock<ConnectionState>>, to: ConnectionState) {
     tracing::debug!(new_state = ?*guard, "connection state changed");
 }
 
-/// Read one frame from the socket and decode it.
+/// Read one frame from the stream and decode it.
 ///
 /// `Ok(None)` means a clean close at a frame boundary. A mid-frame EOF is a
 /// truncation error, not a clean close.
-async fn read_frame(read_half: &mut OwnedReadHalf) -> std::io::Result<Option<Packet>> {
+async fn read_frame<S>(read_half: &mut ReadHalf<S>) -> std::io::Result<Option<Packet>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let mut len_buf = [0u8; 4];
     match read_half.read_exact(&mut len_buf).await {
         Ok(_) => {}
@@ -210,12 +223,14 @@ async fn read_frame(read_half: &mut OwnedReadHalf) -> std::io::Result<Option<Pac
 /// Read loop: decode frames, translate each packet to an [`Event`], and fan it
 /// out to subscribers. Any fatal read condition transitions state, emits a
 /// `Disconnected` event, and ends the task.
-async fn read_loop(
-    mut read_half: OwnedReadHalf,
+async fn read_loop<S>(
+    mut read_half: ReadHalf<S>,
     event_tx: broadcast::Sender<Event>,
     state: Arc<RwLock<ConnectionState>>,
     peer_device_id: Arc<RwLock<Option<Uuid>>>,
-) {
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     loop {
         match read_frame(&mut read_half).await {
             Ok(Some(packet)) => {
@@ -246,13 +261,15 @@ async fn read_loop(
     }
 }
 
-/// Write loop: encode queued packets and write them to the socket in order.
-async fn write_loop(
-    mut write_half: OwnedWriteHalf,
+/// Write loop: encode queued packets and write them to the stream in order.
+async fn write_loop<S>(
+    mut write_half: WriteHalf<S>,
     mut outgoing: mpsc::UnboundedReceiver<Packet>,
     state: Arc<RwLock<ConnectionState>>,
     event_tx: broadcast::Sender<Event>,
-) {
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     while let Some(packet) = outgoing.recv().await {
         let frame = protocol::encode_frame(&packet);
         if let Err(e) = write_half.write_all(&frame).await {
