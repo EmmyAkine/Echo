@@ -16,3 +16,18 @@
 # before running the cargo build command.
 [target.aarch64-linux-android]
 linker = "C:/Users/Emmy2/AppData/Local/Android/Sdk/ndk/30.0.15729638/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android24-clang.cmd"
+
+# Milestone 11: `ring` (pulled in by rcgen) compiles vendored C for the Android
+# target, and its `cc` build script defaults to a `<triple>-clang` name that the
+# NDK does not ship (it ships generic clang.exe + versioned .cmd wrappers).
+# Expose the NDK compiler/archiver explicitly so C code cross-compiles for
+# aarch64-linux-android without requiring the NDK bin dir on PATH.
+[env]
+# Note: `cc` (used by ring's C build) only derives a VERSIONED --target like
+# aarch64-linux-android24 when the compiler filename looks like an NDK wrapper,
+# i.e. the part before the final '-' contains "android". Plain clang.exe makes
+# cc emit the unversioned "aarch64-linux-android", which NDK 30's sysroot
+# rejects. So point CC at the versioned .cmd wrapper (cc rewrites it internally
+# to clang.exe + --target=aarch64-linux-android24).
+CC_aarch64-linux-android = "C:/Users/Emmy2/AppData/Local/Android/Sdk/ndk/30.0.15729638/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android24-clang.cmd"
+AR_aarch64-linux-android = "C:/Users/Emmy2/AppData/Local/Android/Sdk/ndk/30.0.15729638/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"

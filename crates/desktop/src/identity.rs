@@ -1,11 +1,16 @@
 //! Device identity persistence for the desktop build.
 //!
-//! [`FileIdentityStore`] stores the device UUID in a plain-text file. For the
-//! MVP this sits in the working directory; see the TODO in
-//! `get_or_create_device_id` about the eventual per-user config directory.
+//! Two stores live here, both plain-text files in the working directory for the
+//! MVP:
+//!
+//! * [`FileIdentityStore`] — the device UUID (Milestone 4).
+//! * [`FileKeyStore`] — the persistent Ed25519 signing key (Milestone 11),
+//!   stored as lowercase hex of the 32-byte seed.
 
 use std::path::PathBuf;
 
+use ed25519_dalek::SigningKey;
+use transport::keys::{self, KeyStore};
 use transport::IdentityStore;
 use uuid::Uuid;
 
@@ -46,5 +51,42 @@ impl IdentityStore for FileIdentityStore {
             ),
         }
         id
+    }
+}
+
+/// A [`KeyStore`] backed by a file containing the 32-byte seed as hex (Milestone 11).
+pub struct FileKeyStore {
+    path: PathBuf,
+}
+
+impl FileKeyStore {
+    /// Create a store persisting the signing key at `path`.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+}
+
+impl KeyStore for FileKeyStore {
+    fn get_or_create_keypair(&self) -> SigningKey {
+        if let Ok(contents) = std::fs::read_to_string(&self.path) {
+            if let Some(key) = keys::seed_from_hex(&contents) {
+                return key;
+            }
+            tracing::warn!(
+                path = ?self.path,
+                "key file holds an invalid seed; generating a new one"
+            );
+        }
+
+        let key = keys::new_signing_key();
+        match std::fs::write(&self.path, keys::seed_hex(&key)) {
+            Ok(()) => tracing::info!(path = ?self.path, "persisted new signing key"),
+            Err(e) => tracing::warn!(
+                error = %e,
+                path = ?self.path,
+                "failed to persist signing key; running with an ephemeral key"
+            ),
+        }
+        key
     }
 }

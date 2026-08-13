@@ -17,3 +17,4 @@ transport = { path = "../transport" }
 uuid = "1"
 log = "0.4"
 tracing = { version = "0.1", features = ["log"] }
+ed25519-dalek = "2"

@@ -14,6 +14,7 @@ use tokio::sync::{broadcast, mpsc, RwLock};
 use uuid::Uuid;
 
 pub mod discovery;
+pub mod keys;
 pub mod manager;
 pub mod phone;
 

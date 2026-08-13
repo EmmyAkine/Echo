@@ -8,8 +8,22 @@
 
 use crate::{Connection, Event, IdentityStore, DISCOVERY_PORT, TCP_PORT};
 use protocol::{Capabilities, Packet, Platform, PROTOCOL_VERSION};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+/// Controls whether heartbeats are mirrored to the platform UI sink via
+/// `report(...)`. Off by default because heartbeats fire every few seconds and
+/// would otherwise flood the on-screen dev log, pushing the one-shot discovery
+/// and connect lines off the screen. Logcat always shows them (via `tracing`);
+/// this only gates the *on-screen* copy. `None` today; both platforms can flip
+/// it through a UI toggle (e.g. the Android dev build's "Log heartbeats" box).
+pub static HEARTBEAT_VISIBLE: AtomicBool = AtomicBool::new(false);
+
+/// Turn on-screen heartbeat reporting on or off (see [`HEARTBEAT_VISIBLE`]).
+pub fn set_heartbeat_visible(on: bool) {
+    HEARTBEAT_VISIBLE.store(on, Ordering::Relaxed);
+}
 
 /// Optional hook to report lifecycle milestones (running/connected/stopped) to
 /// a platform UI (e.g. the Android service's notification). `None` logs only.
@@ -140,8 +154,16 @@ async fn handle_phone_connection(
                 Ok(Event::PingReceived) => {
                     tracing::info!("received Ping; replying Pong");
                     let _ = conn.send(Packet::Pong);
+                    if HEARTBEAT_VISIBLE.load(Ordering::Relaxed) {
+                        report(status, "heartbeat: Ping received -> Pong sent");
+                    }
                 }
-                Ok(Event::PongReceived) => tracing::info!("received Pong"),
+                Ok(Event::PongReceived) => {
+                    tracing::info!("received Pong");
+                    if HEARTBEAT_VISIBLE.load(Ordering::Relaxed) {
+                        report(status, "heartbeat: Pong received");
+                    }
+                }
                 // StateChanged/ReconnectAttempt are emitted only by the
                 // manager's own event channel, never by a connection's loop.
                 Ok(Event::StateChanged { .. }) | Ok(Event::ReconnectAttempt { .. }) => {}

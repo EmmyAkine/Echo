@@ -4,6 +4,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.util.Log
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -49,6 +50,17 @@ class MainActivity : AppCompatActivity() {
             setTextIsSelectable(true)
         }
 
+        val heartbeatCheckBox = CheckBox(this).apply {
+            text = getString(R.string.log_heartbeats)
+            // Default off matches Rust HEARTBEAT_VISIBLE (heartbeats fire every
+            // few seconds and would otherwise flood the on-screen log).
+            isChecked = false
+            setOnCheckedChangeListener { _, isChecked ->
+                EchoBridge.setHeartbeatLogging(isChecked)
+                appendLine(if (isChecked) "heartbeat logging: on" else "heartbeat logging: off")
+            }
+        }
+
         setContentView(
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -59,6 +71,7 @@ class MainActivity : AppCompatActivity() {
                         addView(stopButton)
                     }
                 )
+                addView(heartbeatCheckBox)
                 addView(
                     ScrollView(this.context).apply {
                         addView(logView)

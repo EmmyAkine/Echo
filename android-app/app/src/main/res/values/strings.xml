@@ -3,4 +3,5 @@
     <string name="start_echo">Start Echo</string>
     <string name="stop_echo">Stop Echo</string>
     <string name="running">Echo is running</string>
+    <string name="log_heartbeats">Log heartbeats</string>
 </resources>

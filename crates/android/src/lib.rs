@@ -12,11 +12,12 @@
 //! directory path (Rust cannot call `Context.getFilesDir()` itself).
 
 use jni::objects::{GlobalRef, JObject, JString, JValue};
-use jni::sys::{jobject, jstring};
+use jni::sys::{jboolean, jobject, jstring};
 use jni::{JNIEnv, JavaVM};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::mpsc;
+use transport::keys::{self, KeyStore};
 use transport::phone::StatusSink;
 use transport::IdentityStore;
 
@@ -55,6 +56,35 @@ impl IdentityStore for AndroidIdentityStore {
         let id = uuid::Uuid::new_v4();
         let _ = std::fs::write(&self.path, id.to_string());
         id
+    }
+}
+
+/// Persistent Ed25519 keypair in app-private storage (Milestone 11).
+///
+/// Stored the same way as the desktop's [`FileKeyStore`] — lowercase hex of the
+/// 32-byte seed — so both platforms share one persistence shape. TLS (M12) and
+/// anchor trust (M13/M14) consume this keypair; here we just derive and log the
+/// self-signed certificate's fingerprint so it's visible in Logcat at startup.
+struct AndroidFileKeyStore {
+    path: PathBuf,
+}
+
+impl AndroidFileKeyStore {
+    fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+}
+
+impl KeyStore for AndroidFileKeyStore {
+    fn get_or_create_keypair(&self) -> ed25519_dalek::SigningKey {
+        if let Ok(contents) = std::fs::read_to_string(&self.path) {
+            if let Some(key) = keys::seed_from_hex(&contents) {
+                return key;
+            }
+        }
+        let key = keys::new_signing_key();
+        let _ = std::fs::write(&self.path, keys::seed_hex(&key));
+        key
     }
 }
 
@@ -139,7 +169,22 @@ fn start_phone_role(storage_path: String, status: Option<StatusSink>) {
     let (tx, rx) = mpsc::unbounded_channel::<()>();
     *guard = Some(tx);
 
-    let identity = AndroidIdentityStore::new(PathBuf::from(storage_path).join("echo_device_id"));
+    let identity = AndroidIdentityStore::new(PathBuf::from(&storage_path).join("echo_device_id"));
+
+    // Milestone 11: persistent keypair + fingerprint, logged in Logcat at startup
+    // (this same value is what M13/M14 pairing codes will compare against).
+    let keystore = AndroidFileKeyStore::new(PathBuf::from(&storage_path).join("echo_device_key"));
+    let key = keystore.get_or_create_keypair();
+    match keys::build_self_signed_cert(&key) {
+        Ok(cert) => {
+            let fp = keys::cert_fingerprint(cert.der().as_ref());
+            tracing::info!(
+                fingerprint = %keys::fingerprint_hex(&fp),
+                "device cert fingerprint"
+            );
+        }
+        Err(e) => tracing::warn!(error = %e, "failed to build self-signed device cert"),
+    }
 
     std::thread::Builder::new()
         .name("echo-phone-role".to_string())
@@ -170,5 +215,20 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_stopEchoService<'local>(
     if let Some(tx) = shutdown_tx().lock().unwrap().take() {
         let _ = tx.send(());
     }
+}
+
+/// Toggle whether heartbeats are mirrored to the on-screen dev log.
+///
+/// Rust-side `transport::phone::HEARTBEAT_VISIBLE` gates only the *on-screen*
+/// copy; Logcat always shows heartbeats. Kotlin's dev build "Log heartbeats"
+/// checkbox drives this. There's no running service requirement here, so it can
+/// be toggled from the activity before/while the service runs.
+#[no_mangle]
+pub extern "system" fn Java_com_echo_android_EchoBridge_setHeartbeatLogging<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    enabled: jboolean,
+) {
+    transport::phone::set_heartbeat_visible(enabled != 0);
 }
 

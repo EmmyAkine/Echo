@@ -43,4 +43,11 @@ object EchoBridge {
 
     /** Stop the running phone role. */
     external fun stopEchoService()
+
+    /**
+     * Toggle whether the phone role mirrors heartbeat lines to the on-screen
+     * dev log (Rust `transport::phone::HEARTBEAT_VISIBLE`). Off by default so
+     * pings don't flood the UI; Logcat always shows them regardless.
+     */
+    external fun setHeartbeatLogging(enabled: Boolean)
 }

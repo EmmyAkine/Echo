@@ -4,6 +4,8 @@ use identity::FileIdentityStore;
 use std::path::PathBuf;
 use tokio::io::AsyncBufReadExt;
 use tracing_subscriber::EnvFilter;
+use transport::keys as keys;
+use transport::keys::KeyStore;
 use transport::{manager::ConnectionManager, Event, IdentityStore};
 
 #[tokio::main]
@@ -19,6 +21,18 @@ async fn main() {
     let identity = FileIdentityStore::new(PathBuf::from("echo_device_id"));
     let device_id = identity.get_or_create_device_id();
     tracing::info!(%device_id, "device id loaded");
+
+    // Persistent Ed25519 keypair (Milestone 11): anchor for future trust via
+    // the self-signed certificate's SHA-256 fingerprint (M13/M14 pairing).
+    let keystore = identity::FileKeyStore::new(PathBuf::from("echo_device_key"));
+    let key = keystore.get_or_create_keypair();
+    match keys::build_self_signed_cert(&key) {
+        Ok(cert) => {
+            let fp = keys::cert_fingerprint(cert.der().as_ref());
+            tracing::info!(fingerprint = %keys::fingerprint_hex(&fp), "device cert fingerprint");
+        }
+        Err(e) => tracing::warn!(error = %e, "failed to build self-signed device cert"),
+    }
 
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
