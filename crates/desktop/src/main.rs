@@ -22,21 +22,43 @@ async fn main() {
     let device_id = identity.get_or_create_device_id();
     tracing::info!(%device_id, "device id loaded");
 
-    // Persistent Ed25519 keypair (Milestone 11): anchor for future trust via
-    // the self-signed certificate's SHA-256 fingerprint (M13/M14 pairing).
+    // Persistent Ed25519 keypair + self-signed cert (Milestone 11): anchor for
+    // trust via the SHA-256 fingerprint (M13/M14 pairing), and the identity
+    // material for mutual TLS (Milestone 12).
     let keystore = identity::FileKeyStore::new(PathBuf::from("echo_device_key"));
     let key = keystore.get_or_create_keypair();
-    match keys::build_self_signed_cert(&key) {
+    let cert = match keys::build_self_signed_cert(&key) {
         Ok(cert) => {
             let fp = keys::cert_fingerprint(cert.der().as_ref());
             tracing::info!(fingerprint = %keys::fingerprint_hex(&fp), "device cert fingerprint");
+            cert
         }
-        Err(e) => tracing::warn!(error = %e, "failed to build self-signed device cert"),
-    }
+        Err(e) => {
+            tracing::error!(error = %e, "failed to build self-signed device cert; cannot run TLS");
+            return;
+        }
+    };
+
+    // Mutual-TLS configs (Milestone 12): accept-any verifier on both sides for
+    // now — M13 replaces it with a fingerprint-pinning trust check.
+    let tls_client = match transport::tls::client_config(&key, &cert) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to build TLS client config");
+            return;
+        }
+    };
+    let tls_server = match transport::tls::server_config(&key, &cert) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to build TLS server config");
+            return;
+        }
+    };
 
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
-        Some("--simulate-phone") => simulate_phone(&identity).await,
+        Some("--simulate-phone") => simulate_phone(&identity, tls_server).await,
         Some("--help") | Some("-h") => {
             println!("usage: desktop [--simulate-phone]");
             println!("  default: unified lifecycle mode (discover -> connect -> heartbeat)");
@@ -44,16 +66,17 @@ async fn main() {
         // Unified lifecycle mode (Milestone 6): anything else drives the
         // ConnectionManager through discovery, connect, heartbeat, and the
         // clean-disconnect path.
-        _ => run_manager().await,
+        _ => run_manager(tls_client).await,
     }
 }
 
-/// Unified desktop mode: drive the [`ConnectionManager`], log every event it
-/// emits, and finish when the lifecycle reaches a terminal state.
-async fn run_manager() {
+/// Unified desktop mode: drive the [`ConnectionManager`] (which wraps every
+/// connection in mutual TLS), log every event it emits, and finish when the
+/// lifecycle reaches a terminal state.
+async fn run_manager(tls_client: transport::tls::TlsClientConfig) {
     let (event_tx, _) = tokio::sync::broadcast::channel::<Event>(32);
     let mut events = event_tx.subscribe();
-    let mut manager = ConnectionManager::new();
+    let mut manager = ConnectionManager::new(tls_client);
 
     let mut run_task = tokio::spawn(async move { manager.run(event_tx).await });
 
@@ -100,7 +123,7 @@ fn log_event(event: &Event) {
 /// the desktop simulator and the Android device run identical phone-side code
 /// (Milestone 9). A non-empty line on stdin still triggers a clean shutdown,
 /// matching the pre de-duplication behaviour.
-async fn simulate_phone(identity: &dyn IdentityStore) {
+async fn simulate_phone(identity: &dyn IdentityStore, tls: transport::tls::TlsServerConfig) {
     let (shutdown_tx, shutdown_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     // Any non-empty stdin line requests a clean shutdown (a sender is kept
     // alive here so stdin EOF can never be mistaken for a shutdown request).
@@ -121,7 +144,7 @@ async fn simulate_phone(identity: &dyn IdentityStore) {
         }
     });
 
-    transport::phone::run_phone(identity, "Simulated Phone", shutdown_rx, None).await;
+    transport::phone::run_phone(identity, "Simulated Phone", tls, shutdown_rx, None).await;
 }
 
 async fn wait_for_ctrl_c() {

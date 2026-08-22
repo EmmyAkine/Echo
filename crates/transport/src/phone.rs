@@ -8,6 +8,7 @@
 
 use crate::{Connection, Event, IdentityStore, DISCOVERY_PORT, TCP_PORT};
 use protocol::{Capabilities, Packet, Platform, PROTOCOL_VERSION};
+use rustls::ServerConfig;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -49,9 +50,14 @@ pub fn device_info(identity: &dyn IdentityStore, name: &str) -> Packet {
 
 /// Run the phone role: answer discovery and serve manager-initiated TCP
 /// connections until `shutdown` fires.
+///
+/// `tls` is the mutual-TLS server configuration (Milestone 12) — every accepted
+/// TCP stream is wrapped in TLS (via `TlsAcceptor`) before any Echo framing
+/// bytes are read or written.
 pub async fn run_phone(
     identity: &dyn IdentityStore,
     name: &str,
+    tls: Arc<ServerConfig>,
     mut shutdown: mpsc::UnboundedReceiver<()>,
     status: Option<StatusSink>,
 ) {
@@ -112,17 +118,34 @@ pub async fn run_phone(
                     }
                 };
                 tracing::info!(%peer, "accepted TCP connection");
-                handle_phone_connection(stream, &mut shutdown, &status).await;
+                let acceptor = tokio_rustls::TlsAcceptor::from(tls.clone());
+                let tls_stream = match acceptor.accept(stream).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::warn!(error = %e, %peer, "TLS accept/handshake failed");
+                        continue;
+                    }
+                };
+                tracing::info!(%peer, "TLS handshake complete");
+                // Unify the server-side TLS stream type so the shared
+                // `handle_phone_connection` (and `Connection`) don't care which
+                // side produced it.
+                let unified: tokio_rustls::TlsStream<tokio::net::TcpStream> =
+                    tokio_rustls::TlsStream::Server(tls_stream);
+                handle_phone_connection(unified, &mut shutdown, &status).await;
             }
         }
     }
 }
 
 
-/// Serve one manager-initiated TCP connection from the phone side: send
+/// Serve one manager-initiated TLS connection from the phone side: send
 /// `Hello`, reply `Pong` to heartbeats, and send a clean `Goodbye` on shutdown.
+///
+/// `stream` is already TLS-wrapped (`TlsStream<TcpStream>`) by the caller —
+/// the framing/message code never sees plaintext.
 async fn handle_phone_connection(
-    stream: tokio::net::TcpStream,
+    stream: tokio_rustls::TlsStream<tokio::net::TcpStream>,
     shutdown_rx: &mut mpsc::UnboundedReceiver<()>,
     status: &Option<StatusSink>,
 ) {

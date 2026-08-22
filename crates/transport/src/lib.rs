@@ -17,6 +17,7 @@ pub mod discovery;
 pub mod keys;
 pub mod manager;
 pub mod phone;
+pub mod tls;
 
 /// TCP port used for Echo connections (advertised in `DeviceInfo`).
 pub const TCP_PORT: u16 = 7420;

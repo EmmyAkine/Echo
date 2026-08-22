@@ -9,7 +9,10 @@
 use crate::{discovery, Connection, ConnectionState, Event, DISCOVERY_PORT, GOODBYE_REASON};
 use protocol::Packet;
 use rand::Rng;
+use rustls::pki_types::ServerName;
+use rustls::ClientConfig;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::broadcast;
@@ -42,18 +45,18 @@ fn backoff_delay(attempt: u32) -> Duration {
 }
 
 /// Owns the full connect lifecycle and reports transitions as events.
-pub struct ConnectionManager;
-
-impl Default for ConnectionManager {
-    fn default() -> Self {
-        Self::new()
-    }
+///
+/// `tls` is the mutual-TLS client configuration (Milestone 12) every outbound
+/// TCP connection is wrapped with before the Echo framing begins. Both peers
+/// present certificates, so the manager always connects over TLS.
+pub struct ConnectionManager {
+    tls: Arc<ClientConfig>,
 }
 
 impl ConnectionManager {
-    /// Create an empty manager. State lives across a single `run` call.
-    pub fn new() -> Self {
-        Self
+    /// Create a manager that wraps every connection in mutual TLS using `config`.
+    pub fn new(tls: Arc<ClientConfig>) -> Self {
+        Self { tls }
     }
 
     /// Run the lifecycle until a terminal clean disconnect.
@@ -273,8 +276,8 @@ impl ConnectionManager {
         }
     }
 
-    /// Open the TCP connection to the discovered device and complete the
-    /// `Hello` handshake.
+    /// Open the TCP connection to the discovered device, wrap it in mutual TLS,
+    /// and complete the `Hello` handshake (Milestone 12).
     async fn connect(&self, requester: SocketAddr, info: PeerInfo) -> Option<Connection> {
         let peer_addr = SocketAddr::new(requester.ip(), info.tcp_port);
         let stream = match TcpStream::connect(peer_addr).await {
@@ -284,7 +287,23 @@ impl ConnectionManager {
                 return None;
             }
         };
-        let conn = match Connection::from_stream(stream).await {
+
+        // Milestone 12: wrap the raw TCP stream in mutual TLS before any Echo
+        // framing bytes hit the wire. `server_name` is the peer's IP (rustls
+        // supports IP SNI; the accept-any verifier ignores it anyway).
+        let server_name = ServerName::try_from(requester.ip()).ok()?;
+        let tls_stream = match tokio_rustls::TlsConnector::from(self.tls.clone())
+            .connect(server_name, stream)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!(error = %e, %peer_addr, "TLS handshake failed");
+                return None;
+            }
+        };
+
+        let conn = match Connection::from_stream(tls_stream).await {
             Ok(c) => c,
             Err(e) => {
                 tracing::error!(error = %e, "failed to spawn Connection");

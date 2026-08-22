@@ -171,20 +171,36 @@ fn start_phone_role(storage_path: String, status: Option<StatusSink>) {
 
     let identity = AndroidIdentityStore::new(PathBuf::from(&storage_path).join("echo_device_id"));
 
-    // Milestone 11: persistent keypair + fingerprint, logged in Logcat at startup
-    // (this same value is what M13/M14 pairing codes will compare against).
+    // Milestone 11: persistent keypair + self-signed cert; fingerprint logged at
+    // startup (this same value is what M13/M14 pairing codes compare against).
     let keystore = AndroidFileKeyStore::new(PathBuf::from(&storage_path).join("echo_device_key"));
     let key = keystore.get_or_create_keypair();
-    match keys::build_self_signed_cert(&key) {
+    let cert = match transport::keys::build_self_signed_cert(&key) {
         Ok(cert) => {
-            let fp = keys::cert_fingerprint(cert.der().as_ref());
+            let fp = transport::keys::cert_fingerprint(cert.der().as_ref());
             tracing::info!(
-                fingerprint = %keys::fingerprint_hex(&fp),
+                fingerprint = %transport::keys::fingerprint_hex(&fp),
                 "device cert fingerprint"
             );
+            cert
         }
-        Err(e) => tracing::warn!(error = %e, "failed to build self-signed device cert"),
-    }
+        Err(e) => {
+            tracing::error!(error = %e, "failed to build self-signed device cert; phone role cannot start");
+            *shutdown_tx().lock().unwrap() = None;
+            return;
+        }
+    };
+
+    // Mutual-TLS server config (Milestone 12): accept-any client verifier for
+    // now, replaced by trust enforcement in M13/M14.
+    let tls_server = match transport::tls::server_config(&key, &cert) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to build TLS server config; phone role cannot start");
+            *shutdown_tx().lock().unwrap() = None;
+            return;
+        }
+    };
 
     std::thread::Builder::new()
         .name("echo-phone-role".to_string())
@@ -199,7 +215,9 @@ fn start_phone_role(storage_path: String, status: Option<StatusSink>) {
                     return;
                 }
             };
-            rt.block_on(transport::phone::run_phone(&identity, "Echo Phone", rx, status));
+            rt.block_on(transport::phone::run_phone(
+                &identity, "Echo Phone", tls_server, rx, status,
+            ));
             *shutdown_tx().lock().unwrap() = None;
         })
         .ok();
