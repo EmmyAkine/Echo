@@ -18,6 +18,7 @@ pub mod keys;
 pub mod manager;
 pub mod phone;
 pub mod tls;
+pub mod trust;
 
 /// TCP port used for Echo connections (advertised in `DeviceInfo`).
 pub const TCP_PORT: u16 = 7420;
@@ -73,6 +74,20 @@ pub enum Event {
         attempt: u32,
         next_delay: std::time::Duration,
     },
+    /// A connecting peer is not in the `TrustStore`; the human must confirm
+    /// the SAS pairing `code` (shown on both screens) before the connection
+    /// proceeds to `Hello`. `peer_fingerprint` is the peer's cert fingerprint
+    /// (Milestone 13).
+    PairingRequired {
+        code: String,
+        peer_fingerprint: [u8; 32],
+    },
+    /// The human confirmed the pending pairing; the connection is trusted and
+    /// proceeds to the normal `Hello` handshake.
+    PairingConfirmed,
+    /// The human rejected the pending pairing; the connection was torn down
+    /// and is never retried (a deliberate refusal, not an M7-class drop).
+    PairingRejected,
 }
 
 /// Reason recorded when a clean `Goodbye` closes a connection. Used later to

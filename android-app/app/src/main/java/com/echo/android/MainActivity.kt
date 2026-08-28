@@ -19,6 +19,8 @@ import androidx.core.content.ContextCompat
 class MainActivity : AppCompatActivity() {
 
     private lateinit var logView: TextView
+    private lateinit var confirmButton: Button
+    private lateinit var rejectButton: Button
     private var uiListener: ((String) -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -61,6 +63,29 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // M13: approve/refuse a first-connect pairing request. Disabled until a
+        // "PAIRING_REQUIRED" line arrives from the phone role.
+        confirmButton = Button(this).apply {
+            text = getString(R.string.confirm_pairing)
+            isEnabled = false
+            setOnClickListener {
+                EchoBridge.confirmPairing()
+                appendLine("pairing: confirmed")
+            }
+        }
+        rejectButton = Button(this).apply {
+            text = getString(R.string.reject_pairing)
+            isEnabled = false
+            setOnClickListener {
+                EchoBridge.rejectPairing()
+                appendLine("pairing: rejected")
+            }
+        }
+        fun setPairingButtons(active: Boolean) {
+            confirmButton.isEnabled = active
+            rejectButton.isEnabled = active
+        }
+
         setContentView(
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -73,6 +98,13 @@ class MainActivity : AppCompatActivity() {
                 )
                 addView(heartbeatCheckBox)
                 addView(
+                    LinearLayout(this.context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        addView(confirmButton)
+                        addView(rejectButton)
+                    }
+                )
+                addView(
                     ScrollView(this.context).apply {
                         addView(logView)
                     }
@@ -81,8 +113,24 @@ class MainActivity : AppCompatActivity() {
         )
 
         // Wire the on-screen log to Rust status lines (EchoLog is a singleton,
-        // so even lines emitted before this registration get replayed).
-        uiListener = { line -> runOnUiThread { appendLine(line) } }
+        // so even lines emitted before this registration get replayed). The
+        // pairing buttons enable only while a code is actually being shown.
+        uiListener = { line ->
+            runOnUiThread {
+                when {
+                    line.startsWith("PAIRING_REQUIRED") -> {
+                        setPairingButtons(true)
+                        appendLine(line)
+                    }
+                    line.startsWith("PAIRING_CONFIRMED") || line.startsWith("PAIRING_REJECTED") ->
+                        appendLine("$line — buttons reset")
+                    else -> appendLine(line)
+                }
+                if (line.startsWith("PAIRING_CONFIRMED") || line.startsWith("PAIRING_REJECTED")) {
+                    setPairingButtons(false)
+                }
+            }
+        }
         EchoLog.addListener(uiListener!!)
         setButtonsFromState()
     }

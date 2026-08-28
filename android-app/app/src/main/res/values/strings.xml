@@ -4,4 +4,6 @@
     <string name="stop_echo">Stop Echo</string>
     <string name="running">Echo is running</string>
     <string name="log_heartbeats">Log heartbeats</string>
+    <string name="confirm_pairing">Confirm Pairing</string>
+    <string name="reject_pairing">Reject Pairing</string>
 </resources>

@@ -7,6 +7,7 @@
 //! exponential backoff and jitter (Milestone 7).
 
 use crate::{discovery, Connection, ConnectionState, Event, DISCOVERY_PORT, GOODBYE_REASON};
+use crate::trust::{self, PairingContext};
 use protocol::Packet;
 use rand::Rng;
 use rustls::pki_types::ServerName;
@@ -35,6 +36,17 @@ enum DisconnectCause {
     Unexpected,
 }
 
+/// Result of one full connect attempt (TCP + TLS + trust gate).
+enum ConnectOutcome {
+    /// The connection is established and the manager may proceed to `run_connected`.
+    Connected(Connection),
+    /// Transport/TLS failure: M7 may retry with backoff.
+    Failed,
+    /// The human refused the pairing prompt: the attempt is terminal and must
+    /// NOT be retried (a deliberate refusal, not an unexpected drop).
+    Rejected,
+}
+
 /// Exponential backoff delay for a reconnect attempt:
 /// `min(30s, 1s * 2^attempt)` with ±20% random jitter.
 fn backoff_delay(attempt: u32) -> Duration {
@@ -49,14 +61,21 @@ fn backoff_delay(attempt: u32) -> Duration {
 /// `tls` is the mutual-TLS client configuration (Milestone 12) every outbound
 /// TCP connection is wrapped with before the Echo framing begins. Both peers
 /// present certificates, so the manager always connects over TLS.
+///
+/// `pairing` carries the M13 trust gate ingredients: this device's own cert
+/// fingerprint, the platform's [`TrustStore`](crate::trust::TrustStore), and
+/// the [`PairingControl`](crate::trust::PairingControl) handle the application
+/// layer uses to answer a first-connect prompt.
 pub struct ConnectionManager {
     tls: Arc<ClientConfig>,
+    pairing: PairingContext,
 }
 
 impl ConnectionManager {
-    /// Create a manager that wraps every connection in mutual TLS using `config`.
-    pub fn new(tls: Arc<ClientConfig>) -> Self {
-        Self { tls }
+    /// Create a manager that wraps every connection in mutual TLS using `config`
+    /// and gates first connections on the M13 trust store.
+    pub fn new(tls: Arc<ClientConfig>, pairing: PairingContext) -> Self {
+        Self { tls, pairing }
     }
 
     /// Run the lifecycle until a terminal clean disconnect.
@@ -100,10 +119,14 @@ impl ConnectionManager {
         )
         .await;
 
-        let conn = match self.connect(requester, info).await {
-            Some(conn) => conn,
-            None => {
+        let conn = match self.connect(&event_tx, requester, info).await {
+            ConnectOutcome::Connected(conn) => conn,
+            ConnectOutcome::Failed => {
                 tracing::error!("failed to connect to the discovered device");
+                return;
+            }
+            ConnectOutcome::Rejected => {
+                tracing::warn!("pairing rejected by the user; connection attempt ended (not retried)");
                 return;
             }
         };
@@ -145,25 +168,35 @@ impl ConnectionManager {
                     continue;
                 };
 
-                let Some(conn) = self.connect(requester, info).await else {
-                    attempt += 1;
-                    continue;
-                };
-
-                self.transition(
-                    &event_tx,
-                    ConnectionState::Reconnecting,
-                    ConnectionState::Connecting,
-                )
-                .await;
-                tracing::info!("reconnecting to the device");
-                self.transition(
-                    &event_tx,
-                    ConnectionState::Connecting,
-                    ConnectionState::Connected,
-                )
-                .await;
-                cause = self.run_connected(&event_tx, conn).await;
+                match self.connect(&event_tx, requester, info).await {
+                    ConnectOutcome::Connected(conn) => {
+                        self.transition(
+                            &event_tx,
+                            ConnectionState::Reconnecting,
+                            ConnectionState::Connecting,
+                        )
+                        .await;
+                        tracing::info!("reconnecting to the device");
+                        self.transition(
+                            &event_tx,
+                            ConnectionState::Connecting,
+                            ConnectionState::Connected,
+                        )
+                        .await;
+                        cause = self.run_connected(&event_tx, conn).await;
+                    }
+                    // A rejected pairing is a deliberate refusal: M7 must not
+                    // back off and retry it.
+                    ConnectOutcome::Rejected => {
+                        tracing::warn!("pairing rejected while reconnecting; stopping (not retried)");
+                        cause = DisconnectCause::Clean;
+                        break;
+                    }
+                    ConnectOutcome::Failed => {
+                        attempt += 1;
+                        continue;
+                    }
+                }
                 break;
             }
         }
@@ -277,21 +310,28 @@ impl ConnectionManager {
     }
 
     /// Open the TCP connection to the discovered device, wrap it in mutual TLS,
-    /// and complete the `Hello` handshake (Milestone 12).
-    async fn connect(&self, requester: SocketAddr, info: PeerInfo) -> Option<Connection> {
+    /// run the M13 trust gate on the peer's cert fingerprint, and complete the
+    /// `Hello` handshake.
+    async fn connect(
+        &mut self,
+        event_tx: &broadcast::Sender<Event>,
+        requester: SocketAddr,
+        info: PeerInfo,
+    ) -> ConnectOutcome {
         let peer_addr = SocketAddr::new(requester.ip(), info.tcp_port);
         let stream = match TcpStream::connect(peer_addr).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!(error = %e, %peer_addr, "TCP connect failed");
-                return None;
+                return ConnectOutcome::Failed;
             }
         };
 
         // Milestone 12: wrap the raw TCP stream in mutual TLS before any Echo
         // framing bytes hit the wire. `server_name` is the peer's IP (rustls
         // supports IP SNI; the accept-any verifier ignores it anyway).
-        let server_name = ServerName::try_from(requester.ip()).ok()?;
+        let server_name = ServerName::try_from(requester.ip())
+            .expect("ServerName is infallible from a concrete IpAddr");
         let tls_stream = match tokio_rustls::TlsConnector::from(self.tls.clone())
             .connect(server_name, stream)
             .await
@@ -299,15 +339,60 @@ impl ConnectionManager {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!(error = %e, %peer_addr, "TLS handshake failed");
-                return None;
+                return ConnectOutcome::Failed;
             }
         };
+
+        // Milestone 13: before any `Hello`, get the peer's cert fingerprint
+        // from the completed TLS session and check the trust store. The
+        // post-handshake session object is exposed through
+        // `CommonState::peer_certificates()` (first cert → M11 fingerprint).
+        let Some(peer_fp) = tls_stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|der| crate::keys::cert_fingerprint(der.as_ref()))
+        else {
+            tracing::error!(%peer_addr, "peer presented no certificate; cannot establish trust");
+            return ConnectOutcome::Failed;
+        };
+
+        if !self.pairing.is_trusted(&peer_fp) {
+            let code = trust::pairing_code(&self.pairing.local_fp, &peer_fp);
+            tracing::warn!(
+                code = %code,
+                fingerprint = %crate::keys::fingerprint_hex(&peer_fp),
+                "peer not trusted; pairing required"
+            );
+            let _ = event_tx.send(Event::PairingRequired {
+                code,
+                peer_fingerprint: peer_fp,
+            });
+            match trust::await_pairing(&self.pairing, &peer_fp, &info.name).await {
+                Ok(()) => {
+                    let _ = event_tx.send(Event::PairingConfirmed);
+                    tracing::info!(
+                        fingerprint = %crate::keys::fingerprint_hex(&peer_fp),
+                        "pairing confirmed; proceeding to Hello"
+                    );
+                }
+                Err(()) => {
+                    let _ = event_tx.send(Event::PairingRejected);
+                    tracing::warn!(
+                        fingerprint = %crate::keys::fingerprint_hex(&peer_fp),
+                        "pairing rejected; tearing connection down (no retry)"
+                    );
+                    return ConnectOutcome::Rejected;
+                }
+            }
+        }
 
         let conn = match Connection::from_stream(tls_stream).await {
             Ok(c) => c,
             Err(e) => {
                 tracing::error!(error = %e, "failed to spawn Connection");
-                return None;
+                return ConnectOutcome::Failed;
             }
         };
         let mut events = conn.subscribe();
@@ -325,26 +410,31 @@ impl ConnectionManager {
             match events.recv().await {
                 Ok(Event::Connected { device_id }) => {
                     tracing::info!(%device_id, "peer Hello received; handshake complete");
-                    return Some(conn);
+                    return ConnectOutcome::Connected(conn);
                 }
                 Ok(Event::PingReceived) => {
                     let _ = conn.send(Packet::Pong);
                 }
                 Ok(Event::PongReceived) => {}
                 Ok(Event::DeviceInfoReceived { .. }) => {}
-                // StateChanged and ReconnectAttempt are emitted only by the
-                // manager's own channel, never by a connection's read loop.
-                Ok(Event::StateChanged { .. }) | Ok(Event::ReconnectAttempt { .. }) => {}
+                // StateChanged, ReconnectAttempt, and the pairing events are
+                // emitted only around connect/pairing, never by a connection's
+                // read loop — ignore any stale copies during the handshake.
+                Ok(Event::StateChanged { .. })
+                | Ok(Event::ReconnectAttempt { .. })
+                | Ok(Event::PairingRequired { .. })
+                | Ok(Event::PairingConfirmed)
+                | Ok(Event::PairingRejected) => {}
                 Ok(Event::ErrorReceived { message }) => {
                     tracing::warn!(%message, "received Error event");
                 }
                 Ok(Event::Disconnected { reason }) => {
                     tracing::warn!(%reason, "peer disconnected during handshake");
-                    return None;
+                    return ConnectOutcome::Failed;
                 }
                 Err(_) => {
                     tracing::warn!("event stream closed during handshake");
-                    return None;
+                    return ConnectOutcome::Failed;
                 }
             }
         }
@@ -398,8 +488,14 @@ impl ConnectionManager {
                         last_alive = Instant::now();
                     }
                     // StateChanged is emitted only by the manager's own event
-                    // channel, never by a connection's read loop.
-                    Event::StateChanged { .. } | Event::ReconnectAttempt { .. } => {}
+                    // channel, never by a connection's read loop. The pairing
+                    // events are likewise emitted only around connect/pairing;
+                    // ignore any late copies during steady state.
+                    Event::StateChanged { .. }
+                    | Event::ReconnectAttempt { .. }
+                    | Event::PairingRequired { .. }
+                    | Event::PairingConfirmed
+                    | Event::PairingRejected => {}
                     Event::DeviceInfoReceived {
                         device_id,
                         name,

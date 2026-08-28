@@ -50,4 +50,13 @@ object EchoBridge {
      * pings don't flood the UI; Logcat always shows them regardless.
      */
     external fun setHeartbeatLogging(enabled: Boolean)
+
+    /**
+     * Answer an in-flight first-connect pairing prompt by trusting the peer
+     * (Rust Java_com_echo_android_EchoBridge_confirmPairing).
+     */
+    external fun confirmPairing()
+
+    /** Answer an in-flight first-connect pairing prompt by refusing the peer. */
+    external fun rejectPairing()
 }

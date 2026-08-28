@@ -7,6 +7,8 @@
 //! desktop simulator and the real device from drifting apart.
 
 use crate::{Connection, Event, IdentityStore, DISCOVERY_PORT, TCP_PORT};
+use crate::keys;
+use crate::trust::{self, PairingContext};
 use protocol::{Capabilities, Packet, Platform, PROTOCOL_VERSION};
 use rustls::ServerConfig;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,6 +62,7 @@ pub async fn run_phone(
     tls: Arc<ServerConfig>,
     mut shutdown: mpsc::UnboundedReceiver<()>,
     status: Option<StatusSink>,
+    pairing: PairingContext,
 ) {
     let udp = match tokio::net::UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)).await {
         Ok(s) => s,
@@ -132,15 +135,16 @@ pub async fn run_phone(
                 // side produced it.
                 let unified: tokio_rustls::TlsStream<tokio::net::TcpStream> =
                     tokio_rustls::TlsStream::Server(tls_stream);
-                handle_phone_connection(unified, &mut shutdown, &status).await;
+                handle_phone_connection(unified, &mut shutdown, &status, &pairing).await;
             }
         }
     }
 }
 
 
-/// Serve one manager-initiated TLS connection from the phone side: send
-/// `Hello`, reply `Pong` to heartbeats, and send a clean `Goodbye` on shutdown.
+/// Serve one manager-initiated TLS connection from the phone side: run the M13
+/// trust gate on the peer's cert fingerprint, then send `Hello`, reply `Pong`
+/// to heartbeats, and send a clean `Goodbye` on shutdown.
 ///
 /// `stream` is already TLS-wrapped (`TlsStream<TcpStream>`) by the caller —
 /// the framing/message code never sees plaintext.
@@ -148,7 +152,57 @@ async fn handle_phone_connection(
     stream: tokio_rustls::TlsStream<tokio::net::TcpStream>,
     shutdown_rx: &mut mpsc::UnboundedReceiver<()>,
     status: &Option<StatusSink>,
+    pairing: &PairingContext,
 ) {
+    // Milestone 13: before any `Hello`, get the peer's cert fingerprint from
+    // the completed TLS session and check the trust store. The phone side
+    // surfaces the pairing prompt through the status sink (the on-screen dev
+    // log / Android EchoStatusListener); the app layer answers via the shared
+    // PairingControl.
+    let Some(peer_fp) = stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .map(|der| keys::cert_fingerprint(der.as_ref()))
+    else {
+        tracing::warn!("peer presented no certificate; cannot establish trust; closing connection");
+        return;
+    };
+
+    if !pairing.is_trusted(&peer_fp) {
+        let code = trust::pairing_code(&pairing.local_fp, &peer_fp);
+        tracing::warn!(
+            code = %code,
+            fingerprint = %keys::fingerprint_hex(&peer_fp),
+            "peer not trusted; pairing required"
+        );
+        report(
+            status,
+            &format!(
+                "PAIRING_REQUIRED code={code} peer_fingerprint={}",
+                keys::fingerprint_hex(&peer_fp)
+            ),
+        );
+        match trust::await_pairing(pairing, &peer_fp, "Unknown device").await {
+            Ok(()) => {
+                report(status, "PAIRING_CONFIRMED");
+                tracing::info!(
+                    fingerprint = %keys::fingerprint_hex(&peer_fp),
+                    "pairing confirmed; sending Hello"
+                );
+            }
+            Err(()) => {
+                report(status, "PAIRING_REJECTED");
+                tracing::warn!(
+                    fingerprint = %keys::fingerprint_hex(&peer_fp),
+                    "pairing rejected; closing connection (no retry)"
+                );
+                return;
+            }
+        }
+    }
+
     let conn = match Connection::from_stream(stream).await {
         Ok(c) => c,
         Err(e) => {
@@ -189,7 +243,13 @@ async fn handle_phone_connection(
                 }
                 // StateChanged/ReconnectAttempt are emitted only by the
                 // manager's own event channel, never by a connection's loop.
-                Ok(Event::StateChanged { .. }) | Ok(Event::ReconnectAttempt { .. }) => {}
+                // Pairing events surface here via the status sink; any
+                // on-channel copy during steady state is ignored.
+                Ok(Event::StateChanged { .. })
+                | Ok(Event::ReconnectAttempt { .. })
+                | Ok(Event::PairingRequired { .. })
+                | Ok(Event::PairingConfirmed)
+                | Ok(Event::PairingRejected) => {}
                 Ok(Event::DeviceInfoReceived { device_id, name, .. }) => {
                     tracing::info!(%device_id, %name, "received DeviceInfo");
                 }

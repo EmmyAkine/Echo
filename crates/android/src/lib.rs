@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::mpsc;
 use transport::keys::{self, KeyStore};
 use transport::phone::StatusSink;
+use transport::trust::{FileTrustStore, PairingContext, PairingControl};
 use transport::IdentityStore;
 
 mod logcat;
@@ -27,8 +28,16 @@ mod logcat;
 /// second role from starting while one is already listening.
 static SHUTDOWN_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<()>>>> = OnceLock::new();
 
+/// Global handle to the *current* pairing prompt, so the JNI confirm/reject
+/// buttons can answer an in-flight `PairingRequired` from any thread.
+static PAIRING_CONTROL: OnceLock<Mutex<Option<PairingControl>>> = OnceLock::new();
+
 fn shutdown_tx() -> &'static Mutex<Option<mpsc::UnboundedSender<()>>> {
     SHUTDOWN_TX.get_or_init(|| Mutex::new(None))
+}
+
+fn pairing_control() -> &'static Mutex<Option<PairingControl>> {
+    PAIRING_CONTROL.get_or_init(|| Mutex::new(None))
 }
 
 /// Device identity persisted inside app-private storage (Milestone 9).
@@ -202,6 +211,18 @@ fn start_phone_role(storage_path: String, status: Option<StatusSink>) {
         }
     };
 
+    // M13 pairing gate: persists first-connect trust into app-private storage
+    // (same JSON shape the desktop uses) and answers prompts via JNI control.
+    let local_fp = transport::keys::cert_fingerprint(cert.der().as_ref());
+    let pairing = PairingContext::new(
+        local_fp,
+        Arc::new(FileTrustStore::new(
+            PathBuf::from(&storage_path).join("echo_trust"),
+        )),
+    );
+    // Give the JNI confirm/reject buttons a live handle to the in-flight prompt.
+    *pairing_control().lock().unwrap() = Some(pairing.control.clone());
+
     std::thread::Builder::new()
         .name("echo-phone-role".to_string())
         .spawn(move || {
@@ -216,9 +237,10 @@ fn start_phone_role(storage_path: String, status: Option<StatusSink>) {
                 }
             };
             rt.block_on(transport::phone::run_phone(
-                &identity, "Echo Phone", tls_server, rx, status,
+                &identity, "Echo Phone", tls_server, rx, status, pairing,
             ));
             *shutdown_tx().lock().unwrap() = None;
+            *pairing_control().lock().unwrap() = None;
         })
         .ok();
 }
@@ -248,5 +270,32 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_setHeartbeatLogging<'loc
     enabled: jboolean,
 ) {
     transport::phone::set_heartbeat_visible(enabled != 0);
+}
+
+/// Answer an in-flight first-connect pairing prompt by trusting the peer.
+///
+/// Safe to call only while the phone role is running and a `PairingRequired` is
+/// pending; the empty display name makes the pairing gate fall back to its
+/// default ("Unknown device") until a `DeviceInfo` supplies a real one.
+#[no_mangle]
+pub extern "system" fn Java_com_echo_android_EchoBridge_confirmPairing<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+) {
+    if let Some(control) = pairing_control().lock().unwrap().as_ref() {
+        control.confirm_pairing("");
+    }
+}
+
+/// Answer an in-flight first-connect pairing prompt by refusing the peer. The
+/// connection is torn down and not retried (a deliberate refusal).
+#[no_mangle]
+pub extern "system" fn Java_com_echo_android_EchoBridge_rejectPairing<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+) {
+    if let Some(control) = pairing_control().lock().unwrap().as_ref() {
+        control.reject_pairing();
+    }
 }
 

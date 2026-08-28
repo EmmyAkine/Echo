@@ -2,10 +2,12 @@ mod identity;
 
 use identity::FileIdentityStore;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::io::AsyncBufReadExt;
 use tracing_subscriber::EnvFilter;
 use transport::keys as keys;
 use transport::keys::KeyStore;
+use transport::trust::{FileTrustStore, PairingContext, TrustStore};
 use transport::{manager::ConnectionManager, Event, IdentityStore};
 
 #[tokio::main]
@@ -28,16 +30,14 @@ async fn main() {
     let keystore = identity::FileKeyStore::new(PathBuf::from("echo_device_key"));
     let key = keystore.get_or_create_keypair();
     let cert = match keys::build_self_signed_cert(&key) {
-        Ok(cert) => {
-            let fp = keys::cert_fingerprint(cert.der().as_ref());
-            tracing::info!(fingerprint = %keys::fingerprint_hex(&fp), "device cert fingerprint");
-            cert
-        }
+        Ok(cert) => cert,
         Err(e) => {
             tracing::error!(error = %e, "failed to build self-signed device cert; cannot run TLS");
             return;
         }
     };
+    let local_fp = keys::cert_fingerprint(cert.der().as_ref());
+    tracing::info!(fingerprint = %keys::fingerprint_hex(&local_fp), "device cert fingerprint");
 
     // Mutual-TLS configs (Milestone 12): accept-any verifier on both sides for
     // now — M13 replaces it with a fingerprint-pinning trust check.
@@ -58,7 +58,7 @@ async fn main() {
 
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
-        Some("--simulate-phone") => simulate_phone(&identity, tls_server).await,
+        Some("--simulate-phone") => simulate_phone(&identity, tls_server, local_fp).await,
         Some("--help") | Some("-h") => {
             println!("usage: desktop [--simulate-phone]");
             println!("  default: unified lifecycle mode (discover -> connect -> heartbeat)");
@@ -66,20 +66,27 @@ async fn main() {
         // Unified lifecycle mode (Milestone 6): anything else drives the
         // ConnectionManager through discovery, connect, heartbeat, and the
         // clean-disconnect path.
-        _ => run_manager(tls_client).await,
+        _ => run_manager(tls_client, local_fp).await,
     }
 }
 
 /// Unified desktop mode: drive the [`ConnectionManager`] (which wraps every
 /// connection in mutual TLS), log every event it emits, and finish when the
 /// lifecycle reaches a terminal state.
-async fn run_manager(tls_client: transport::tls::TlsClientConfig) {
+async fn run_manager(tls_client: transport::tls::TlsClientConfig, local_fp: [u8; 32]) {
     let (event_tx, _) = tokio::sync::broadcast::channel::<Event>(32);
     let mut events = event_tx.subscribe();
-    let mut manager = ConnectionManager::new(tls_client);
+    let trust: Arc<dyn TrustStore> =
+        Arc::new(FileTrustStore::new(PathBuf::from("echo_trust.json")));
+    let pairing = PairingContext::new(local_fp, trust);
+    let control = pairing.control.clone();
+    let mut manager = ConnectionManager::new(tls_client, pairing);
 
     let mut run_task = tokio::spawn(async move { manager.run(event_tx).await });
 
+    // The M13 pairing gate blocks until the human answers; answer `y`/`n` on
+    // stdin against the same `PairingControl` the manager installed.
+    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
     loop {
         tokio::select! {
             _ = &mut run_task => {
@@ -87,6 +94,27 @@ async fn run_manager(tls_client: transport::tls::TlsClientConfig) {
                 break;
             }
             res = events.recv() => match res {
+                Ok(Event::PairingRequired { code, peer_fingerprint }) => {
+                    tracing::warn!(
+                        code = %code, fingerprint = %keys::fingerprint_hex(&peer_fingerprint),
+                        "first-connect pairing required"
+                    );
+                    let mut line = String::new();
+                    if stdin.read_line(&mut line).await.is_ok() {
+                        match line.trim() {
+                            "y" | "Y" | "yes" => {
+                                tracing::info!("pairing confirmed on stdin");
+                                control.confirm_pairing("");
+                            }
+                            _ => {
+                                tracing::warn!("pairing rejected on stdin");
+                                control.reject_pairing();
+                            }
+                        }
+                    } else {
+                        control.reject_pairing();
+                    }
+                }
                 Ok(event) => log_event(&event),
                 Err(_) => {
                     tracing::warn!("event stream closed");
@@ -116,6 +144,15 @@ fn log_event(event: &Event) {
             attempt,
             next_delay,
         } => tracing::info!(attempt, next_delay = ?next_delay, "reconnect attempt scheduled"),
+        Event::PairingRequired {
+            code,
+            peer_fingerprint,
+        } => tracing::warn!(
+            %code, fingerprint = %keys::fingerprint_hex(peer_fingerprint),
+            "pairing required"
+        ),
+        Event::PairingConfirmed => tracing::info!("pairing confirmed"),
+        Event::PairingRejected => tracing::warn!("pairing rejected"),
     }
 }
 
@@ -123,7 +160,11 @@ fn log_event(event: &Event) {
 /// the desktop simulator and the Android device run identical phone-side code
 /// (Milestone 9). A non-empty line on stdin still triggers a clean shutdown,
 /// matching the pre de-duplication behaviour.
-async fn simulate_phone(identity: &dyn IdentityStore, tls: transport::tls::TlsServerConfig) {
+async fn simulate_phone(
+    identity: &dyn IdentityStore,
+    tls: transport::tls::TlsServerConfig,
+    local_fp: [u8; 32],
+) {
     let (shutdown_tx, shutdown_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     // Any non-empty stdin line requests a clean shutdown (a sender is kept
     // alive here so stdin EOF can never be mistaken for a shutdown request).
@@ -144,7 +185,11 @@ async fn simulate_phone(identity: &dyn IdentityStore, tls: transport::tls::TlsSe
         }
     });
 
-    transport::phone::run_phone(identity, "Simulated Phone", tls, shutdown_rx, None).await;
+    let pairing = PairingContext::new(
+        local_fp,
+        Arc::new(FileTrustStore::new(PathBuf::from("echo_trust.json"))),
+    );
+    transport::phone::run_phone(identity, "Simulated Phone", tls, shutdown_rx, None, pairing).await;
 }
 
 async fn wait_for_ctrl_c() {
