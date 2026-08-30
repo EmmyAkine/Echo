@@ -122,11 +122,14 @@ class MainActivity : AppCompatActivity() {
                         setPairingButtons(true)
                         appendLine(line)
                     }
-                    line.startsWith("PAIRING_CONFIRMED") || line.startsWith("PAIRING_REJECTED") ->
-                        appendLine("$line — buttons reset")
+                    line.startsWith("PAIRING_CONFIRMED") || line.startsWith("PAIRING_REJECTED")
+                            || line.startsWith("PAIRING_TIMEOUT") ->
+                        appendLine(line)
                     else -> appendLine(line)
                 }
-                if (line.startsWith("PAIRING_CONFIRMED") || line.startsWith("PAIRING_REJECTED")) {
+                if (line.startsWith("PAIRING_CONFIRMED") || line.startsWith("PAIRING_REJECTED")
+                    || line.startsWith("PAIRING_TIMEOUT")
+                ) {
                     setPairingButtons(false)
                 }
             }

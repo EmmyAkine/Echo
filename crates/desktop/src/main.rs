@@ -115,6 +115,37 @@ async fn run_manager(tls_client: transport::tls::TlsClientConfig, local_fp: [u8;
                         control.reject_pairing();
                     }
                 }
+                Ok(Event::TrustedPeerKeyChanged {
+                    device_id,
+                    old_fingerprint,
+                    new_fingerprint,
+                }) => {
+                    tracing::error!(
+                        %device_id,
+                        old = %keys::fingerprint_hex(&old_fingerprint),
+                        new = %keys::fingerprint_hex(&new_fingerprint),
+                        "TRUSTED DEVICE CHANGED ITS KEY - re-approval required"
+                    );
+                    print!(
+                        "Device {device_id} changed its identity key. Re-approve? (y/n): "
+                    );
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    let mut line = String::new();
+                    if stdin.read_line(&mut line).await.is_ok() {
+                        match line.trim() {
+                            "y" | "Y" | "yes" => {
+                                tracing::info!("key change accepted on stdin");
+                                control.confirm_pairing("");
+                            }
+                            _ => {
+                                tracing::warn!("key change rejected on stdin");
+                                control.reject_pairing();
+                            }
+                        }
+                    } else {
+                        control.reject_pairing();
+                    }
+                }
                 Ok(event) => log_event(&event),
                 Err(_) => {
                     tracing::warn!("event stream closed");
@@ -153,6 +184,20 @@ fn log_event(event: &Event) {
         ),
         Event::PairingConfirmed => tracing::info!("pairing confirmed"),
         Event::PairingRejected => tracing::warn!("pairing rejected"),
+        Event::TrustedPeerKeyChanged {
+            device_id,
+            old_fingerprint,
+            new_fingerprint,
+        } => tracing::error!(
+            %device_id,
+            old = %keys::fingerprint_hex(old_fingerprint),
+            new = %keys::fingerprint_hex(new_fingerprint),
+            "trusted device changed its key (re-approval prompted)"
+        ),
+        Event::UntrustedPeerRejected { fingerprint } => tracing::warn!(
+            fingerprint = %keys::fingerprint_hex(fingerprint),
+            "untrusted peer rejected (or pairing timed out)"
+        ),
     }
 }
 

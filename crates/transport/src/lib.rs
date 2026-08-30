@@ -88,6 +88,22 @@ pub enum Event {
     /// The human rejected the pending pairing; the connection was torn down
     /// and is never retried (a deliberate refusal, not an M7-class drop).
     PairingRejected,
+    /// Milestone 14: a previously-trusted device (matched by its stable
+    /// `device_id`) presented a *different* certificate fingerprint than the
+    /// one persisted for it. This is a signal of either a MITM or a replaced /
+    /// reset device, and must be surfaced as a more serious re-approval than
+    /// first-time pairing — never silently re-trusted.
+    TrustedPeerKeyChanged {
+        device_id: Uuid,
+        old_fingerprint: [u8; 32],
+        new_fingerprint: [u8; 32],
+    },
+    /// Milestone 14: an unrecognized / untrusted peer was not admitted — its
+    /// pairing prompt was rejected, or the 60-second pairing timeout elapsed
+    /// with no answer. Logged clearly on both sides.
+    UntrustedPeerRejected {
+        fingerprint: [u8; 32],
+    },
 }
 
 /// Reason recorded when a clean `Goodbye` closes a connection. Used later to

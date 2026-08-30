@@ -7,7 +7,7 @@
 //! exponential backoff and jitter (Milestone 7).
 
 use crate::{discovery, Connection, ConnectionState, Event, DISCOVERY_PORT, GOODBYE_REASON};
-use crate::trust::{self, PairingContext};
+use crate::trust::{self, GateDecision, PairingContext, PairingOutcome};
 use protocol::Packet;
 use rand::Rng;
 use rustls::pki_types::ServerName;
@@ -358,26 +358,54 @@ impl ConnectionManager {
             return ConnectOutcome::Failed;
         };
 
-        if !self.pairing.is_trusted(&peer_fp) {
+        // Milestone 13/14 trust gate. `peer_device_id` (the peer's stable UUID
+        // from its discovery `DeviceInfo`) lets us tell an already-paired device
+        // from a brand-new one, and (M14) detect when a *trusted* device
+        // presents a different key than the one we persisted.
+        let peer_device_id = info.device_id;
+        let decision = trust::classify_peer(&self.pairing, &peer_fp, &peer_device_id);
+
+        if decision != GateDecision::Trusted {
             let code = trust::pairing_code(&self.pairing.local_fp, &peer_fp);
-            tracing::warn!(
-                code = %code,
-                fingerprint = %crate::keys::fingerprint_hex(&peer_fp),
-                "peer not trusted; pairing required"
-            );
-            let _ = event_tx.send(Event::PairingRequired {
-                code,
-                peer_fingerprint: peer_fp,
-            });
-            match trust::await_pairing(&self.pairing, &peer_fp, &info.name).await {
-                Ok(()) => {
+            if let GateDecision::KeyChange { old_fingerprint: old } = decision {
+                let _ = event_tx.send(Event::TrustedPeerKeyChanged {
+                    device_id: peer_device_id,
+                    old_fingerprint: old,
+                    new_fingerprint: peer_fp,
+                });
+                tracing::error!(
+                    device = %peer_device_id,
+                    old = %crate::keys::fingerprint_hex(&old),
+                    new = %crate::keys::fingerprint_hex(&peer_fp),
+                    "trusted device presented a different key; re-approval required"
+                );
+            } else {
+                tracing::warn!(
+                    code = %code,
+                    fingerprint = %crate::keys::fingerprint_hex(&peer_fp),
+                    "peer not trusted; pairing required"
+                );
+                let _ = event_tx.send(Event::PairingRequired {
+                    code,
+                    peer_fingerprint: peer_fp,
+                });
+            }
+
+            match trust::await_pairing(&self.pairing, &peer_fp, Some(peer_device_id), &info.name)
+                .await
+            {
+                PairingOutcome::Confirmed => {
+                    // `trust` replaces any entry for this device_id, so a
+                    // key-change confirm atomically swaps the old fingerprint.
                     let _ = event_tx.send(Event::PairingConfirmed);
                     tracing::info!(
                         fingerprint = %crate::keys::fingerprint_hex(&peer_fp),
                         "pairing confirmed; proceeding to Hello"
                     );
                 }
-                Err(()) => {
+                // A deliberate refusal (button) or the 60s timeout both end the
+                // attempt without M7 reconnection backoff.
+                PairingOutcome::Rejected => {
                     let _ = event_tx.send(Event::PairingRejected);
                     tracing::warn!(
                         fingerprint = %crate::keys::fingerprint_hex(&peer_fp),
@@ -385,8 +413,25 @@ impl ConnectionManager {
                     );
                     return ConnectOutcome::Rejected;
                 }
+                PairingOutcome::TimedOut => {
+                    let _ = event_tx.send(Event::UntrustedPeerRejected {
+                        fingerprint: peer_fp,
+                    });
+                    tracing::warn!(
+                        fingerprint = %crate::keys::fingerprint_hex(&peer_fp),
+                        "pairing timed out after 60s; treating as a rejection (no retry)"
+                    );
+                    return ConnectOutcome::Rejected;
+                }
             }
         }
+
+        // Guard: we reach `Hello` only if the peer is already trusted, or a
+        // fresh `PairingConfirmed` just trusted it in this same attempt.
+        debug_assert!(
+            self.pairing.is_trusted(&peer_fp),
+            "no path to Hello without a trusted peer"
+        );
 
         let conn = match Connection::from_stream(tls_stream).await {
             Ok(c) => c,
@@ -424,7 +469,9 @@ impl ConnectionManager {
                 | Ok(Event::ReconnectAttempt { .. })
                 | Ok(Event::PairingRequired { .. })
                 | Ok(Event::PairingConfirmed)
-                | Ok(Event::PairingRejected) => {}
+                | Ok(Event::PairingRejected)
+                | Ok(Event::TrustedPeerKeyChanged { .. })
+                | Ok(Event::UntrustedPeerRejected { .. }) => {}
                 Ok(Event::ErrorReceived { message }) => {
                     tracing::warn!(%message, "received Error event");
                 }
@@ -495,7 +542,9 @@ impl ConnectionManager {
                     | Event::ReconnectAttempt { .. }
                     | Event::PairingRequired { .. }
                     | Event::PairingConfirmed
-                    | Event::PairingRejected => {}
+                    | Event::PairingRejected
+                    | Event::TrustedPeerKeyChanged { .. }
+                    | Event::UntrustedPeerRejected { .. } => {}
                     Event::DeviceInfoReceived {
                         device_id,
                         name,

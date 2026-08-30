@@ -106,6 +106,7 @@ fn seed_only_pkcs8_der(seed: &[u8; 32]) -> Vec<u8> {
     der
 }
 
+//noinspection SpellCheckingInspection
 /// Load a signing key's seed as an owned PKCS#8 `PrivateKeyDer`, the shape
 /// rustls's config builders want for mutual TLS (Milestone 12). Same DER bytes
 /// `build_self_signed_cert` feeds to rcgen/ring, so the key material is

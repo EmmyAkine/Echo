@@ -1,4 +1,4 @@
-//! Trust store + SAS pairing (Milestone 13).
+﻿//! Trust store + SAS pairing (Milestone 13) and trust enforcement (Milestone 14).
 //!
 //! This module holds everything needed for *first-connect trust*: a
 //! [`TrustStore`] trait for persisting "this fingerprint is a device I trust",
@@ -12,28 +12,44 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
+use uuid::Uuid;
 
 /// A store of device fingerprints this peer has explicitly trusted.
 ///
-/// Implementations are stateless file-backed wrappers over a path — exactly
-/// like [`crate::IdentityStore`] and [`crate::keys::KeyStore`] — so every
+/// Implementations are stateless file-backed wrappers over a path â€” exactly
+/// like [`crate::IdentityStore`] and [`crate::keys::KeyStore`] â€” so every
 /// method takes `&self` and the store can be shared behind an `Arc` while the
 /// connection path calls `trust()` on it mid-handshake. (The roadmap sketches
 /// `&mut self`, but that shape cannot flow through the shared-reference
 /// dependency-injection pattern this codebase already uses, nor through the
 /// `Arc<dyn TrustStore>` the pairing gate needs; the method set is the spec.)
+///
+/// Since Milestone 14 an entry also carries the trusted device's `device_id`
+/// (the stable [`Uuid`] from its `DeviceInfo`), so a connecting peer can be
+/// cross-referenced by identity as well as by fingerprint. That is what lets
+/// the gate tell \"this exact key is trusted\" from \"these are the same
+/// `device_id` but a *different* key\" â€” the M14 key-change detection.
 pub trait TrustStore: Send + Sync {
     /// Whether `fingerprint` has previously been trusted (and persisted).
     fn is_trusted(&self, fingerprint: &[u8; 32]) -> bool;
 
-    /// Persist a new trust entry for `fingerprint` with a human-readable name.
-    fn trust(&self, fingerprint: [u8; 32], display_name: String);
+    /// Persist a new trust entry for `fingerprint`, optionally associated with
+    /// the trusted device's stable `device_id` and a human-readable name.
+    ///
+    /// Replaces any previous entry for the same fingerprint or the same
+    /// `device_id` (no duplicate keys after a re-pair or a re-approval).
+    fn trust(&self, fingerprint: [u8; 32], device_id: Option<Uuid>, display_name: String);
 
     /// Remove a trust entry, if present.
     fn forget(&self, fingerprint: &[u8; 32]);
+
+    /// The fingerprint persisted for a trusted `device_id`, if such an entry
+    /// exists. Lets the pairing gate detect \"same device, new key\".
+    fn fingerprint_for_device(&self, device_id: &Uuid) -> Option<[u8; 32]>;
 }
 
 /// One trusted-device record as persisted by [`TrustStore`] implementations.
@@ -43,7 +59,7 @@ pub trait TrustStore: Send + Sync {
 ///
 /// ```json
 /// {
-///   "a1b2c3…": { "display_name": "Echo Phone", "paired_at": 1693000000 }
+///   "a1b2c3â€¦": { "display_name": "Echo Phone", "paired_at": 1693000000 }
 /// }
 /// ```
 ///
@@ -53,6 +69,7 @@ pub trait TrustStore: Send + Sync {
 pub struct TrustRecord {
     pub display_name: String,
     pub paired_at: u64,
+    pub device_id: Option<Uuid>,
 }
 
 /// Serialize a set of `(fingerprint_hex, record)` entries into the shared JSON
@@ -72,6 +89,11 @@ pub fn encode_trust_json(entries: &[(String, TrustRecord)]) -> String {
         body.push_str(&json_escape(&rec.display_name));
         body.push_str("\",\"paired_at\":");
         body.push_str(&rec.paired_at.to_string());
+        if let Some(id) = &rec.device_id {
+            body.push_str(",\"device_id\":\"");
+            body.push_str(&id.to_string());
+            body.push('"');
+        }
         body.push('}');
     }
     format!("{{{body}}}")
@@ -104,6 +126,7 @@ pub fn decode_trust_json(text: &str) -> Vec<(String, TrustRecord)> {
         }
         let mut display_name = String::new();
         let mut paired_at: u64 = 0;
+        let mut device_id: Option<Uuid> = None;
         loop {
             i = skip_ws(text, i);
             let Some(field) = read_string(text, &mut i) else {
@@ -122,6 +145,10 @@ pub fn decode_trust_json(text: &str) -> Vec<(String, TrustRecord)> {
                 if let Some(n) = read_u64(text, &mut i) {
                     paired_at = n;
                 }
+            } else if field == "device_id" {
+                if let Some(s) = read_string(text, &mut i) {
+                    device_id = Uuid::parse_str(&s).ok();
+                }
             }
             i = skip_ws(text, i);
             if advance(text, &mut i, '}') {
@@ -138,6 +165,7 @@ pub fn decode_trust_json(text: &str) -> Vec<(String, TrustRecord)> {
                 TrustRecord {
                     display_name,
                     paired_at,
+                    device_id,
                 },
             ));
         }
@@ -184,13 +212,23 @@ impl TrustStore for FileTrustStore {
         self.load().iter().any(|(fp, _)| *fp == hex)
     }
 
-    fn trust(&self, fingerprint: [u8; 32], display_name: String) {
+    fn trust(&self, fingerprint: [u8; 32], device_id: Option<Uuid>, display_name: String) {
         let hex = crate::keys::fingerprint_hex(&fingerprint);
         let mut entries = self.load();
-        // Replace any previous entry for the same fingerprint, preserving the
-        // rest of the file (no duplicate keys after a re-pair).
-        entries.retain(|(fp, _)| fp != &hex);
-        entries.push((hex, TrustRecord { display_name, paired_at: now_secs() }));
+        // Replace any previous entry for the same fingerprint OR the same
+        // device_id (no duplicate keys after a re-pair or a key-change
+        // re-approval), preserving the rest of the file.
+        entries.retain(|(fp, rec)| {
+            fp != &hex && !(device_id.is_some() && rec.device_id == device_id)
+        });
+        entries.push((
+            hex,
+            TrustRecord {
+                display_name,
+                paired_at: now_secs(),
+                device_id,
+            },
+        ));
         self.save(&entries);
     }
 
@@ -200,6 +238,25 @@ impl TrustStore for FileTrustStore {
         entries.retain(|(fp, _)| fp != &hex);
         self.save(&entries);
     }
+
+    fn fingerprint_for_device(&self, device_id: &Uuid) -> Option<[u8; 32]> {
+        self.load()
+            .into_iter()
+            .find(|(_, rec)| rec.device_id.as_ref() == Some(device_id))
+            .and_then(|(hex, _)| hex_to_fingerprint(&hex))
+    }
+}
+
+/// Decode a lowercase-hex fingerprint (64 chars) back into `[u8; 32]`.
+fn hex_to_fingerprint(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !oot_is_hex(hex) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 /// Seconds since the Unix epoch, used for a trust record's `paired_at`.
@@ -321,11 +378,11 @@ fn oot_is_hex(s: &str) -> bool {
 ///
 /// Both peers call this with their own fingerprint and the remote's. The two
 /// byte arrays are sorted into a canonical (lower, higher) pair first, so the
-/// result is identical regardless of which peer is "local" — this is the
+/// result is identical regardless of which peer is "local" â€” this is the
 /// number a human compares on both screens.
 ///
-/// Algorithm: canonical-sort → concatenate → SHA-256 → first 3 bytes as a
-/// big-endian integer → modulo 1_000_000 → zero-padded 6-digit decimal.
+/// Algorithm: canonical-sort â†’ concatenate â†’ SHA-256 â†’ first 3 bytes as a
+/// big-endian integer â†’ modulo 1_000_000 â†’ zero-padded 6-digit decimal.
 pub fn pairing_code(local_fp: &[u8; 32], remote_fp: &[u8; 32]) -> String {
     let (lower, higher) = if local_fp <= remote_fp {
         (local_fp, remote_fp)
@@ -357,7 +414,7 @@ pub enum PairingDecision {
 /// [`crate::phone`]) installs a `oneshot` sender here while it blocks on the
 /// receiver. The UI layer holds a clone of this handle and calls
 /// [`PairingControl::confirm_pairing`] / [`PairingControl::reject_pairing`]
-/// when the human answers — from a stdin prompt on desktop or from the JNI
+/// when the human answers â€” from a stdin prompt on desktop or from the JNI
 /// confirm/reject buttons on Android. The handle is deliberately detached from
 /// the connection code so it works after the manager has been moved into its
 /// own task.
@@ -424,26 +481,82 @@ impl PairingContext {
         }
     }
 }
+/// How the M13/14 trust gate classifies a connecting peer before any `Hello`.
+///
+/// Kept as a pure, unit-testable decision (Milestone 14 DoD) so the enforcement
+/// path can be verified without spinning up a socket: a caller feeds in the
+/// pairing context, the peer's certificate fingerprint, and its `device_id`,
+/// and gets back one of the three admission verdicts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateDecision {
+    /// The presented fingerprint is already in the trust store: admit the peer
+    /// with no human in the loop.
+    Trusted,
+    /// The peer is unrecognized and has no prior entry: show a first-time SAS
+    /// pairing prompt (`PairingRequired`).
+    PairRequired,
+    /// The peer claims a `device_id` that was previously trusted but presented a
+    /// *different* certificate fingerprint: surface the old/new fingerprints as
+    /// the more serious `TrustedPeerKeyChanged` re-approval.
+    KeyChange { old_fingerprint: [u8; 32] },
+}
 
-/// Install a pairing prompt and block until the human confirms or rejects.
+/// Classify a connecting peer (`peer_fp`, `device_id`) against `ctx`'s trust
+/// store. The single decision point the manager's `connect` path branches on.
+pub fn classify_peer(ctx: &PairingContext, peer_fp: &[u8; 32], device_id: &Uuid) -> GateDecision {
+    // Exact fingerprint match is always admitted, whatever the device_id: it is
+    // the thing we persisted, so the peer is the device we already trusted.
+    if ctx.is_trusted(peer_fp) {
+        return GateDecision::Trusted;
+    }
+    match ctx.trust.fingerprint_for_device(device_id) {
+        // Same device_id we've trusted before, but this isn't that key: a
+        // replaced/reset device or an interception, never silently re-trusted.
+        Some(known) if known != *peer_fp => GateDecision::KeyChange {
+            old_fingerprint: known,
+        },
+        // Unknown device, or the stored key already equals the presented one
+        // (transitively trusted but unreachable here because it would have hit
+        // the `is_trusted` branch): first-time / plain re-pair.
+        _ => GateDecision::PairRequired,
+    }
+}
+
+
+
+/// Install a pairing prompt and block until the human confirms or rejects, or
+/// the M14 pairing timeout elapses.
 ///
 /// Called by both connection sides *after* the M12 TLS handshake and *before*
-/// any `Hello`: on `Confirm`, the peer fingerprint is persisted via
-/// [`TrustStore::trust`] (using `default_name` when the UI gave none) and
-/// `Ok(())` is returned so the caller proceeds to the normal handshake; on
-/// `Reject` (or if the control is dropped while waiting) `Err(())` is
-/// returned and the caller must tear the connection down without retrying.
+/// any `Hello`. On `Confirmed` the peer fingerprint is persisted via
+/// [`TrustStore::trust`] (using `default_name` when the UI gave none) and the
+/// caller proceeds to the normal handshake; on `Rejected` or `TimedOut` the
+/// caller tears the connection down without retrying (a deliberate refusal or
+/// abandonment is not an M7-class drop).
+///
+/// `device_id` is the peer's stable [`Uuid`] if known (the manager learns it
+/// from discovery; the phone role has not yet seen a `DeviceInfo` and passes
+/// `None`). It is persisted alongside the fingerprint so future connections
+/// can be cross-referenced by identity.
 pub async fn await_pairing(
     ctx: &PairingContext,
     peer_fp: &[u8; 32],
+    device_id: Option<Uuid>,
     default_name: &str,
-) -> Result<(), ()> {
+) -> PairingOutcome {
     let (tx, rx) = oneshot::channel();
     *ctx.control.pending.lock().unwrap() = Some(tx);
-    let decision = match rx.await {
-        Ok(d) => d,
-        // The control handle dropped while we waited → nothing to trust.
-        Err(_) => PairingDecision::Reject,
+    let decision = match tokio::time::timeout(PAIRING_TIMEOUT, rx).await {
+        // The human answered before the timeout.
+        Ok(Ok(d)) => d,
+        // The control handle was dropped while we waited; nothing to trust.
+        Ok(Err(_closed)) => PairingDecision::Reject,
+        // 60 s elapsed with no answer: treat as a refusal, surfaced as timeout.
+        Err(_elapsed) => {
+            // Drop the dead pending sender so a late UI answer is a no-op.
+            let _ = ctx.control.pending.lock().unwrap().take();
+            return PairingOutcome::TimedOut;
+        }
     };
     match decision {
         PairingDecision::Confirm { display_name } => {
@@ -452,13 +565,31 @@ pub async fn await_pairing(
             } else {
                 display_name
             };
-            ctx.trust.trust(*peer_fp, name);
-            Ok(())
+            ctx.trust.trust(*peer_fp, device_id, name);
+            PairingOutcome::Confirmed
         }
-        PairingDecision::Reject => Err(()),
+        PairingDecision::Reject => PairingOutcome::Rejected,
     }
 }
 
+/// How long the pairing gate waits for a human to answer a prompt before
+/// treating it as a refusal (Milestone 14).
+pub const PAIRING_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The outcome of one pairing-gate wait, reported by [`await_pairing`] so the
+/// caller can distinguish a human rejection from a silent timeout (both end
+/// the connection attempt without reconnection backoff, but surface differently).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingOutcome {
+    /// The human confirmed; the peer fingerprint was persisted to the store and
+    /// the connection proceeds to the normal `Hello` handshake.
+    Confirmed,
+    /// The human explicitly rejected the prompt; tear the connection down.
+    Rejected,
+    /// The M14 pairing timeout elapsed with no answer; behave exactly as an
+    /// explicit reject, but surface it as a timeout.
+    TimedOut,
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,6 +629,7 @@ mod tests {
                 TrustRecord {
                     display_name: "Echo Phone".to_string(),
                     paired_at: 1_693_000_000,
+                    device_id: Some(Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap()),
                 },
             ),
             (
@@ -505,6 +637,7 @@ mod tests {
                 TrustRecord {
                     display_name: "Desktop \"Quoted\" \\ name".to_string(),
                     paired_at: 0,
+                    device_id: None,
                 },
             ),
         ];
@@ -520,6 +653,7 @@ mod tests {
             TrustRecord {
                 display_name: "Phone".to_string(),
                 paired_at: 42,
+                device_id: None,
             },
         );
         let bad = "{\"zzz\":{\"display_name\":\"broken\"}}";
@@ -529,7 +663,9 @@ mod tests {
 
     #[cfg(test)]
     struct MemStore {
-        inner: std::sync::Mutex<std::collections::HashMap<String, String>>,
+        inner: std::sync::Mutex<
+            std::collections::HashMap<String, (std::option::Option<Uuid>, String)>,
+        >,
     }
 
     #[cfg(test)]
@@ -540,12 +676,30 @@ mod tests {
                 .unwrap()
                 .contains_key(&keys::fingerprint_hex(fingerprint))
         }
-        fn trust(&self, fingerprint: [u8; 32], display_name: String) {
+        fn trust(&self, fingerprint: [u8; 32], device_id: Option<Uuid>, display_name: String) {
             let mut guard = self.inner.lock().unwrap();
-            guard.insert(keys::fingerprint_hex(&fingerprint), display_name);
+            let hex = keys::fingerprint_hex(&fingerprint);
+            // Mirror FileTrustStore: no duplicate entries for the same device_id.
+            if let Some(id) = &device_id {
+                guard.retain(|_, (d, _)| d.as_ref() != Some(id));
+            }
+            guard.insert(hex, (device_id, display_name));
         }
         fn forget(&self, fingerprint: &[u8; 32]) {
             self.inner.lock().unwrap().remove(&keys::fingerprint_hex(fingerprint));
+        }
+        fn fingerprint_for_device(&self, device_id: &Uuid) -> Option<[u8; 32]> {
+            let guard = self.inner.lock().unwrap();
+            for (hex, (id, _)) in guard.iter() {
+                if id.as_ref() == Some(device_id) {
+                    let mut out = [0u8; 32];
+                    for (i, byte) in out.iter_mut().enumerate() {
+                        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+                    }
+                    return Some(out);
+                }
+            }
+            None
         }
     }
 
@@ -566,30 +720,34 @@ mod tests {
     async fn drive_await_pairing(
         ctx: &PairingContext,
         peer_fp: [u8; 32],
-    ) -> tokio::task::JoinHandle<Result<(), ()>> {
+        device_id: Option<Uuid>,
+    ) -> tokio::task::JoinHandle<PairingOutcome> {
         let c = PairingContext {
             local_fp: ctx.local_fp,
             trust: ctx.trust.clone(),
             control: ctx.control.clone(),
         };
-        tokio::spawn(async move { await_pairing(&c, &peer_fp, "Unknown device").await })
+        tokio::spawn(async move { await_pairing(&c, &peer_fp, device_id, "Unknown device").await })
     }
 
     #[tokio::test]
     async fn await_pairing_confirm_trusts_and_resolves() {
         let (ctx, control) = mem_ctx();
         let peer_fp = fp(0xBB);
+        let device_id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440001").unwrap();
         assert!(!ctx.is_trusted(&peer_fp));
 
-        let task = drive_await_pairing(&ctx, peer_fp).await;
+        let task = drive_await_pairing(&ctx, peer_fp, Some(device_id)).await;
         // Wait for the gate to install its prompt, then answer "trust it".
         while !control.pending() {
             tokio::task::yield_now().await;
         }
         control.confirm_pairing("Desktop");
 
-        assert!(task.await.unwrap().is_ok());
+        assert_eq!(task.await.unwrap(), PairingOutcome::Confirmed);
         assert!(ctx.is_trusted(&peer_fp));
+        // The device_id must be persisted and cross-reference back to the fp.
+        assert_eq!(ctx.trust.fingerprint_for_device(&device_id), Some(peer_fp));
     }
 
     #[tokio::test]
@@ -597,13 +755,67 @@ mod tests {
         let (ctx, control) = mem_ctx();
         let peer_fp = fp(0xCC);
 
-        let task = drive_await_pairing(&ctx, peer_fp).await;
+        let task = drive_await_pairing(&ctx, peer_fp, None).await;
         while !control.pending() {
             tokio::task::yield_now().await;
         }
         control.reject_pairing();
 
-        assert!(task.await.unwrap().is_err());
+        assert_eq!(task.await.unwrap(), PairingOutcome::Rejected);
         assert!(!ctx.is_trusted(&peer_fp));
+    }
+
+    #[test]
+    fn trust_cross_ref_by_device_and_rekey() {
+        // M14: once an entry carries a device_id, fingerprints can be found by
+        // identity, and re-keying a device replaces rather than duplicates.
+        let store = MemStore {
+            inner: std::sync::Mutex::new(std::collections::HashMap::new()),
+        };
+        let id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap();
+        let old = fp(0x21);
+        let new = fp(0x22);
+
+        let t: &dyn TrustStore = &store;
+        t.trust(old, Some(id), "Phone".to_string());
+        assert_eq!(t.fingerprint_for_device(&id), Some(old));
+        assert!(t.is_trusted(&old));
+
+        // Same device_id, different key: re-approval replaces the old entry.
+        t.trust(new, Some(id), "Phone".to_string());
+        assert_eq!(t.fingerprint_for_device(&id), Some(new));
+        assert!(!t.is_trusted(&old));
+        assert!(t.is_trusted(&new));
+    }
+
+    #[test]
+    fn classify_peer_enforces_trust() {
+        // M14 enforcement classification: the gate must admit a known key,
+        // prompt for an unknown device, and (critically for M14) flag a trusted
+        // device that presents a *different* key instead of re-trusting it.
+        let (ctx, _control) = mem_ctx();
+        let a = fp(0x31);
+        let b = fp(0x32);
+        let c = fp(0x33);
+        let id_a = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440003").unwrap();
+        let id_b = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440004").unwrap();
+
+        // Pre-seed the store: device `id_a` is trusted with key `a`.
+        ctx.trust.trust(a, Some(id_a), "Phone".to_string());
+
+        // 1. Known fingerprint, matching id -> admitted immediately.
+        assert_eq!(classify_peer(&ctx, &a, &id_a), GateDecision::Trusted);
+        // 2. Same fingerprint, different id claim -> still trusted (the key is
+        //    authoritative; an attacker cannot forge the persisted key).
+        assert_eq!(classify_peer(&ctx, &a, &id_b), GateDecision::Trusted);
+        // 3. Unknown device + unknown key -> first-time pairing prompt.
+        assert_eq!(classify_peer(&ctx, &c, &id_b), GateDecision::PairRequired);
+        // 4. M14: known device_id but a *different* key -> the serious signal.
+        assert_eq!(
+            classify_peer(&ctx, &b, &id_a),
+            GateDecision::KeyChange {
+                old_fingerprint: a
+            }
+        );
     }
 }

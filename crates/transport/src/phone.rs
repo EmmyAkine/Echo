@@ -8,7 +8,7 @@
 
 use crate::{Connection, Event, IdentityStore, DISCOVERY_PORT, TCP_PORT};
 use crate::keys;
-use crate::trust::{self, PairingContext};
+use crate::trust::{self, PairingContext, PairingOutcome};
 use protocol::{Capabilities, Packet, Platform, PROTOCOL_VERSION};
 use rustls::ServerConfig;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -184,15 +184,15 @@ async fn handle_phone_connection(
                 keys::fingerprint_hex(&peer_fp)
             ),
         );
-        match trust::await_pairing(pairing, &peer_fp, "Unknown device").await {
-            Ok(()) => {
+        match trust::await_pairing(pairing, &peer_fp, None, "Unknown device").await {
+            PairingOutcome::Confirmed => {
                 report(status, "PAIRING_CONFIRMED");
                 tracing::info!(
                     fingerprint = %keys::fingerprint_hex(&peer_fp),
                     "pairing confirmed; sending Hello"
                 );
             }
-            Err(()) => {
+            PairingOutcome::Rejected => {
                 report(status, "PAIRING_REJECTED");
                 tracing::warn!(
                     fingerprint = %keys::fingerprint_hex(&peer_fp),
@@ -200,8 +200,26 @@ async fn handle_phone_connection(
                 );
                 return;
             }
+            PairingOutcome::TimedOut => {
+                report(status, "PAIRING_TIMEOUT");
+                tracing::warn!(
+                    fingerprint = %keys::fingerprint_hex(&peer_fp),
+                    "pairing timed out after 60s; closing connection (no retry)"
+                );
+                return;
+            }
         }
     }
+
+    // Guard: we send `Hello` only if the peer is already trusted, or a fresh
+    // `PairingConfirmed` just trusted it in this same attempt. The phone role
+    // gates purely on fingerprint (it hasn't seen the peer's `DeviceInfo` yet,
+    // so identical `device_id` / different-key detection happens on the manager
+    // side which discovers the peer's UUID before pairing).
+    debug_assert!(
+        pairing.is_trusted(&peer_fp),
+        "no path to Hello without a trusted peer"
+    );
 
     let conn = match Connection::from_stream(stream).await {
         Ok(c) => c,
@@ -249,7 +267,9 @@ async fn handle_phone_connection(
                 | Ok(Event::ReconnectAttempt { .. })
                 | Ok(Event::PairingRequired { .. })
                 | Ok(Event::PairingConfirmed)
-                | Ok(Event::PairingRejected) => {}
+                | Ok(Event::PairingRejected)
+                | Ok(Event::TrustedPeerKeyChanged { .. })
+                | Ok(Event::UntrustedPeerRejected { .. }) => {}
                 Ok(Event::DeviceInfoReceived { device_id, name, .. }) => {
                     tracing::info!(%device_id, %name, "received DeviceInfo");
                 }
