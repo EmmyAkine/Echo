@@ -78,20 +78,17 @@ impl ConnectionManager {
         Self { tls, pairing }
     }
 
-    /// Run the lifecycle until a terminal clean disconnect.
+    /// Run the lifecycle as a system loop until the process exits.
     ///
     /// Transitions: `Idle → Discovering → Connecting → Connected`, then stays
-    /// connected with a 5s heartbeat. A clean `Goodbye` ends the loop;
-    /// heartbeat timeouts and socket errors enter the reconnect loop
-    /// (`Connected → Reconnecting → … → Connected`) with exponential backoff.
+    /// connected with a 5s heartbeat. A clean `Goodbye`, a heartbeat/socket
+    /// failure, a refused pairing, or a failed connect all fall back to
+    /// `Discovering` and the loop re-probes — repeated non-clean attempts use
+    /// the exponential backoff from [`backoff_delay`]. This is what keeps a
+    /// phone link alive when a negotiation attempt is refused or a connection
+    /// silently stalls: neither side treats "it didn't work this time" as
+    /// terminal; both go back to discovery.
     pub async fn run(&mut self, event_tx: broadcast::Sender<Event>) {
-        self.transition(
-            &event_tx,
-            ConnectionState::Idle,
-            ConnectionState::Discovering,
-        )
-        .await;
-
         let socket = match UdpSocket::bind(("0.0.0.0", 0)).await {
             Ok(s) => s,
             Err(e) => {
@@ -104,100 +101,109 @@ impl ConnectionManager {
             return;
         }
 
-        let (requester, info) = match self.discover(&socket).await {
-            Some(found) => found,
-            None => {
-                tracing::error!("discovery returned nothing");
-                return;
+        let mut attempt: u32 = 0;
+        // Whether the previous phase reached `Connected`; decides which
+        // transition we emit when steering back into `Discovering`.
+        let mut prev_connected = false;
+
+        loop {
+            // Steer into `Discovering`, from the state the previous phase left.
+            if prev_connected {
+                self.transition(
+                    &event_tx,
+                    ConnectionState::Reconnecting,
+                    ConnectionState::Discovering,
+                )
+                .await;
+                prev_connected = false;
+            } else if attempt == 0 {
+                self.transition(
+                    &event_tx,
+                    ConnectionState::Idle,
+                    ConnectionState::Discovering,
+                )
+                .await;
+            } else {
+                self.transition(
+                    &event_tx,
+                    ConnectionState::Connecting,
+                    ConnectionState::Discovering,
+                )
+                .await;
             }
-        };
 
-        self.transition(
-            &event_tx,
-            ConnectionState::Discovering,
-            ConnectionState::Connecting,
-        )
-        .await;
-
-        let conn = match self.connect(&event_tx, requester, info).await {
-            ConnectOutcome::Connected(conn) => conn,
-            ConnectOutcome::Failed => {
-                tracing::error!("failed to connect to the discovered device");
-                return;
-            }
-            ConnectOutcome::Rejected => {
-                tracing::warn!("pairing rejected by the user; connection attempt ended (not retried)");
-                return;
-            }
-        };
-
-        self.transition(
-            &event_tx,
-            ConnectionState::Connecting,
-            ConnectionState::Connected,
-        )
-        .await;
-
-        let mut cause = self.run_connected(&event_tx, conn).await;
-
-        // An unexpected disconnect triggers reconnection with exponential
-        // backoff; a clean `Goodbye` is terminal.
-        while cause == DisconnectCause::Unexpected {
-            self.transition(
-                &event_tx,
-                ConnectionState::Connected,
-                ConnectionState::Reconnecting,
-            )
-            .await;
-
-            let mut attempt: u32 = 0;
-            loop {
-                let delay = backoff_delay(attempt);
+            // Back off before re-probing (except the very first pass). Any
+            // non-clean return from connect/run_connected bumps `attempt`, so a
+            // stubborn peer is re-probed with exponential backoff rather than
+            // being hammered.
+            if attempt > 0 {
+                let delay = backoff_delay(attempt - 1);
                 let _ = event_tx.send(Event::ReconnectAttempt {
                     attempt,
                     next_delay: delay,
                 });
-                tracing::info!(attempt, ?delay, "reconnect attempt scheduled");
-
+                tracing::info!(attempt, ?delay, "returning to discovery with backoff");
                 tokio::time::sleep(delay).await;
+            }
 
-                let Some((requester, info)) =
-                    self.discover_bounded(&socket, Duration::from_secs(4)).await
-                else {
+            let (requester, info) = match self.discover(&socket).await {
+                Some(found) => found,
+                // Unreachable in practice: `discover` probes until a reply
+                // arrives. Kept for type-safety; re-probe if it ever fires.
+                None => {
+                    tracing::error!("discovery unexpectedly returned nothing; re-probing");
                     attempt += 1;
                     continue;
-                };
+                }
+            };
+            self.transition(
+                &event_tx,
+                ConnectionState::Discovering,
+                ConnectionState::Connecting,
+            )
+            .await;
 
-                match self.connect(&event_tx, requester, info).await {
-                    ConnectOutcome::Connected(conn) => {
-                        self.transition(
-                            &event_tx,
-                            ConnectionState::Reconnecting,
-                            ConnectionState::Connecting,
-                        )
-                        .await;
-                        tracing::info!("reconnecting to the device");
-                        self.transition(
-                            &event_tx,
-                            ConnectionState::Connecting,
-                            ConnectionState::Connected,
-                        )
-                        .await;
-                        cause = self.run_connected(&event_tx, conn).await;
-                    }
-                    // A rejected pairing is a deliberate refusal: M7 must not
-                    // back off and retry it.
-                    ConnectOutcome::Rejected => {
-                        tracing::warn!("pairing rejected while reconnecting; stopping (not retried)");
-                        cause = DisconnectCause::Clean;
-                        break;
-                    }
-                    ConnectOutcome::Failed => {
-                        attempt += 1;
-                        continue;
+            match self.connect(&event_tx, requester, info).await {
+                ConnectOutcome::Connected(conn) => {
+                    self.transition(
+                        &event_tx,
+                        ConnectionState::Connecting,
+                        ConnectionState::Connected,
+                    )
+                    .await;
+
+                    let cause = self.run_connected(&event_tx, conn).await;
+                    match cause {
+                        // Heartbeat timeout or socket error: reconnect with backoff.
+                        DisconnectCause::Unexpected => {
+                            self.transition(
+                                &event_tx,
+                                ConnectionState::Connected,
+                                ConnectionState::Reconnecting,
+                            )
+                            .await;
+                            attempt += 1;
+                            prev_connected = true;
+                        }
+                        // Clean `Goodbye`: an intentional close, but still return
+                        // to discovery so the link re-forms if the peer is back.
+                        DisconnectCause::Clean => {
+                            tracing::info!("clean goodbye; returning to discovery");
+                            attempt = 0;
+                            prev_connected = true;
+                        }
                     }
                 }
-                break;
+                // A refused pairing is not terminal: both peers fall back to
+                // discovery and the desktop keeps probing (with backoff).
+                ConnectOutcome::Rejected => {
+                    tracing::warn!("pairing rejected; returning to discovery and re-probing");
+                    attempt += 1;
+                }
+                ConnectOutcome::Failed => {
+                    tracing::warn!("connect failed; returning to discovery and re-probing");
+                    attempt += 1;
+                }
             }
         }
     }
@@ -209,13 +215,45 @@ impl ConnectionManager {
     /// [`ConnectionManager::discover`] (unbounded) and
     /// [`ConnectionManager::discover_bounded`] (reconnection window) so the
     /// probe/reply handling lives in exactly one place.
+    fn discover_targets() -> Vec<SocketAddr> {
+        let mut targets = vec![
+            format!("255.255.255.255:{DISCOVERY_PORT}")
+                .parse::<SocketAddr>()
+                .expect("valid broadcast address"),
+        ];
+        match std::env::var("ECHO_DISCOVER_PEERS") {
+            Ok(s) => {
+                for peer in s.split(',') {
+                    let t = peer.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    match format!("{}:{DISCOVERY_PORT}", t).parse::<SocketAddr>() {
+                        Ok(a) => targets.push(a),
+                        Err(e) => {
+                            tracing::warn!(
+                                addr = ?t,
+                                error = %e,
+                                "ECHO_DISCOVER_PEERS entry ignored"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        targets
+    }
+
     async fn probe_once(
         socket: &UdpSocket,
-        broadcast_addr: SocketAddr,
+        targets: &[SocketAddr],
         window: Duration,
     ) -> Option<(SocketAddr, PeerInfo)> {
-        if let Err(e) = discovery::broadcast_discovery(socket, broadcast_addr).await {
-            tracing::warn!(error = %e, "discovery broadcast failed");
+        for target in targets {
+            if let Err(e) = discovery::broadcast_discovery(socket, *target).await {
+                tracing::warn!(error = %e, "discovery probe failed");
+            }
         }
 
         let mut buf = vec![0u8; 2048];
@@ -261,37 +299,11 @@ impl ConnectionManager {
 
     /// Broadcast a discovery probe every 2s until a `DeviceInfo` reply arrives.
     async fn discover(&self, socket: &UdpSocket) -> Option<(SocketAddr, PeerInfo)> {
-        let broadcast_addr: SocketAddr = format!("255.255.255.255:{DISCOVERY_PORT}")
-            .parse()
-            .expect("valid broadcast address");
-
+        let targets = Self::discover_targets();
         loop {
             if let Some(found) =
-                Self::probe_once(socket, broadcast_addr, Duration::from_secs(2)).await
+                Self::probe_once(socket, &targets, Duration::from_secs(2)).await
             {
-                return Some(found);
-            }
-        }
-    }
-
-    /// Probe for a `DeviceInfo` reply, bounded by `window`. Returns `None`
-    /// once the window elapses (used during reconnection).
-    async fn discover_bounded(
-        &self,
-        socket: &UdpSocket,
-        window: Duration,
-    ) -> Option<(SocketAddr, PeerInfo)> {
-        let broadcast_addr: SocketAddr = format!("255.255.255.255:{DISCOVERY_PORT}")
-            .parse()
-            .expect("valid broadcast address");
-        let deadline = Instant::now() + window;
-
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            if let Some(found) = Self::probe_once(socket, broadcast_addr, deadline - now).await {
                 return Some(found);
             }
         }
@@ -438,37 +450,44 @@ impl ConnectionManager {
         let _ = conn.send(Packet::Hello);
 
         // Await the peer's Hello (→ Event::Connected), answering any Ping in
-        // the meantime.
+        // the meantime. A peer that connects but goes silent must not block the
+        // manager forever: after a handshake timeout we return `Failed` so the
+        // caller falls back to discovery instead of freezing.
+        let handshake_deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            match events.recv().await {
-                Ok(Event::Connected { device_id }) => {
+            match tokio::time::timeout_at(handshake_deadline, events.recv()).await {
+                Ok(Ok(Event::Connected { device_id })) => {
                     tracing::info!(%device_id, "peer Hello received; handshake complete");
                     return ConnectOutcome::Connected(conn);
                 }
-                Ok(Event::PingReceived) => {
+                Ok(Ok(Event::PingReceived)) => {
                     let _ = conn.send(Packet::Pong);
                 }
-                Ok(Event::PongReceived) => {}
-                Ok(Event::DeviceInfoReceived { .. }) => {}
+                Ok(Ok(Event::PongReceived)) => {}
+                Ok(Ok(Event::DeviceInfoReceived { .. })) => {}
                 // StateChanged, ReconnectAttempt, and the pairing events are
                 // emitted only around connect/pairing, never by a connection's
                 // read loop — ignore any stale copies during the handshake.
-                Ok(Event::StateChanged { .. })
-                | Ok(Event::ReconnectAttempt { .. })
-                | Ok(Event::PairingRequired { .. })
-                | Ok(Event::PairingConfirmed)
-                | Ok(Event::PairingRejected)
-                | Ok(Event::TrustedPeerKeyChanged { .. })
-                | Ok(Event::UntrustedPeerRejected { .. }) => {}
-                Ok(Event::ErrorReceived { message }) => {
+                Ok(Ok(Event::StateChanged { .. }))
+                | Ok(Ok(Event::ReconnectAttempt { .. }))
+                | Ok(Ok(Event::PairingRequired { .. }))
+                | Ok(Ok(Event::PairingConfirmed))
+                | Ok(Ok(Event::PairingRejected))
+                | Ok(Ok(Event::TrustedPeerKeyChanged { .. }))
+                | Ok(Ok(Event::UntrustedPeerRejected { .. })) => {}
+                Ok(Ok(Event::ErrorReceived { message })) => {
                     tracing::warn!(%message, "received Error event");
                 }
-                Ok(Event::Disconnected { reason }) => {
+                Ok(Ok(Event::Disconnected { reason })) => {
                     tracing::warn!(%reason, "peer disconnected during handshake");
                     return ConnectOutcome::Failed;
                 }
-                Err(_) => {
+                Ok(Err(_)) => {
                     tracing::warn!("event stream closed during handshake");
+                    return ConnectOutcome::Failed;
+                }
+                Err(_elapsed) => {
+                    tracing::warn!("handshake timed out; peer did not complete Hello");
                     return ConnectOutcome::Failed;
                 }
             }

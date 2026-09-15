@@ -44,3 +44,19 @@ pub async fn send_device_info(
     let frame = protocol::encode_frame(device);
     socket.send_to(&frame, to).await.map(|_| ())
 }
+
+/// Compute a directed-broadcast copy of `addr` on its `/24` subnet (same port).
+/// The phone uses this to force its `DeviceInfo` reply back onto the requester's
+/// LAN even when a non-LAN interface (e.g. cellular data) is the OS default
+/// route: a directed broadcast is emitted on the interface owning that subnet.
+pub fn directed_broadcast(addr: SocketAddr) -> SocketAddr {
+    if let std::net::IpAddr::V4(ip4) = addr.ip() {
+        let o = ip4.octets();
+        format!("{}.{}.{}.255:{}", o[0], o[1], o[2], addr.port())
+            .parse::<SocketAddr>()
+            .expect("requester is a valid IPv4 address")
+    } else {
+        addr
+    }
+}
+

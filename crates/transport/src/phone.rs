@@ -71,6 +71,10 @@ pub async fn run_phone(
             return;
         }
     };
+    if let Err(e) = udp.set_broadcast(true) {
+        tracing::error!(error = %e, "failed to enable broadcast on phone discovery socket");
+        return;
+    }
     let tcp_listener = match tokio::net::TcpListener::bind(("0.0.0.0", TCP_PORT)).await {
         Ok(l) => l,
         Err(e) => {
@@ -100,16 +104,18 @@ pub async fn run_phone(
                 };
                 if buf[..n] == *crate::discovery::DISCOVERY_MAGIC {
                     tracing::info!(%requester, "received discovery request");
-                    match crate::discovery::send_device_info(&udp, requester, &info).await {
-                        Ok(()) => {
-                            report(
-                                &status,
-                                &format!("discovered {}; replied DeviceInfo", requester.ip()),
-                            );
-                            tracing::info!("sent DeviceInfo reply");
-                        }
-                        Err(e) => tracing::warn!(error = %e, "failed to send DeviceInfo reply"),
+                    report(&status, &format!("discovered {}; replying DeviceInfo", requester.ip()));
+                    // Unicast reply, plus a directed-broadcast copy so the reply
+                    // reaches the requester's LAN even when a non-LAN interface
+                    // is the OS default route (e.g. mobile data is on).
+                    let mirror = crate::discovery::directed_broadcast(requester);
+                    if let Err(e) = crate::discovery::send_device_info(&udp, requester, &info).await {
+                        tracing::warn!(error = %e, "failed to send DeviceInfo reply");
                     }
+                    if let Err(e) = crate::discovery::send_device_info(&udp, mirror, &info).await {
+                        tracing::warn!(error = %e, "failed to send DeviceInfo broadcast reply");
+                    }
+                    tracing::info!("sent DeviceInfo reply (unicast + LAN broadcast fallback)");
                 }
             }
             res = tcp_listener.accept() => {

@@ -70,6 +70,21 @@ async fn main() {
     }
 }
 
+/// Print a clear terminal banner that a decision is required, and that the
+/// transport/trust layer is verified. Used for every interactive security
+/// prompt on the desktop so the user never sees a silent stdin block.
+fn print_security_prompt(title: &str, detail: &str) {
+    println!("──────────────────────────────────────────────");
+    println!("  SECURITY VERIFICATION — INPUT REQUIRED");
+    println!("  {title}");
+    println!("  {detail}");
+    println!("  Transport security is active: mutual TLS + fingerprint pinning.");
+    println!("  Type 'y' to approve, or anything else to reject.");
+    println!("  (auto-rejects after 60 seconds if unanswered)");
+    print!("  > ");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+}
+
 /// Unified desktop mode: drive the [`ConnectionManager`] (which wraps every
 /// connection in mutual TLS), log every event it emits, and finish when the
 /// lifecycle reaches a terminal state.
@@ -99,6 +114,14 @@ async fn run_manager(tls_client: transport::tls::TlsClientConfig, local_fp: [u8;
                         code = %code, fingerprint = %keys::fingerprint_hex(&peer_fingerprint),
                         "first-connect pairing required"
                     );
+                    print_security_prompt(
+                        "FIRST-CONNECT PAIRING",
+                        &format!(
+                            "A device asked to connect. Its fingerprint: {}. Compare the pairing code on BOTH screens: {}.",
+                            keys::fingerprint_hex(&peer_fingerprint),
+                            code,
+                        ),
+                    );
                     let mut line = String::new();
                     if stdin.read_line(&mut line).await.is_ok() {
                         match line.trim() {
@@ -126,10 +149,12 @@ async fn run_manager(tls_client: transport::tls::TlsClientConfig, local_fp: [u8;
                         new = %keys::fingerprint_hex(&new_fingerprint),
                         "TRUSTED DEVICE CHANGED ITS KEY - re-approval required"
                     );
-                    print!(
-                        "Device {device_id} changed its identity key. Re-approve? (y/n): "
+                    print_security_prompt(
+                        "TRUSTED DEVICE CHANGED ITS KEY — RE-APPROVAL REQUIRED",
+                        &format!(
+                            "Device {device_id} presented a different identity key. Approve only if this is expected (e.g. a factory reset)."
+                        ),
                     );
-                    let _ = std::io::Write::flush(&mut std::io::stdout());
                     let mut line = String::new();
                     if stdin.read_line(&mut line).await.is_ok() {
                         match line.trim() {
