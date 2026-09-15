@@ -202,50 +202,74 @@ impl ConnectionManager {
         }
     }
 
+    /// Broadcast one discovery probe and wait up to `window` for a
+    /// `DeviceInfo` reply. Returns the requester and parsed peer info on a
+    /// valid reply, or `None` if the window elapses, the recv errors, or the
+    /// datagram doesn't decode as a `DeviceInfo`. Shared by
+    /// [`ConnectionManager::discover`] (unbounded) and
+    /// [`ConnectionManager::discover_bounded`] (reconnection window) so the
+    /// probe/reply handling lives in exactly one place.
+    async fn probe_once(
+        socket: &UdpSocket,
+        broadcast_addr: SocketAddr,
+        window: Duration,
+    ) -> Option<(SocketAddr, PeerInfo)> {
+        if let Err(e) = discovery::broadcast_discovery(socket, broadcast_addr).await {
+            tracing::warn!(error = %e, "discovery broadcast failed");
+        }
+
+        let mut buf = vec![0u8; 2048];
+        match tokio::time::timeout(window, socket.recv_from(&mut buf)).await {
+            Ok(Ok((n, from))) => {
+                if let Ok(Packet::DeviceInfo {
+                    device_id,
+                    name,
+                    platform,
+                    protocol_version,
+                    tcp_port,
+                    capabilities,
+                }) = protocol::decode_frame(&buf[..n])
+                {
+                    tracing::info!(
+                        %device_id,
+                        %name,
+                        ?platform,
+                        %protocol_version,
+                        %tcp_port,
+                        ?capabilities,
+                        "discovered device"
+                    );
+                    Some((
+                        from,
+                        PeerInfo {
+                            device_id,
+                            name,
+                            tcp_port,
+                        },
+                    ))
+                } else {
+                    None
+                }
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "discovery recv failed");
+                None
+            }
+            Err(_) => None, // window elapsed while waiting
+        }
+    }
+
     /// Broadcast a discovery probe every 2s until a `DeviceInfo` reply arrives.
     async fn discover(&self, socket: &UdpSocket) -> Option<(SocketAddr, PeerInfo)> {
         let broadcast_addr: SocketAddr = format!("255.255.255.255:{DISCOVERY_PORT}")
             .parse()
             .expect("valid broadcast address");
-        let mut buf = vec![0u8; 2048];
 
         loop {
-            if let Err(e) = discovery::broadcast_discovery(socket, broadcast_addr).await {
-                tracing::warn!(error = %e, "discovery broadcast failed");
-            }
-
-            match tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf)).await {
-                Ok(Ok((n, from))) => {
-                    if let Ok(Packet::DeviceInfo {
-                        device_id,
-                        name,
-                        platform,
-                        protocol_version,
-                        tcp_port,
-                        capabilities,
-                    }) = protocol::decode_frame(&buf[..n])
-                    {
-                        tracing::info!(
-                            %device_id,
-                            %name,
-                            ?platform,
-                            %protocol_version,
-                            %tcp_port,
-                            ?capabilities,
-                            "discovered device"
-                        );
-                        return Some((
-                            from,
-                            PeerInfo {
-                                device_id,
-                                name,
-                                tcp_port,
-                            },
-                        ));
-                    }
-                }
-                Ok(Err(e)) => tracing::warn!(error = %e, "discovery recv failed"),
-                Err(_) => {} // timeout; probe again
+            if let Some(found) =
+                Self::probe_once(socket, broadcast_addr, Duration::from_secs(2)).await
+            {
+                return Some(found);
             }
         }
     }
@@ -260,51 +284,15 @@ impl ConnectionManager {
         let broadcast_addr: SocketAddr = format!("255.255.255.255:{DISCOVERY_PORT}")
             .parse()
             .expect("valid broadcast address");
-        let mut buf = vec![0u8; 2048];
         let deadline = Instant::now() + window;
 
         loop {
-            if let Err(e) = discovery::broadcast_discovery(socket, broadcast_addr).await {
-                tracing::warn!(error = %e, "discovery broadcast failed");
-            }
-
             let now = Instant::now();
             if now >= deadline {
                 return None;
             }
-
-            match tokio::time::timeout(deadline - now, socket.recv_from(&mut buf)).await {
-                Ok(Ok((n, from))) => {
-                    if let Ok(Packet::DeviceInfo {
-                        device_id,
-                        name,
-                        platform,
-                        protocol_version,
-                        tcp_port,
-                        capabilities,
-                    }) = protocol::decode_frame(&buf[..n])
-                    {
-                        tracing::info!(
-                            %device_id,
-                            %name,
-                            ?platform,
-                            %protocol_version,
-                            %tcp_port,
-                            ?capabilities,
-                            "discovered device"
-                        );
-                        return Some((
-                            from,
-                            PeerInfo {
-                                device_id,
-                                name,
-                                tcp_port,
-                            },
-                        ));
-                    }
-                }
-                Ok(Err(e)) => tracing::warn!(error = %e, "discovery recv failed"),
-                Err(_) => return None, // window elapsed while waiting
+            if let Some(found) = Self::probe_once(socket, broadcast_addr, deadline - now).await {
+                return Some(found);
             }
         }
     }

@@ -13,3 +13,11 @@ local.properties
 
 # Runtime identity file (created by FileIdentityStore during runs)
 /echo_device_id
+
+# Runtime M11 keypair + trust store (created/updated during runs; contain
+# cert material and pairing state -- never commit)
+/echo_device_key
+/echo_trust.json
+
+# Local unzipped Gradle distribution (build tooling, not source)
+android-app/gradle-8.7-bin/
