@@ -12,12 +12,14 @@
 //! directory path (Rust cannot call `Context.getFilesDir()` itself).
 
 use jni::objects::{GlobalRef, JObject, JString, JValue};
-use jni::sys::{jboolean, jobject, jstring};
+use jni::sys::{jboolean, jint, jobject, jstring};
 use jni::{JNIEnv, JavaVM};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use transport::keys::{self, KeyStore};
+use transport::pairing_mode::PairingMode;
 use transport::phone::StatusSink;
 use transport::trust::{FileTrustStore, PairingContext, PairingControl};
 use transport::IdentityStore;
@@ -38,6 +40,15 @@ fn shutdown_tx() -> &'static Mutex<Option<mpsc::UnboundedSender<()>>> {
 
 fn pairing_control() -> &'static Mutex<Option<PairingControl>> {
     PAIRING_CONTROL.get_or_init(|| Mutex::new(None))
+}
+
+/// Global handle to the shared M16 pairing-mode window, so the JNI
+/// `enablePairingMode` button can open it from any thread while the phone role
+/// (which holds a clone) observes it in the discovery/connect gates.
+static PAIRING_MODE: OnceLock<Mutex<Option<Arc<PairingMode>>>> = OnceLock::new();
+
+fn pairing_mode() -> &'static Mutex<Option<Arc<PairingMode>>> {
+    PAIRING_MODE.get_or_init(|| Mutex::new(None))
 }
 
 /// Device identity persisted inside app-private storage (Milestone 9).
@@ -223,6 +234,12 @@ fn start_phone_role(storage_path: String, status: Option<StatusSink>) {
     // Give the JNI confirm/reject buttons a live handle to the in-flight prompt.
     *pairing_control().lock().unwrap() = Some(pairing.control.clone());
 
+    // Milestone 16: a shared pairing-mode window, stored globally so the
+    // enablePairingMode JNI button can open it, and cloned into the phone role
+    // so discovery/connect gate on it.
+    let mode = Arc::new(transport::pairing_mode::PairingMode::new());
+    *pairing_mode().lock().unwrap() = Some(mode.clone());
+
     std::thread::Builder::new()
         .name("echo-phone-role".to_string())
         .spawn(move || {
@@ -237,10 +254,11 @@ fn start_phone_role(storage_path: String, status: Option<StatusSink>) {
                 }
             };
             rt.block_on(transport::phone::run_phone(
-                &identity, "Echo Phone", tls_server, rx, status, pairing,
+                &identity, "Echo Phone", tls_server, rx, status, pairing, mode,
             ));
             *shutdown_tx().lock().unwrap() = None;
             *pairing_control().lock().unwrap() = None;
+            *pairing_mode().lock().unwrap() = None;
         })
         .ok();
 }
@@ -296,6 +314,22 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_rejectPairing<'local>(
 ) {
     if let Some(control) = pairing_control().lock().unwrap().as_ref() {
         control.reject_pairing();
+    }
+}
+
+/// Milestone 16: open the shared pairing-mode window for `seconds`. While it is
+/// open, discovery probes from unknown fingerprints are answered and a direct
+/// TLS connect from an untrusted peer may show the pairing prompt. Once it
+/// closes (or times out), unknown peers are ignored/rejected with no prompt.
+#[no_mangle]
+pub extern "system" fn Java_com_echo_android_EchoBridge_enablePairingMode<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    seconds: jint,
+) {
+    let secs = if seconds < 0 { 0u64 } else { seconds as u64 };
+    if let Some(mode) = pairing_mode().lock().unwrap().as_ref() {
+        mode.open(Duration::from_secs(secs));
     }
 }
 

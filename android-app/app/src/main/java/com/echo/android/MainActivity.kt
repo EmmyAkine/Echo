@@ -21,15 +21,32 @@ class MainActivity : AppCompatActivity() {
     private lateinit var logView: TextView
     private lateinit var confirmButton: Button
     private lateinit var rejectButton: Button
+    private lateinit var pairingCountdownText: TextView
     private var uiListener: ((String) -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // M16: "Add a new PC" is now the primary day-to-day action — the service
+        // runs itself, and this button opens the time-boxed pairing window so an
+        // untrusted peer can complete first-time pairing.
+        val addPcButton = Button(this).apply {
+            text = getString(R.string.add_new_pc)
+        }
+        addPcButton.setOnClickListener {
+            val seconds = 120
+            EchoBridge.enablePairingMode(seconds)
+            startPairingCountdown(seconds)
+        }
+
         val startButton = Button(this).apply {
             text = getString(R.string.start_echo)
         }
         startButton.setOnClickListener {
+            // M16: a manual Start marks Echo as wanted, so BootReceiver restarts
+            // it at next boot (BootReceiver guards on this flag).
+            getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE)
+                .edit().putBoolean(EchoService.PREF_ECHO_ENABLED, true).apply()
             // ContextCompat.startForegroundService handles the API-26
             // requirement internally (falls back to startService on 24-25),
             // so this compiles and runs with minSdk = 24.
@@ -41,6 +58,10 @@ class MainActivity : AppCompatActivity() {
             text = getString(R.string.stop_echo)
         }
         stopButton.setOnClickListener {
+            // M16: a deliberate Stop clears echo_enabled so boot does not
+            // silently bring the service back.
+            getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE)
+                .edit().putBoolean(EchoService.PREF_ECHO_ENABLED, false).apply()
             // Signal Rust (via service onDestroy) and stop the service.
             EchoBridge.stopEchoService()
             stopService(Intent(this, EchoService::class.java))
@@ -89,6 +110,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
+                addView(addPcButton)
                 addView(
                     LinearLayout(this.context).apply {
                         orientation = LinearLayout.HORIZONTAL
@@ -97,6 +119,17 @@ class MainActivity : AppCompatActivity() {
                     }
                 )
                 addView(heartbeatCheckBox)
+                pairingCountdownText = TextView(this.context).apply {
+                    textSize = 12f
+                }
+                addView(pairingCountdownText)
+                // M16: plain-text first-run note about OEM-specific autostart.
+                addView(
+                    TextView(this.context).apply {
+                        text = getString(R.string.oem_autostart_note)
+                        textSize = 10f
+                    }
+                )
                 addView(
                     LinearLayout(this.context).apply {
                         orientation = LinearLayout.HORIZONTAL
@@ -142,6 +175,29 @@ class MainActivity : AppCompatActivity() {
         // Simple dev helper: reflect that the role may already be running.
         // We can't query Rust state here, so we just log a hint.
         appendLine("ready — tap Start Echo")
+    }
+
+    /**
+     * M16: show a live countdown while the pairing window is open. The window
+     * itself is owned by the Rust phone role ([EchoBridge.enablePairingMode]);
+     * this background thread just mirrors the remaining time to the UI and
+     * updates the status TextView on the UI thread.
+     */
+    private fun startPairingCountdown(seconds: Int) {
+        Thread {
+            var remaining = seconds
+            while (remaining > 0) {
+                val r = remaining
+                runOnUiThread {
+                    pairingCountdownText.text = "${getString(R.string.pairing_open)} — ${r}s left"
+                }
+                Thread.sleep(1000)
+                remaining--
+            }
+            runOnUiThread {
+                pairingCountdownText.text = getString(R.string.pairing_closed)
+            }
+        }.start()
     }
 
     private fun appendLine(line: String) {

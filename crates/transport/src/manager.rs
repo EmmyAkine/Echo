@@ -249,9 +249,10 @@ impl ConnectionManager {
         socket: &UdpSocket,
         targets: &[SocketAddr],
         window: Duration,
+        local_fp: &[u8; 32],
     ) -> Option<(SocketAddr, PeerInfo)> {
         for target in targets {
-            if let Err(e) = discovery::broadcast_discovery(socket, *target).await {
+            if let Err(e) = discovery::broadcast_discovery(socket, *target, local_fp).await {
                 tracing::warn!(error = %e, "discovery probe failed");
             }
         }
@@ -301,8 +302,13 @@ impl ConnectionManager {
     async fn discover(&self, socket: &UdpSocket) -> Option<(SocketAddr, PeerInfo)> {
         let targets = Self::discover_targets();
         loop {
-            if let Some(found) =
-                Self::probe_once(socket, &targets, Duration::from_secs(2)).await
+            if let Some(found) = Self::probe_once(
+                socket,
+                &targets,
+                Duration::from_secs(2),
+                &self.pairing.local_fp,
+            )
+            .await
             {
                 return Some(found);
             }
@@ -474,7 +480,9 @@ impl ConnectionManager {
                 | Ok(Ok(Event::PairingConfirmed))
                 | Ok(Ok(Event::PairingRejected))
                 | Ok(Ok(Event::TrustedPeerKeyChanged { .. }))
-                | Ok(Ok(Event::UntrustedPeerRejected { .. })) => {}
+                | Ok(Ok(Event::UntrustedPeerRejected { .. }))
+                | Ok(Ok(Event::PairingModeOpened { .. }))
+                | Ok(Ok(Event::PairingModeClosed)) => {}
                 Ok(Ok(Event::ErrorReceived { message })) => {
                     tracing::warn!(%message, "received Error event");
                 }
@@ -551,7 +559,9 @@ impl ConnectionManager {
                     | Event::PairingConfirmed
                     | Event::PairingRejected
                     | Event::TrustedPeerKeyChanged { .. }
-                    | Event::UntrustedPeerRejected { .. } => {}
+                    | Event::UntrustedPeerRejected { .. }
+                    | Event::PairingModeOpened { .. }
+                    | Event::PairingModeClosed => {}
                     Event::DeviceInfoReceived {
                         device_id,
                         name,
