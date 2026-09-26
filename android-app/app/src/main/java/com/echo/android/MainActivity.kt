@@ -84,6 +84,14 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val clearLogsButton = Button(this).apply {
+            text = getString(R.string.clear_logs)
+        }
+
+        clearLogsButton.setOnClickListener {
+            clearLogs()
+        }
+
         // M13: approve/refuse a first-connect pairing request. Disabled until a
         // "PAIRING_REQUIRED" line arrives from the phone role.
         confirmButton = Button(this).apply {
@@ -135,6 +143,12 @@ class MainActivity : AppCompatActivity() {
                         orientation = LinearLayout.HORIZONTAL
                         addView(confirmButton)
                         addView(rejectButton)
+                    }
+                )
+                addView(
+                    LinearLayout(this.context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        addView(clearLogsButton)
                     }
                 )
                 addView(
@@ -210,6 +224,10 @@ class MainActivity : AppCompatActivity() {
             val idx = logView.layout.getLineStart(excess)
             logView.text = logView.text.subSequence(idx, logView.text.length)
         }
+    }
+
+    private fun clearLogs() {
+        logView.text = ""
     }
 
     override fun onDestroy() {

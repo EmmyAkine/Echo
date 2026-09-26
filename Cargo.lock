@@ -176,16 +176,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
 
 [[package]]
-name = "desktop"
+name = "desktop-cli"
 version = "0.1.0"
 dependencies = [
- "ed25519-dalek",
- "protocol",
+ "desktop-core",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "transport",
  "uuid",
+]
+
+[[package]]
+name = "desktop-core"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "tokio",
+ "tracing",
+ "transport",
+ "uuid",
+]
+
+[[package]]
+name = "desktop-gui"
+version = "0.1.0"
+dependencies = [
+ "desktop-core",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "transport",
 ]
 
 [[package]]

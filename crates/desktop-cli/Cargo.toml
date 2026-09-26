@@ -1,0 +1,16 @@
+[package]
+name = "desktop-cli"
+version = "0.1.0"
+edition = "2021"
+
+# Milestone 17: the terminal front-end, now a thin wrapper around desktop-core's
+# `EchoApp`. Keeps exactly the pre-split console behavior (stdin pairing loop,
+# --simulate-phone, security prompts) while owning none of the app logic.
+
+[dependencies]
+desktop-core = { path = "../desktop-core" }
+transport = { path = "../transport" }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }

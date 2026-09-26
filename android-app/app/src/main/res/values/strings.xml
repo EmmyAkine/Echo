@@ -9,5 +9,6 @@
     <string name="add_new_pc">Add a new PC</string>
     <string name="pairing_open">Pairing mode open</string>
     <string name="pairing_closed">Pairing mode closed</string>
+    <string name="clear_logs">Clear Logs</string>
     <string name="oem_autostart_note">Echo runs itself. On some devices (Xiaomi, Huawei, OnePlus, …) grant its auto-start under the vendor battery/autostart settings so it survives a reboot on every boot.</string>
 </resources>

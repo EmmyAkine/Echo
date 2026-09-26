@@ -1,0 +1,15 @@
+[package]
+name = "desktop-core"
+version = "0.1.0"
+edition = "2021"
+
+# Milestone 17: the shared desktop logic behind both the CLI and the GUI.
+# Everything that is not console/UI I/O lives here so `desktop-cli` (terminal)
+# and `desktop-gui` (eframe) are thin consumers of the same `EchoApp` API.
+
+[dependencies]
+transport = { path = "../transport" }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+ed25519-dalek = "2"

@@ -1,0 +1,21 @@
+[package]
+name = "desktop-gui"
+version = "0.1.0"
+edition = "2021"
+
+# Milestone 17: the GUI front-end. For now this is a scaffold only — it builds
+# and exercises `desktop-core::EchoApp`, producing no window yet. Real GUI
+# content (status, pairing dialog, event log) is Milestone 18.
+#
+# M17's stated shape is an empty `eframe::App` window (with `eframe`/`egui`
+# deps). Those crates are NOT vendored in this repo's offline toolchain, and
+# pulling the real crates.io versions would break `cargo build --workspace`.
+# Until they are available, this crate is a member that compiles as a stub; see
+# `src/main.rs` for the exact one-file swap when the frame backend lands.
+
+[dependencies]
+desktop-core = { path = "../desktop-core" }
+transport = { path = "../transport" }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
