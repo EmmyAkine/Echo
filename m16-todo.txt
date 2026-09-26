@@ -1,0 +1,108 @@
+=====================================================================
+ ECHO - M16 TO-DO / OPEN ITEMS
+ Plain-text working log. Created after the first M16 on-device pass
+ on branch patch/m16-always-on-pairing (merged to main).
+ Untracked on purpose, same convention as the other working docs.
+=====================================================================
+
+STATUS SUMMARY
+--------------
+CORE GOAL: ACHIEVED. The phone side now really works without manual
+waking: boot-persistent service (BootReceiver + persisted
+echo_enabled flag), START_STICKY, 15-minute JobScheduler
+health-check backstop (EchoHealthCheckService), fingerprint-gated
+V2 discovery, and the time-boxed pairing window all landed and were
+verified on-device.
+
+Configuring how it runs in the background (OEM/MIUI battery
+managers, autostart whitelists, Doze edge cases) is a separate
+fight - see NOTES below. At the core, M16 is doing well.
+
+OPEN BUGS (do not fix blindly - reproduce, then fix the exposed path)
+---------------------------------------------------------------------
+BUG 1 - Pairing mode stays open after a successful connection
+  Symptom: after a peer completes pairing, the PairingMode window is
+  never closed; untrusted-looking probes keep being answered until
+  the 120 s deadline expires on its own.
+  Where: the window is opened via MainActivity "Add a new PC" ->
+  EchoBridge.enablePairingMode (JNI) -> transport PairingMode::open.
+  Neither the successful pairing path (phone.rs post-TLS confirm)
+  nor the desktop side calls PairingMode::close() on success.
+  Repro: open the window, complete SAS pairing with a new PC, keep
+  watching the phone log - discovery replies continue until the
+  window self-expires.
+  Fix idea: call PairingMode::close() when pairing completes
+  successfully (e.g. on PAIRING_CONFIRMED / trusted Hello), or
+  shorten the window on first successful connection.
+
+BUG 2 - Pairing countdown UI glitches (jumps to bigger numbers)
+  Symptom: the on-screen countdown jumps to a bigger number before
+  coming back down to a smaller one while counting; the per-second
+  updates are also noisy.
+  Where: MainActivity.startPairingCountdown. Every tap spawns a NEW
+  bare Thread writing to the same TextView via runOnUiThread with no
+  cancellation or sequencing, so two live threads interleave their
+  writes - the older thread writes its larger `remaining` value
+  after the newer thread already wrote a smaller one. The countdown
+  is also a local mirror only: it is not synced to Rust's actual
+  PairingMode deadline, and it keeps running even if the window
+  closes early (which BUG 1's future fix will make possible).
+  Repro: tap "Add a new PC" twice in quick succession and watch the
+  text jump backwards and forwards.
+  Fix idea: keep a single cancellable countdown (a reference to the
+  current thread or an AtomicBoolean generation flag; cancel the
+  old one before starting a new one) and drive it from one source of
+  truth - the Rust-side deadline - instead of a free-running mirror.
+
+BUG 3 - First reconnect attempts after a disturbance don't recover
+  Symptom: the first time the phone's WiFi went out of range and
+  came back, the first reconnection attempt didn't work; the first
+  time the service was killed, ditto - it took more than one cycle
+  to come back.
+  Where: transport::manager run() state machine (falls back to
+  Discovering with backoff on Failed/Unexpected/DisconnectCause) and
+  the phone-side restart paths. Suspects to investigate, in order:
+    - stale half-open TCP on the desktop after WiFi loss: the OS may
+      not surface the break until a heartbeat timeout fires
+      (consider shorter keepalive or a proactive probe),
+    - race between the phone role being ready and the WiFi interface
+      being up: the first discovery broadcast after recovery may go
+      out before the phone can answer,
+    - backoff/attempt counter not reset on a clean re-discovery
+      success path (verify the reset actually happens),
+    - the JobScheduler backstop is 15-min minimum by platform rule -
+      part of the "first kill" gap may simply be that window;
+      confirm which path actually fired via adb logcat -s Echo.
+  Repro: walk the phone out of WiFi range for ~30 s and back, and
+  separately force-stop the app; log attempt number, cause, and
+  time-to-recover for each cycle, then fix the specific path the
+  logs expose.
+
+NOTES / CONTEXT
+---------------
+- Network prerequisites that had to be fixed by hand during the
+  first working session (remember when testing on new networks):
+  disable extra WiFi virtual adapters on the PC (broadcast routing),
+  and switch off mobile data on the phone (replies went to the
+  wrong default-route address).
+- Desktop --simulate-phone and the real phone share the same
+  transport::phone code (Milestone 9 dedup): a bug reproducible on
+  PC is a code bug; PC-only failures are environmental.
+- The Android .so in jniLibs must be rebuilt from transport source
+  on every transport change and stays in sync:
+    cargo build -p android --target aarch64-linux-android --release
+    copy target\aarch64-linux-android\release\libecho_android.so to
+    android-app\app\src\main\jniLibs\arm64-v8a\
+- Android build uses the local distribution (no wrapper script):
+    android-app\gradle-8.7-bin\gradle-8.7\bin\gradle.bat
+    :app:assembleDebug / :app:lintDebug
+- Terminal input sites on the PC print a SECURITY VERIFICATION
+  banner before prompting (print_security_prompt in desktop
+  main.rs) - input is expected and security is fully verified.
+- milestone-16 tag: NOT created at merge time (DoD not fully green
+  with BUG 1-3 open). Tag when the bugs are fixed and the five DoD
+  checks pass in one continuous pass.
+- Untracked working docs: CONTINUE.md, CONTINUE_PROMPT.md,
+  echo-capability-roadmap.md, echo-milestone-16.md,
+  echo-phase2-security-roadmap.md, and this file - kept out of git
+  per repo convention.
