@@ -59,4 +59,12 @@ object EchoBridge {
 
     /** Answer an in-flight first-connect pairing prompt by refusing the peer. */
     external fun rejectPairing()
+
+    /**
+     * Milestone 16: open the shared pairing-mode window for `seconds` on the
+     * Rust phone role (Java_com_echo_android_EchoBridge_enablePairingMode).
+     * While open, discovery probes / connects from untrusted peers may pair;
+     * once it closes they are ignored/rejected with no prompt.
+     */
+    external fun enablePairingMode(seconds: Int)
 }

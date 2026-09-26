@@ -9,6 +9,15 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
+    <!-- M16: receive the boot-completed broadcast so we can auto-start Echo. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!-- M16: show the system "ignore battery optimizations" opt-out dialog.
+         (RUN_LONG_RUNNING_TASK was removed: it is not a real permission — the
+         built-in JobScheduler needs no app-side permission, and the
+         BIND_JOB_SERVICE permission is declared on the job service itself.) -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
     <application
         android:allowBackup="true"
         android:icon="@android:drawable/ic_menu_compass"
@@ -23,10 +32,25 @@
             </intent-filter>
         </activity>
 
+        <!-- M16: boot receiver that auto-starts EchoService if echo_enabled. -->
+        <receiver android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
         <service
             android:name=".EchoService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- M16: JobScheduler health-check job target. The BIND_JOB_SERVICE
+             permission lets only the system scheduler bind to it. -->
+        <service
+            android:name=".EchoHealthCheckService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
     </application>
 
 </manifest>

@@ -16,6 +16,7 @@ use uuid::Uuid;
 pub mod discovery;
 pub mod keys;
 pub mod manager;
+pub mod pairing_mode;
 pub mod phone;
 pub mod tls;
 pub mod trust;
@@ -104,6 +105,15 @@ pub enum Event {
     UntrustedPeerRejected {
         fingerprint: [u8; 32],
     },
+    /// Milestone 16: this device's pairing window was opened. `seconds_remaining`
+    /// is the length of the window (the countdown a UI can show). The listener
+    /// will answer unknown peers / prompts until the window closes.
+    PairingModeOpened {
+        seconds_remaining: u32,
+    },
+    /// Milestone 16: the pairing window closed (by timeout or explicitly); the
+    /// listener again ignores / rejects unknown peers without prompting.
+    PairingModeClosed,
 }
 
 /// Reason recorded when a clean `Goodbye` closes a connection. Used later to

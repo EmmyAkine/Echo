@@ -8,6 +8,7 @@
 
 use crate::{Connection, Event, IdentityStore, DISCOVERY_PORT, TCP_PORT};
 use crate::keys;
+use crate::pairing_mode::PairingMode;
 use crate::trust::{self, PairingContext, PairingOutcome};
 use protocol::{Capabilities, Packet, Platform, PROTOCOL_VERSION};
 use rustls::ServerConfig;
@@ -63,6 +64,7 @@ pub async fn run_phone(
     mut shutdown: mpsc::UnboundedReceiver<()>,
     status: Option<StatusSink>,
     pairing: PairingContext,
+    pairing_mode: Arc<PairingMode>,
 ) {
     let udp = match tokio::net::UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)).await {
         Ok(s) => s,
@@ -102,20 +104,27 @@ pub async fn run_phone(
                         continue;
                     }
                 };
-                if buf[..n] == *crate::discovery::DISCOVERY_MAGIC {
-                    tracing::info!(%requester, "received discovery request");
-                    report(&status, &format!("discovered {}; replying DeviceInfo", requester.ip()));
-                    // Unicast reply, plus a directed-broadcast copy so the reply
-                    // reaches the requester's LAN even when a non-LAN interface
-                    // is the OS default route (e.g. mobile data is on).
-                    let mirror = crate::discovery::directed_broadcast(requester);
-                    if let Err(e) = crate::discovery::send_device_info(&udp, requester, &info).await {
-                        tracing::warn!(error = %e, "failed to send DeviceInfo reply");
+                if let Some(requester_fp) = crate::discovery::parse_request(&buf[..n]) {
+                    // Milestone 16: gate the reply on the requester's advertised
+                    // cert fingerprint. Trusted peers are always answered (the
+                    // living-room path). Untrusted peers are answered only while
+                    // the pairing window is open; otherwise they are dropped with
+                    // a debug log and no reply at all.
+                    if pairing.is_trusted(&requester_fp) {
+                        tracing::info!(%requester, "discovery request from trusted device; replying");
+                        reply_to_discovery(&udp, requester, &info, &status).await;
+                    } else if pairing_mode.is_open() {
+                        tracing::info!(
+                            %requester,
+                            "discovery request from untrusted device (pairing mode open); replying"
+                        );
+                        reply_to_discovery(&udp, requester, &info, &status).await;
+                    } else {
+                        tracing::debug!(
+                            fingerprint = %crate::keys::fingerprint_hex(&requester_fp),
+                            "discovery probe from untrusted device ignored (pairing mode closed)"
+                        );
                     }
-                    if let Err(e) = crate::discovery::send_device_info(&udp, mirror, &info).await {
-                        tracing::warn!(error = %e, "failed to send DeviceInfo broadcast reply");
-                    }
-                    tracing::info!("sent DeviceInfo reply (unicast + LAN broadcast fallback)");
                 }
             }
             res = tcp_listener.accept() => {
@@ -141,7 +150,14 @@ pub async fn run_phone(
                 // side produced it.
                 let unified: tokio_rustls::TlsStream<tokio::net::TcpStream> =
                     tokio_rustls::TlsStream::Server(tls_stream);
-                handle_phone_connection(unified, &mut shutdown, &status, &pairing).await;
+                handle_phone_connection(
+                    unified,
+                    &mut shutdown,
+                    &status,
+                    &pairing,
+                    pairing_mode.clone(),
+                )
+                .await;
             }
         }
     }
@@ -159,6 +175,7 @@ async fn handle_phone_connection(
     shutdown_rx: &mut mpsc::UnboundedReceiver<()>,
     status: &Option<StatusSink>,
     pairing: &PairingContext,
+    pairing_mode: Arc<PairingMode>,
 ) {
     // Milestone 13: before any `Hello`, get the peer's cert fingerprint from
     // the completed TLS session and check the trust store. The phone side
@@ -177,6 +194,23 @@ async fn handle_phone_connection(
     };
 
     if !pairing.is_trusted(&peer_fp) {
+        // Milestone 16: the pairing prompt must only ever appear while the
+        // pairing window is open. If it is closed, a stranger who completed a
+        // TLS handshake (e.g. connected straight to the TCP port, bypassing
+        // discovery) gets the same treatment as one whose probe was ignored:
+        // torn down with no human prompt at all.
+        if !pairing_mode.is_open() {
+            report(
+                status,
+                &format!("UNTRUSTED_REJECTED fingerprint={}", keys::fingerprint_hex(&peer_fp)),
+            );
+            tracing::warn!(
+                fingerprint = %keys::fingerprint_hex(&peer_fp),
+                "untrusted peer connected while pairing mode closed; tearing down without prompting"
+            );
+            return;
+        }
+
         let code = trust::pairing_code(&pairing.local_fp, &peer_fp);
         tracing::warn!(
             code = %code,
@@ -275,7 +309,9 @@ async fn handle_phone_connection(
                 | Ok(Event::PairingConfirmed)
                 | Ok(Event::PairingRejected)
                 | Ok(Event::TrustedPeerKeyChanged { .. })
-                | Ok(Event::UntrustedPeerRejected { .. }) => {}
+                | Ok(Event::UntrustedPeerRejected { .. })
+                | Ok(Event::PairingModeOpened { .. })
+                | Ok(Event::PairingModeClosed) => {}
                 Ok(Event::DeviceInfoReceived { device_id, name, .. }) => {
                     tracing::info!(%device_id, %name, "received DeviceInfo");
                 }
@@ -294,4 +330,24 @@ async fn handle_phone_connection(
             },
         }
     }
+}
+/// Reply to one discovery request with our `DeviceInfo`: a unicast reply to the
+/// requester plus a directed-broadcast copy so the reply reaches the requester's
+/// LAN even when a non-LAN interface (e.g. mobile data) is the OS default route.
+/// Shared by the trusted-peer and pairing-mode-open reply paths (Milestone 16).
+async fn reply_to_discovery(
+    udp: &tokio::net::UdpSocket,
+    requester: std::net::SocketAddr,
+    info: &Packet,
+    status: &Option<StatusSink>,
+) {
+    report(status, &format!("discovered {}; replying DeviceInfo", requester.ip()));
+    let mirror = crate::discovery::directed_broadcast(requester);
+    if let Err(e) = crate::discovery::send_device_info(udp, requester, info).await {
+        tracing::warn!(error = %e, "failed to send DeviceInfo reply");
+    }
+    if let Err(e) = crate::discovery::send_device_info(udp, mirror, info).await {
+        tracing::warn!(error = %e, "failed to send DeviceInfo broadcast reply");
+    }
+    tracing::info!("sent DeviceInfo reply (unicast + LAN broadcast fallback)");
 }

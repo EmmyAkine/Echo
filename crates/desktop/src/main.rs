@@ -3,10 +3,12 @@ mod identity;
 use identity::FileIdentityStore;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncBufReadExt;
 use tracing_subscriber::EnvFilter;
 use transport::keys as keys;
 use transport::keys::KeyStore;
+use transport::pairing_mode::PairingMode;
 use transport::trust::{FileTrustStore, PairingContext, TrustStore};
 use transport::{manager::ConnectionManager, Event, IdentityStore};
 
@@ -223,22 +225,31 @@ fn log_event(event: &Event) {
             fingerprint = %keys::fingerprint_hex(fingerprint),
             "untrusted peer rejected (or pairing timed out)"
         ),
+        Event::PairingModeOpened { seconds_remaining } => tracing::info!(
+            seconds_remaining,
+            "pairing mode opened"
+        ),
+        Event::PairingModeClosed => tracing::info!("pairing mode closed"),
     }
 }
 
 /// Simulated phone mode — delegates to the shared [`transport::phone`] role so
 /// the desktop simulator and the Android device run identical phone-side code
 /// (Milestone 9). A non-empty line on stdin still triggers a clean shutdown,
-/// matching the pre de-duplication behaviour.
+/// except for the `pair` command (Milestone 16), which opens the shared
+/// pairing-mode window so an untrusted peer can be paired for 120 s.
 async fn simulate_phone(
     identity: &dyn IdentityStore,
     tls: transport::tls::TlsServerConfig,
     local_fp: [u8; 32],
 ) {
+    let pairing_mode = Arc::new(PairingMode::new());
     let (shutdown_tx, shutdown_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-    // Any non-empty stdin line requests a clean shutdown (a sender is kept
-    // alive here so stdin EOF can never be mistaken for a shutdown request).
+    // A sender is kept alive here so stdin EOF can never be mistaken for a
+    // shutdown request; `pair` opens the pairing window, any other non-empty
+    // line requests a clean shutdown.
     let _keep_alive = shutdown_tx.clone();
+    let pairing_mode_input = pairing_mode.clone();
     tokio::spawn(async move {
         let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
         loop {
@@ -246,10 +257,16 @@ async fn simulate_phone(
             match reader.read_line(&mut line).await {
                 Ok(0) => return, // stdin EOF: never triggered
                 Ok(_) if line.trim().is_empty() => continue,
-                Ok(_) => {
-                    let _ = shutdown_tx.send(());
-                    return;
-                }
+                Ok(_) => match line.trim() {
+                    "pair" => {
+                        tracing::info!("pairing mode opened for 120s (type anything else to stop/exit)");
+                        pairing_mode_input.open(Duration::from_secs(120));
+                    }
+                    _ => {
+                        let _ = shutdown_tx.send(());
+                        return;
+                    }
+                },
                 Err(_) => return,
             }
         }
@@ -259,7 +276,8 @@ async fn simulate_phone(
         local_fp,
         Arc::new(FileTrustStore::new(PathBuf::from("echo_trust.json"))),
     );
-    transport::phone::run_phone(identity, "Simulated Phone", tls, shutdown_rx, None, pairing).await;
+    transport::phone::run_phone(identity, "Simulated Phone", tls, shutdown_rx, None, pairing, pairing_mode)
+        .await;
 }
 
 async fn wait_for_ctrl_c() {
