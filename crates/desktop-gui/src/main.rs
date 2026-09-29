@@ -1,29 +1,19 @@
-//! Echo desktop GUI (Milestone 17) — scaffold front-end.
+//! Echo desktop GUI (Milestone 17) — `eframe::App` front-end.
 //!
-//! M17's goal for this crate is a single empty window that opens and closes
-//! cleanly; real content (status, pairing dialog, live event log) is M18.
-//!
-//! The intended shape (per the M17 milestone prompt) is an `eframe::App` window
-//! driven by `desktop-core::EchoApp`, e.g.:
-//!
-//!     eframe::run_native("Echo", |ctx| { /* placeholder label */ });
-//!
-//! together with `egui`/`eframe` as dependencies of `desktop-gui`. Neither crate
-//! is vendored in this repo's offline toolchain, so wiring them in would break
-//! `cargo build --workspace` (the hard M17 DoD). Until they are available the
-//! crate is a workspace `member` as a stub (keeping the shared build green):
-//!   1. Add `eframe`/`egui` to this Cargo.toml.
-//!   2. Swap the stub below for the `eframe::App` window.
-//!
-//! This stub still exercises `desktop-core::EchoApp` construction so the crate
-//! always compiles whatever the frame backend.
+//! M17's goal for this crate is a window that opens and closes cleanly, wired to
+//! `desktop-core::EchoApp`; real content (status, pairing dialog, live event
+//! log) is M18. The app holds a live [`EchoApp`] so the shared core is exactly
+//! the one the CLI uses; the connection lifecycle is not started here (that is
+//! `EchoApp::start_connection`, exercised by the CLI) so no tokio runtime is
+//! required yet.
 
 use std::path::PathBuf;
 
 use desktop_core::identity::{FileIdentityStore, FileKeyStore};
 use desktop_core::EchoApp;
+use eframe::egui;
 
-fn main() {
+fn main() -> eframe::Result {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -31,14 +21,57 @@ fn main() {
         )
         .init();
 
-    match EchoApp::new(
+    let core = match EchoApp::new(
         FileIdentityStore::new(PathBuf::from("echo_device_id")),
         FileKeyStore::new(PathBuf::from("echo_device_key")),
         PathBuf::from("echo_trust.json"),
     ) {
-        Ok(_) => tracing::info!(
-            "desktop-gui scaffold: desktop-core wired; GUI frame (eframe/egui) deferred to M17 deps / M18 content"
-        ),
-        Err(e) => tracing::error!(error = %e, "desktop-gui could not start"),
+        Ok(app) => app,
+        Err(e) => {
+            tracing::error!(error = %e, "desktop-gui could not start");
+            std::process::exit(1);
+        }
+    };
+
+    let options = eframe::NativeOptions::default();
+    eframe::run_native(
+        "Echo",
+        options,
+        Box::new(move |cc| Ok(Box::new(EchoGui::new(cc, core)))),
+    )
+}
+
+/// The (M17) shell window: a placeholder surface over the shared [`EchoApp`].
+struct EchoGui {
+    core: EchoApp,
+}
+
+impl EchoGui {
+    fn new(cc: &eframe::CreationContext<'_>, core: EchoApp) -> Self {
+        // Customize egui here with cc.egui_ctx (fonts, style, …) — M18.
+        let _ = cc;
+        tracing::info!("desktop-gui: eframe window starting");
+        Self { core }
+    }
+}
+
+impl eframe::App for EchoGui {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let device_id = self.core.device_id();
+        let fingerprint = self
+            .core
+            .local_fingerprint()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.heading("Echo");
+            ui.label("Desktop companion — Milestone 17 scaffold.");
+            ui.separator();
+            ui.monospace(format!("device id:   {device_id}"));
+            ui.monospace(format!("fingerprint: {fingerprint}"));
+            ui.label("Status, pairing, and the live event log arrive in Milestone 18.");
+        });
     }
 }
