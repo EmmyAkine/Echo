@@ -33,7 +33,13 @@ fn main() -> eframe::Result {
         }
     };
 
-    let options = eframe::NativeOptions::default();
+    let mut options = eframe::NativeOptions::default();
+    // Pin the OpenGL renderer: eframe's default (wgpu) intermittently crashed
+    // with STATUS_ACCESS_VIOLATION (0xc0000005) during Vulkan device creation
+    // on the Intel UHD 620 — the log stopped right after adapter enumeration.
+    // `Glow` uses the driver's mature OpenGL 4.6 path instead. If a future
+    // host needs wgpu, switch this to `Renderer::Wgpu` behind an env check.
+    options.renderer = eframe::Renderer::Glow;
     eframe::run_native(
         "Echo",
         options,

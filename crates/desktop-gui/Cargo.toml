@@ -13,5 +13,8 @@ transport = { path = "../transport" }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-eframe = "0.36.2"
+# `glow` feature: OpenGL renderer. The default wgpu/Vulkan path intermittently
+# faults (STATUS_ACCESS_VIOLATION) during device creation on Intel UHD 620 —
+# we pin `Renderer::Glow` in main.rs (see the comment there).
+eframe = { version = "0.36.2", features = ["glow"] }
 egui = "0.36.2"
