@@ -355,5 +355,6 @@ fn translate(packet: Packet, peer_device_id: Option<Uuid>) -> Option<Event> {
             capabilities,
         }),
         Packet::Error { message } => Some(Event::ErrorReceived { message }),
+        _ => None,
     }
 }

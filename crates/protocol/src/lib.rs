@@ -18,6 +18,12 @@ pub const PROTOCOL_VERSION: u8 = 1;
 /// are rejected *before* any payload is read or allocated.
 pub const MAX_FRAME_SIZE: u32 = 16 * 1024 * 1024;
 
+/// Maximum payload carried by one file-transfer chunk.
+pub const MAX_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Maximum JPEG payload carried by one thumbnail packet.
+pub const MAX_THUMBNAIL_SIZE: usize = 64 * 1024;
+
 /// Operating platform of a device.
 ///
 /// More platforms will be added later — never assume only these two exist
@@ -26,6 +32,15 @@ pub const MAX_FRAME_SIZE: u32 = 16 * 1024 * 1024;
 pub enum Platform {
     Windows,
     Android,
+}
+
+/// One entry in a directory listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub modified_unix: u64,
 }
 
 bitflags! {
@@ -66,6 +81,49 @@ pub enum Packet {
     Error {
         message: String,
     },
+    ListDirectory {
+        path: String,
+    },
+    DirectoryListing {
+        path: String,
+        entries: Vec<DirEntry>,
+    },
+    FileOffer {
+        transfer_id: Uuid,
+        path: String,
+        size_bytes: u64,
+    },
+    FileAccept {
+        transfer_id: Uuid,
+    },
+    FileReject {
+        transfer_id: Uuid,
+        reason: String,
+    },
+    FileChunk {
+        transfer_id: Uuid,
+        sequence: u32,
+        data: Vec<u8>,
+    },
+    FileChunkAck {
+        transfer_id: Uuid,
+        sequence: u32,
+    },
+    FileComplete {
+        transfer_id: Uuid,
+    },
+    FileCancel {
+        transfer_id: Uuid,
+        reason: String,
+    },
+    RequestThumbnail {
+        path: String,
+        max_dimension: u32,
+    },
+    ThumbnailData {
+        path: String,
+        jpeg_bytes: Vec<u8>,
+    },
 }
 
 /// Error raised while decoding a frame from raw bytes.
@@ -84,6 +142,12 @@ pub enum FrameError {
     TypeMismatch { declared: u8, actual: u8 },
     /// The payload failed to deserialize as a [`Packet`].
     Deserialize(bincode::Error),
+    /// A packet payload exceeded its packet-specific bound.
+    PayloadTooLarge {
+        packet: &'static str,
+        limit: usize,
+        actual: usize,
+    },
 }
 
 impl std::fmt::Display for FrameError {
@@ -110,6 +174,14 @@ impl std::fmt::Display for FrameError {
                 "type byte 0x{declared:02x} disagrees with decoded variant 0x{actual:02x}"
             ),
             FrameError::Deserialize(e) => write!(f, "payload deserialization failed: {e}"),
+            FrameError::PayloadTooLarge {
+                packet,
+                limit,
+                actual,
+            } => write!(
+                f,
+                "{packet} payload is {actual} bytes, exceeding its {limit}-byte limit"
+            ),
         }
     }
 }
@@ -126,6 +198,17 @@ impl Packet {
     pub const TYPE_PONG: u8 = 0x04;
     pub const TYPE_DEVICE_INFO: u8 = 0x05;
     pub const TYPE_ERROR: u8 = 0x06;
+    pub const TYPE_LIST_DIRECTORY: u8 = 0x07;
+    pub const TYPE_DIRECTORY_LISTING: u8 = 0x08;
+    pub const TYPE_FILE_OFFER: u8 = 0x09;
+    pub const TYPE_FILE_ACCEPT: u8 = 0x0A;
+    pub const TYPE_FILE_REJECT: u8 = 0x0B;
+    pub const TYPE_FILE_CHUNK: u8 = 0x0C;
+    pub const TYPE_FILE_CHUNK_ACK: u8 = 0x0D;
+    pub const TYPE_FILE_COMPLETE: u8 = 0x0E;
+    pub const TYPE_FILE_CANCEL: u8 = 0x0F;
+    pub const TYPE_REQUEST_THUMBNAIL: u8 = 0x10;
+    pub const TYPE_THUMBNAIL_DATA: u8 = 0x11;
 
     /// The stable [`u8`] discriminant this variant is serialized with.
     pub fn packet_type_id(&self) -> u8 {
@@ -136,6 +219,17 @@ impl Packet {
             Packet::Pong => Self::TYPE_PONG,
             Packet::DeviceInfo { .. } => Self::TYPE_DEVICE_INFO,
             Packet::Error { .. } => Self::TYPE_ERROR,
+            Packet::ListDirectory { .. } => Self::TYPE_LIST_DIRECTORY,
+            Packet::DirectoryListing { .. } => Self::TYPE_DIRECTORY_LISTING,
+            Packet::FileOffer { .. } => Self::TYPE_FILE_OFFER,
+            Packet::FileAccept { .. } => Self::TYPE_FILE_ACCEPT,
+            Packet::FileReject { .. } => Self::TYPE_FILE_REJECT,
+            Packet::FileChunk { .. } => Self::TYPE_FILE_CHUNK,
+            Packet::FileChunkAck { .. } => Self::TYPE_FILE_CHUNK_ACK,
+            Packet::FileComplete { .. } => Self::TYPE_FILE_COMPLETE,
+            Packet::FileCancel { .. } => Self::TYPE_FILE_CANCEL,
+            Packet::RequestThumbnail { .. } => Self::TYPE_REQUEST_THUMBNAIL,
+            Packet::ThumbnailData { .. } => Self::TYPE_THUMBNAIL_DATA,
         }
     }
 
@@ -148,6 +242,17 @@ impl Packet {
                 | Self::TYPE_PONG
                 | Self::TYPE_DEVICE_INFO
                 | Self::TYPE_ERROR
+                | Self::TYPE_LIST_DIRECTORY
+                | Self::TYPE_DIRECTORY_LISTING
+                | Self::TYPE_FILE_OFFER
+                | Self::TYPE_FILE_ACCEPT
+                | Self::TYPE_FILE_REJECT
+                | Self::TYPE_FILE_CHUNK
+                | Self::TYPE_FILE_CHUNK_ACK
+                | Self::TYPE_FILE_COMPLETE
+                | Self::TYPE_FILE_CANCEL
+                | Self::TYPE_REQUEST_THUMBNAIL
+                | Self::TYPE_THUMBNAIL_DATA
         )
     }
 }
@@ -214,6 +319,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<Packet, FrameError> {
 
     let payload = &bytes[PAYLOAD_OFFSET..total];
     let packet: Packet = bincode::deserialize(payload).map_err(FrameError::Deserialize)?;
+    validate_packet_limits(&packet)?;
 
     // The wire-level type byte is authoritative; confirm it agrees with the
     // variant bincode decoded from the payload.
@@ -226,6 +332,26 @@ pub fn decode_frame(bytes: &[u8]) -> Result<Packet, FrameError> {
     }
 
     Ok(packet)
+}
+
+fn validate_packet_limits(packet: &Packet) -> Result<(), FrameError> {
+    match packet {
+        Packet::FileChunk { data, .. } if data.len() > MAX_CHUNK_SIZE => {
+            Err(FrameError::PayloadTooLarge {
+                packet: "FileChunk",
+                limit: MAX_CHUNK_SIZE,
+                actual: data.len(),
+            })
+        }
+        Packet::ThumbnailData { jpeg_bytes, .. } if jpeg_bytes.len() > MAX_THUMBNAIL_SIZE => {
+            Err(FrameError::PayloadTooLarge {
+                packet: "ThumbnailData",
+                limit: MAX_THUMBNAIL_SIZE,
+                actual: jpeg_bytes.len(),
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -243,6 +369,19 @@ mod tests {
         }
     }
 
+    fn sample_dir_entry() -> DirEntry {
+        DirEntry {
+            name: "photo.jpg".to_string(),
+            is_dir: false,
+            size_bytes: 12_345,
+            modified_unix: 1_725_000_000,
+        }
+    }
+
+    fn sample_transfer_id() -> Uuid {
+        Uuid::from_u128(0x12345678_90ab_cdef_1234_567890abcdef)
+    }
+
     fn all_variants() -> Vec<Packet> {
         vec![
             Packet::Hello,
@@ -252,6 +391,49 @@ mod tests {
             sample_device_info(),
             Packet::Error {
                 message: "something went wrong".to_string(),
+            },
+            Packet::ListDirectory {
+                path: "/DCIM/Camera".to_string(),
+            },
+            Packet::DirectoryListing {
+                path: "/DCIM/Camera".to_string(),
+                entries: vec![sample_dir_entry()],
+            },
+            Packet::FileOffer {
+                transfer_id: sample_transfer_id(),
+                path: "/Download/archive.zip".to_string(),
+                size_bytes: 98_765,
+            },
+            Packet::FileAccept {
+                transfer_id: sample_transfer_id(),
+            },
+            Packet::FileReject {
+                transfer_id: sample_transfer_id(),
+                reason: "user rejected".to_string(),
+            },
+            Packet::FileChunk {
+                transfer_id: sample_transfer_id(),
+                sequence: 7,
+                data: vec![1, 2, 3, 4],
+            },
+            Packet::FileChunkAck {
+                transfer_id: sample_transfer_id(),
+                sequence: 7,
+            },
+            Packet::FileComplete {
+                transfer_id: sample_transfer_id(),
+            },
+            Packet::FileCancel {
+                transfer_id: sample_transfer_id(),
+                reason: "connection closed".to_string(),
+            },
+            Packet::RequestThumbnail {
+                path: "/DCIM/Camera/photo.jpg".to_string(),
+                max_dimension: 256,
+            },
+            Packet::ThumbnailData {
+                path: "/DCIM/Camera/photo.jpg".to_string(),
+                jpeg_bytes: vec![0xff, 0xd8, 0xff, 0xd9],
             },
         ]
     }
@@ -318,6 +500,93 @@ mod tests {
             }
             .packet_type_id(),
             Packet::TYPE_ERROR
+        );
+        assert_eq!(
+            Packet::ListDirectory {
+                path: String::new()
+            }
+            .packet_type_id(),
+            Packet::TYPE_LIST_DIRECTORY
+        );
+        assert_eq!(
+            Packet::DirectoryListing {
+                path: String::new(),
+                entries: Vec::new()
+            }
+            .packet_type_id(),
+            Packet::TYPE_DIRECTORY_LISTING
+        );
+        assert_eq!(
+            Packet::FileOffer {
+                transfer_id: sample_transfer_id(),
+                path: String::new(),
+                size_bytes: 0
+            }
+            .packet_type_id(),
+            Packet::TYPE_FILE_OFFER
+        );
+        assert_eq!(
+            Packet::FileAccept {
+                transfer_id: sample_transfer_id()
+            }
+            .packet_type_id(),
+            Packet::TYPE_FILE_ACCEPT
+        );
+        assert_eq!(
+            Packet::FileReject {
+                transfer_id: sample_transfer_id(),
+                reason: String::new()
+            }
+            .packet_type_id(),
+            Packet::TYPE_FILE_REJECT
+        );
+        assert_eq!(
+            Packet::FileChunk {
+                transfer_id: sample_transfer_id(),
+                sequence: 0,
+                data: Vec::new()
+            }
+            .packet_type_id(),
+            Packet::TYPE_FILE_CHUNK
+        );
+        assert_eq!(
+            Packet::FileChunkAck {
+                transfer_id: sample_transfer_id(),
+                sequence: 0
+            }
+            .packet_type_id(),
+            Packet::TYPE_FILE_CHUNK_ACK
+        );
+        assert_eq!(
+            Packet::FileComplete {
+                transfer_id: sample_transfer_id()
+            }
+            .packet_type_id(),
+            Packet::TYPE_FILE_COMPLETE
+        );
+        assert_eq!(
+            Packet::FileCancel {
+                transfer_id: sample_transfer_id(),
+                reason: String::new()
+            }
+            .packet_type_id(),
+            Packet::TYPE_FILE_CANCEL
+        );
+        assert_eq!(
+            Packet::RequestThumbnail {
+                path: String::new(),
+                max_dimension: 0
+            }
+            .packet_type_id(),
+            Packet::TYPE_REQUEST_THUMBNAIL
+        );
+        assert_eq!(
+            Packet::ThumbnailData {
+                path: String::new(),
+                jpeg_bytes: Vec::new()
+            }
+            .packet_type_id(),
+            Packet::TYPE_THUMBNAIL_DATA
         );
     }
 
@@ -462,5 +731,60 @@ mod tests {
                 actual: 0x04
             })
         ));
+    }
+
+    #[test]
+    fn file_chunk_at_max_chunk_size_round_trips() {
+        let packet = Packet::FileChunk {
+            transfer_id: sample_transfer_id(),
+            sequence: 42,
+            data: vec![0xAB; MAX_CHUNK_SIZE],
+        };
+
+        let decoded = decode_frame(&encode_frame(&packet)).expect("decode max-size file chunk");
+        assert_eq!(packet, decoded);
+    }
+
+    #[test]
+    fn rejects_file_chunk_over_max_chunk_size() {
+        let packet = Packet::FileChunk {
+            transfer_id: sample_transfer_id(),
+            sequence: 42,
+            data: vec![0xAB; MAX_CHUNK_SIZE + 1],
+        };
+
+        match decode_frame(&encode_frame(&packet)) {
+            Err(FrameError::PayloadTooLarge {
+                packet,
+                limit,
+                actual,
+            }) => {
+                assert_eq!(packet, "FileChunk");
+                assert_eq!(limit, MAX_CHUNK_SIZE);
+                assert_eq!(actual, MAX_CHUNK_SIZE + 1);
+            }
+            other => panic!("expected PayloadTooLarge for FileChunk, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_thumbnail_data_over_max_thumbnail_size() {
+        let packet = Packet::ThumbnailData {
+            path: "/DCIM/Camera/photo.jpg".to_string(),
+            jpeg_bytes: vec![0xEE; MAX_THUMBNAIL_SIZE + 1],
+        };
+
+        match decode_frame(&encode_frame(&packet)) {
+            Err(FrameError::PayloadTooLarge {
+                packet,
+                limit,
+                actual,
+            }) => {
+                assert_eq!(packet, "ThumbnailData");
+                assert_eq!(limit, MAX_THUMBNAIL_SIZE);
+                assert_eq!(actual, MAX_THUMBNAIL_SIZE + 1);
+            }
+            other => panic!("expected PayloadTooLarge for ThumbnailData, got {other:?}"),
+        }
     }
 }
