@@ -338,7 +338,15 @@ fn start_cli_owner_guard(
 
 async fn run_shell(app: &EchoApp, logs: ShellLogBuffer) {
     if desktop_owner_running() {
-        run_dispatch_shell(logs).await;
+        let Some(initial_command) = run_dispatch_shell(logs.clone()).await else {
+            return;
+        };
+        println!("desktop owner disappeared; this shell is taking ownership");
+        let (owner_tx, owner_rx) = tokio::sync::mpsc::unbounded_channel();
+        let Some(_guard) = start_cli_owner_guard(owner_tx) else {
+            return;
+        };
+        run_owner_shell(app, logs, owner_rx, Some(initial_command)).await;
         return;
     }
 
@@ -346,10 +354,10 @@ async fn run_shell(app: &EchoApp, logs: ShellLogBuffer) {
     let Some(_guard) = start_cli_owner_guard(owner_tx) else {
         return;
     };
-    run_owner_shell(app, logs, owner_rx).await;
+    run_owner_shell(app, logs, owner_rx, None).await;
 }
 
-async fn run_dispatch_shell(logs: ShellLogBuffer) {
+async fn run_dispatch_shell(logs: ShellLogBuffer) -> Option<DebugCommand> {
     println!(
         "Echo dev shell connected to desktop owner at {}",
         local_control::CONTROL_ADDR
@@ -362,7 +370,7 @@ async fn run_dispatch_shell(logs: ShellLogBuffer) {
         match parse_shell_command(&line) {
             Ok(ShellCommand::Debug(command)) => {
                 if !dispatch_to_owner(&command) {
-                    println!("no desktop owner is available");
+                    return Some(command);
                 }
             }
             Ok(ShellCommand::Help) => print_shell_help(),
@@ -374,12 +382,14 @@ async fn run_dispatch_shell(logs: ShellLogBuffer) {
         }
         print_shell_prompt();
     }
+    None
 }
 
 async fn run_owner_shell(
     app: &EchoApp,
     logs: ShellLogBuffer,
     mut owner_rx: tokio::sync::mpsc::UnboundedReceiver<OwnerCommand>,
+    initial_command: Option<DebugCommand>,
 ) {
     println!("Echo dev shell owning desktop connection");
     print_shell_help();
@@ -405,6 +415,7 @@ async fn run_owner_shell(
         .expect("dev shell stdin thread should spawn");
 
     let mut push_state: Option<PushState> = None;
+    let mut pending_initial_command = initial_command;
     loop {
         tokio::select! {
             _ = &mut run_task => {
@@ -453,6 +464,17 @@ async fn run_owner_shell(
             }
             res = events.recv() => match res {
                 Ok(event) => {
+                    if let Event::StateChanged { to: transport::ConnectionState::Connected, .. } = &event {
+                        if let Some(command) = pending_initial_command.take() {
+                            if let Some(state) = start_debug_command(app, &command, CommandOutput::Shell) {
+                                push_state = Some(state);
+                                if let Some(state) = push_state.as_mut() {
+                                    pump_push_window(app, state, CommandOutput::Shell);
+                                }
+                            }
+                            print_shell_prompt();
+                        }
+                    }
                     if let Event::PairingRequired { code, peer_fingerprint } = &event {
                         print_shell_async_message(format!(
                             "PAIRING REQUIRED code={code} fingerprint={}. Type `pair yes` or `pair no`.",
