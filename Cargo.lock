@@ -1726,6 +1726,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3681,6 +3683,7 @@ name = "transport"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "image",
  "protocol",
  "rand",
  "rcgen",

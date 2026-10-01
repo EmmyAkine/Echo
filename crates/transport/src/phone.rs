@@ -10,10 +10,11 @@ use crate::{Connection, Event, IdentityStore, DISCOVERY_PORT, TCP_PORT};
 use crate::keys;
 use crate::pairing_mode::PairingMode;
 use crate::trust::{self, PairingContext, PairingOutcome};
-use protocol::{Capabilities, Packet, Platform, PROTOCOL_VERSION};
+use protocol::{Capabilities, Packet, Platform, MAX_THUMBNAIL_SIZE, PROTOCOL_VERSION};
 use rustls::ServerConfig;
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::Cursor;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,7 +78,7 @@ fn directory_entries(path: &str) -> std::io::Result<Vec<protocol::DirEntry>> {
 fn incoming_transfer_paths(path: &str) -> std::io::Result<(PathBuf, PathBuf)> {
     let base = std::env::var_os("ECHO_PHONE_RECEIVE_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("echo_phone_received"));
+        .unwrap_or_else(default_receive_dir);
     std::fs::create_dir_all(&base)?;
     let name = PathBuf::from(path)
         .file_name()
@@ -87,6 +88,40 @@ fn incoming_transfer_paths(path: &str) -> std::io::Result<(PathBuf, PathBuf)> {
     let final_path = base.join(name);
     let temp_path = final_path.with_extension("echo-part");
     Ok((final_path, temp_path))
+}
+
+fn default_receive_dir() -> PathBuf {
+    let android_download = PathBuf::from("/storage/emulated/0/Download");
+    if android_download.is_dir() {
+        android_download
+    } else {
+        PathBuf::from("echo_phone_received")
+    }
+}
+
+fn thumbnail_jpeg(path: &str, max_dimension: u32) -> std::io::Result<Vec<u8>> {
+    let max_dimension = max_dimension.max(1);
+    let image = image::open(path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    let thumbnail = image.thumbnail(max_dimension, max_dimension);
+    let mut out = Cursor::new(Vec::new());
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 75);
+    encoder
+        .encode_image(&thumbnail)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    let bytes = out.into_inner();
+    if bytes.len() > MAX_THUMBNAIL_SIZE {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "thumbnail is {} bytes, over {} byte limit",
+                bytes.len(),
+                MAX_THUMBNAIL_SIZE
+            ),
+        ))
+    } else {
+        Ok(bytes)
+    }
 }
 
 /// Build the `DeviceInfo` advertisement a phone replies to discovery with.
@@ -360,13 +395,19 @@ async fn handle_phone_connection(
                         });
                     }
                 },
-                Ok(Event::ThumbnailRequested { path, .. }) => {
-                    let _ = conn.send(Packet::Error {
-                        message: format!(
-                            "thumbnail generation is not available on this endpoint for {path}"
-                        ),
-                    });
-                }
+                Ok(Event::ThumbnailRequested {
+                    path,
+                    max_dimension,
+                }) => match thumbnail_jpeg(&path, max_dimension) {
+                    Ok(jpeg_bytes) => {
+                        let _ = conn.send(Packet::ThumbnailData { path, jpeg_bytes });
+                    }
+                    Err(e) => {
+                        let _ = conn.send(Packet::Error {
+                            message: format!("thumbnail failed for {path}: {e}"),
+                        });
+                    }
+                },
                 Ok(Event::FileOfferReceived {
                     transfer_id,
                     path,

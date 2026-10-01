@@ -18,6 +18,10 @@
          BIND_JOB_SERVICE permission is declared on the job service itself.) -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- M20: broad file-explorer access for the dev harness. The user grants
+         this from Settings via ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+
     <application
         android:allowBackup="true"
         android:icon="@android:drawable/ic_menu_compass"

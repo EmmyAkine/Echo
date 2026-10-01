@@ -1,7 +1,11 @@
 package com.echo.android
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.os.Build
+import android.os.Environment
+import android.provider.Settings
 import android.util.Log
 import android.widget.Button
 import android.widget.CheckBox
@@ -22,6 +26,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var confirmButton: Button
     private lateinit var rejectButton: Button
     private lateinit var pairingCountdownText: TextView
+    private lateinit var storageAccessText: TextView
     private var uiListener: ((String) -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -37,6 +42,13 @@ class MainActivity : AppCompatActivity() {
             val seconds = 120
             EchoBridge.enablePairingMode(seconds)
             startPairingCountdown(seconds)
+        }
+
+        val storageButton = Button(this).apply {
+            text = getString(R.string.grant_all_files_access)
+        }
+        storageButton.setOnClickListener {
+            openAllFilesAccessSettings()
         }
 
         val startButton = Button(this).apply {
@@ -119,6 +131,11 @@ class MainActivity : AppCompatActivity() {
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(addPcButton)
+                addView(storageButton)
+                storageAccessText = TextView(this.context).apply {
+                    textSize = 12f
+                }
+                addView(storageAccessText)
                 addView(
                     LinearLayout(this.context).apply {
                         orientation = LinearLayout.HORIZONTAL
@@ -185,10 +202,40 @@ class MainActivity : AppCompatActivity() {
         setButtonsFromState()
     }
 
+    override fun onResume() {
+        super.onResume()
+        updateStorageAccessState()
+    }
+
     private fun setButtonsFromState() {
         // Simple dev helper: reflect that the role may already be running.
         // We can't query Rust state here, so we just log a hint.
         appendLine("ready — tap Start Echo")
+        updateStorageAccessState()
+    }
+
+    private fun updateStorageAccessState() {
+        if (!::storageAccessText.isInitialized) return
+        storageAccessText.text = if (hasAllFilesAccess()) {
+            getString(R.string.all_files_access_granted)
+        } else {
+            getString(R.string.all_files_access_missing)
+        }
+    }
+
+    private fun hasAllFilesAccess(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
+
+    private fun openAllFilesAccessSettings() {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+        }
+        startActivity(intent)
     }
 
     /**
@@ -236,4 +283,3 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 }
-

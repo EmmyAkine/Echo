@@ -7,6 +7,9 @@
     <string name="confirm_pairing">Confirm Pairing</string>
     <string name="reject_pairing">Reject Pairing</string>
     <string name="add_new_pc">Add a new PC</string>
+    <string name="grant_all_files_access">Grant All Files Access</string>
+    <string name="all_files_access_granted">All files access: granted</string>
+    <string name="all_files_access_missing">All files access: not granted</string>
     <string name="pairing_open">Pairing mode open</string>
     <string name="pairing_closed">Pairing mode closed</string>
     <string name="clear_logs">Clear Logs</string>
