@@ -12,6 +12,10 @@ use crate::pairing_mode::PairingMode;
 use crate::trust::{self, PairingContext, PairingOutcome};
 use protocol::{Capabilities, Packet, Platform, PROTOCOL_VERSION};
 use rustls::ServerConfig;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -33,10 +37,56 @@ pub fn set_heartbeat_visible(on: bool) {
 /// a platform UI (e.g. the Android service's notification). `None` logs only.
 pub type StatusSink = Arc<dyn Fn(&str) + Send + Sync>;
 
+struct IncomingTransfer {
+    final_path: PathBuf,
+    temp_path: PathBuf,
+    file: File,
+    next_sequence: u32,
+    bytes_done: u64,
+    bytes_total: u64,
+}
+
 fn report(status: &Option<StatusSink>, msg: &str) {
     if let Some(f) = status {
         f(msg);
     }
+}
+
+fn directory_entries(path: &str) -> std::io::Result<Vec<protocol::DirEntry>> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let metadata = entry.metadata()?;
+        let modified_unix = metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        entries.push(protocol::DirEntry {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            is_dir: metadata.is_dir(),
+            size_bytes: metadata.len(),
+            modified_unix,
+        });
+    }
+    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(entries)
+}
+
+fn incoming_transfer_paths(path: &str) -> std::io::Result<(PathBuf, PathBuf)> {
+    let base = std::env::var_os("ECHO_PHONE_RECEIVE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("echo_phone_received"));
+    std::fs::create_dir_all(&base)?;
+    let name = PathBuf::from(path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "received.bin".to_string());
+    let final_path = base.join(name);
+    let temp_path = final_path.with_extension("echo-part");
+    Ok((final_path, temp_path))
 }
 
 /// Build the `DeviceInfo` advertisement a phone replies to discovery with.
@@ -269,6 +319,7 @@ async fn handle_phone_connection(
         }
     };
     let mut events = conn.subscribe();
+    let mut incoming: HashMap<uuid::Uuid, IncomingTransfer> = HashMap::new();
     let _ = conn.send(Packet::Hello);
     tracing::info!("sent Hello; awaiting manager handshake and heartbeats");
 
@@ -299,6 +350,140 @@ async fn handle_phone_connection(
                         report(status, "heartbeat: Pong received");
                     }
                 }
+                Ok(Event::ListDirectoryRequested { path }) => match directory_entries(&path) {
+                    Ok(entries) => {
+                        let _ = conn.send(Packet::DirectoryListing { path, entries });
+                    }
+                    Err(e) => {
+                        let _ = conn.send(Packet::Error {
+                            message: format!("list directory failed for {path}: {e}"),
+                        });
+                    }
+                },
+                Ok(Event::ThumbnailRequested { path, .. }) => {
+                    let _ = conn.send(Packet::Error {
+                        message: format!(
+                            "thumbnail generation is not available on this endpoint for {path}"
+                        ),
+                    });
+                }
+                Ok(Event::FileOfferReceived {
+                    transfer_id,
+                    path,
+                    size_bytes,
+                }) => match incoming_transfer_paths(&path).and_then(|(final_path, temp_path)| {
+                    File::create(&temp_path).map(|file| (final_path, temp_path, file))
+                }) {
+                    Ok((final_path, temp_path, file)) => {
+                        tracing::info!(
+                            %transfer_id,
+                            ?final_path,
+                            size_bytes,
+                            "accepting incoming file"
+                        );
+                        incoming.insert(
+                            transfer_id,
+                            IncomingTransfer {
+                                final_path,
+                                temp_path,
+                                file,
+                                next_sequence: 0,
+                                bytes_done: 0,
+                                bytes_total: size_bytes,
+                            },
+                        );
+                        let _ = conn.send(Packet::FileAccept { transfer_id });
+                    }
+                    Err(e) => {
+                        let reason = format!("failed to prepare receive path: {e}");
+                        let _ = conn.send(Packet::FileReject {
+                            transfer_id,
+                            reason: reason.clone(),
+                        });
+                        report(status, &format!("TRANSFER_FAILED {transfer_id}: {reason}"));
+                    }
+                },
+                Ok(Event::FileChunkReceived {
+                    transfer_id,
+                    sequence,
+                    data,
+                }) => {
+                    let Some(transfer) = incoming.get_mut(&transfer_id) else {
+                        let _ = conn.send(Packet::FileCancel {
+                            transfer_id,
+                            reason: "chunk for unknown transfer".to_string(),
+                        });
+                        continue;
+                    };
+                    if sequence != transfer.next_sequence {
+                        let reason = format!(
+                            "unexpected sequence {sequence}, expected {}",
+                            transfer.next_sequence
+                        );
+                        let failed = incoming.remove(&transfer_id).expect("entry exists");
+                        let _ = std::fs::remove_file(failed.temp_path);
+                        let _ = conn.send(Packet::FileCancel {
+                            transfer_id,
+                            reason: reason.clone(),
+                        });
+                        report(status, &format!("TRANSFER_FAILED {transfer_id}: {reason}"));
+                        continue;
+                    }
+                    if let Err(e) = transfer.file.write_all(&data) {
+                        let reason = format!("failed to write chunk: {e}");
+                        let failed = incoming.remove(&transfer_id).expect("entry exists");
+                        let _ = std::fs::remove_file(failed.temp_path);
+                        let _ = conn.send(Packet::FileCancel {
+                            transfer_id,
+                            reason: reason.clone(),
+                        });
+                        report(status, &format!("TRANSFER_FAILED {transfer_id}: {reason}"));
+                        continue;
+                    }
+                    transfer.next_sequence += 1;
+                    transfer.bytes_done += data.len() as u64;
+                    let _ = conn.send(Packet::FileChunkAck {
+                        transfer_id,
+                        sequence,
+                    });
+                    report(
+                        status,
+                        &format!(
+                            "TRANSFER_PROGRESS {transfer_id} {}/{}",
+                            transfer.bytes_done, transfer.bytes_total
+                        ),
+                    );
+                }
+                Ok(Event::FileCompleteReceived { transfer_id }) => {
+                    let Some(mut transfer) = incoming.remove(&transfer_id) else {
+                        continue;
+                    };
+                    let result = transfer
+                        .file
+                        .flush()
+                        .and_then(|_| transfer.file.seek(SeekFrom::End(0)).map(|_| ()))
+                        .and_then(|_| std::fs::rename(&transfer.temp_path, &transfer.final_path));
+                    match result {
+                        Ok(()) => {
+                            tracing::info!(%transfer_id, ?transfer.final_path, "incoming file complete");
+                            report(status, &format!("TRANSFER_COMPLETE {transfer_id}"));
+                        }
+                        Err(e) => {
+                            let reason = format!("failed to finalize incoming file: {e}");
+                            let _ = std::fs::remove_file(transfer.temp_path);
+                            report(status, &format!("TRANSFER_FAILED {transfer_id}: {reason}"));
+                        }
+                    }
+                }
+                Ok(Event::FileCancelReceived {
+                    transfer_id,
+                    reason,
+                }) => {
+                    if let Some(transfer) = incoming.remove(&transfer_id) {
+                        let _ = std::fs::remove_file(transfer.temp_path);
+                    }
+                    report(status, &format!("TRANSFER_FAILED {transfer_id}: {reason}"));
+                }
                 // StateChanged/ReconnectAttempt are emitted only by the
                 // manager's own event channel, never by a connection's loop.
                 // Pairing events surface here via the status sink; any
@@ -311,7 +496,15 @@ async fn handle_phone_connection(
                 | Ok(Event::TrustedPeerKeyChanged { .. })
                 | Ok(Event::UntrustedPeerRejected { .. })
                 | Ok(Event::PairingModeOpened { .. })
-                | Ok(Event::PairingModeClosed) => {}
+                | Ok(Event::PairingModeClosed)
+                | Ok(Event::FileAcceptReceived { .. })
+                | Ok(Event::FileRejectReceived { .. })
+                | Ok(Event::FileChunkAckReceived { .. })
+                | Ok(Event::DirectoryListingReceived { .. })
+                | Ok(Event::ThumbnailDataReceived { .. })
+                | Ok(Event::TransferProgress { .. })
+                | Ok(Event::TransferComplete { .. })
+                | Ok(Event::TransferFailed { .. }) => {}
                 Ok(Event::DeviceInfoReceived { device_id, name, .. }) => {
                     tracing::info!(%device_id, %name, "received DeviceInfo");
                 }

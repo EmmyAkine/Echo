@@ -10,7 +10,8 @@ pub mod identity;
 
 use identity::{FileIdentityStore, FileKeyStore};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use protocol::Packet;
 use transport::keys as keys;
 use transport::keys::KeyStore;
 use transport::trust::{FileTrustStore, PairingContext, PairingControl, TrustStore};
@@ -34,6 +35,7 @@ pub struct EchoApp {
     trust_path: PathBuf,
     event_tx: tokio::sync::broadcast::Sender<Event>,
     control: PairingControl,
+    active_outgoing: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Packet>>>>,
 }
 
 impl EchoApp {
@@ -77,6 +79,7 @@ impl EchoApp {
             trust_path: trust_path.into(),
             event_tx,
             control: PairingControl::new(),
+            active_outgoing: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -122,6 +125,21 @@ impl EchoApp {
         self.control.reject_pairing();
     }
 
+    /// Send a protocol packet on the current connected session.
+    pub fn send_packet(&self, packet: Packet) -> std::io::Result<()> {
+        let sender = self
+            .active_outgoing
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotConnected, "Echo is not connected")
+            })?;
+        sender.send(packet).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Echo connection is closed")
+        })
+    }
+
     /// Start the unified connection lifecycle (discover → connect → heartbeat,
     /// with M7-style reconnection) on a new task, returning its join handle so
     /// the caller can drive the pairing stdin loop beside it.
@@ -131,7 +149,8 @@ impl EchoApp {
         let mut manager = transport::manager::ConnectionManager::new(
             self.tls_client.clone(),
             pairing,
-        );
+        )
+        .with_active_outgoing(self.active_outgoing.clone());
         let event_tx = self.event_tx.clone();
         tokio::spawn(async move { manager.run(event_tx).await })
     }

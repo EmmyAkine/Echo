@@ -114,6 +114,61 @@ pub enum Event {
     /// Milestone 16: the pairing window closed (by timeout or explicitly); the
     /// listener again ignores / rejects unknown peers without prompting.
     PairingModeClosed,
+    DirectoryListingReceived {
+        path: String,
+        entries: Vec<protocol::DirEntry>,
+    },
+    ListDirectoryRequested {
+        path: String,
+    },
+    FileOfferReceived {
+        transfer_id: Uuid,
+        path: String,
+        size_bytes: u64,
+    },
+    FileAcceptReceived {
+        transfer_id: Uuid,
+    },
+    FileRejectReceived {
+        transfer_id: Uuid,
+        reason: String,
+    },
+    FileChunkReceived {
+        transfer_id: Uuid,
+        sequence: u32,
+        data: Vec<u8>,
+    },
+    FileChunkAckReceived {
+        transfer_id: Uuid,
+        sequence: u32,
+    },
+    FileCompleteReceived {
+        transfer_id: Uuid,
+    },
+    FileCancelReceived {
+        transfer_id: Uuid,
+        reason: String,
+    },
+    ThumbnailDataReceived {
+        path: String,
+        jpeg_bytes: Vec<u8>,
+    },
+    ThumbnailRequested {
+        path: String,
+        max_dimension: u32,
+    },
+    TransferProgress {
+        transfer_id: Uuid,
+        bytes_done: u64,
+        bytes_total: u64,
+    },
+    TransferComplete {
+        transfer_id: Uuid,
+    },
+    TransferFailed {
+        transfer_id: Uuid,
+        reason: String,
+    },
 }
 
 /// Reason recorded when a clean `Goodbye` closes a connection. Used later to
@@ -355,6 +410,60 @@ fn translate(packet: Packet, peer_device_id: Option<Uuid>) -> Option<Event> {
             capabilities,
         }),
         Packet::Error { message } => Some(Event::ErrorReceived { message }),
-        _ => None,
+        Packet::ListDirectory { path } => Some(Event::ListDirectoryRequested { path }),
+        Packet::DirectoryListing { path, entries } => {
+            Some(Event::DirectoryListingReceived { path, entries })
+        }
+        Packet::FileOffer {
+            transfer_id,
+            path,
+            size_bytes,
+        } => Some(Event::FileOfferReceived {
+            transfer_id,
+            path,
+            size_bytes,
+        }),
+        Packet::FileAccept { transfer_id } => Some(Event::FileAcceptReceived { transfer_id }),
+        Packet::FileReject {
+            transfer_id,
+            reason,
+        } => Some(Event::FileRejectReceived {
+            transfer_id,
+            reason,
+        }),
+        Packet::FileChunk {
+            transfer_id,
+            sequence,
+            data,
+        } => Some(Event::FileChunkReceived {
+            transfer_id,
+            sequence,
+            data,
+        }),
+        Packet::FileChunkAck {
+            transfer_id,
+            sequence,
+        } => Some(Event::FileChunkAckReceived {
+            transfer_id,
+            sequence,
+        }),
+        Packet::FileComplete { transfer_id } => Some(Event::FileCompleteReceived { transfer_id }),
+        Packet::FileCancel {
+            transfer_id,
+            reason,
+        } => Some(Event::FileCancelReceived {
+            transfer_id,
+            reason,
+        }),
+        Packet::ThumbnailData { path, jpeg_bytes } => {
+            Some(Event::ThumbnailDataReceived { path, jpeg_bytes })
+        }
+        Packet::RequestThumbnail {
+            path,
+            max_dimension,
+        } => Some(Event::ThumbnailRequested {
+            path,
+            max_dimension,
+        }),
     }
 }

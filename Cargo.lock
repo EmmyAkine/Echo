@@ -846,6 +846,7 @@ name = "desktop-cli"
 version = "0.1.0"
 dependencies = [
  "desktop-core",
+ "protocol",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -858,6 +859,7 @@ name = "desktop-core"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "protocol",
  "tokio",
  "tracing",
  "transport",

@@ -5,9 +5,10 @@
 //! security prompts, and event logging) and drives the shared app via its small
 //! public API. Behavior is identical to the pre-split `desktop` binary (M16).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use protocol::{Packet, MAX_CHUNK_SIZE};
 use tokio::io::AsyncBufReadExt;
 use tracing_subscriber::EnvFilter;
 use transport::keys as keys;
@@ -15,6 +16,22 @@ use transport::Event;
 
 use desktop_core::identity::{FileIdentityStore, FileKeyStore};
 use desktop_core::EchoApp;
+
+enum DebugCommand {
+    List { path: String },
+    Thumbnail { path: String, max_dimension: u32 },
+    Push { path: PathBuf },
+}
+
+struct PushState {
+    transfer_id: uuid::Uuid,
+    display_path: String,
+    bytes: Vec<u8>,
+    next_sequence: u32,
+    acked_sequence: u32,
+    accepted: bool,
+    complete_sent: bool,
+}
 
 #[tokio::main]
 async fn main() {
@@ -41,13 +58,41 @@ async fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("--simulate-phone") => simulate_phone(&app).await,
+        Some("--list") => match args.next() {
+            Some(path) => run_manager(&app, Some(DebugCommand::List { path })).await,
+            None => eprintln!("usage: desktop-cli --list <remote-path>"),
+        },
+        Some("--thumbnail") => match args.next() {
+            Some(path) => run_manager(
+                &app,
+                Some(DebugCommand::Thumbnail {
+                    path,
+                    max_dimension: 256,
+                }),
+            )
+            .await,
+            None => eprintln!("usage: desktop-cli --thumbnail <remote-path>"),
+        },
+        Some("--push") => match args.next() {
+            Some(path) => run_manager(
+                &app,
+                Some(DebugCommand::Push {
+                    path: PathBuf::from(path),
+                }),
+            )
+            .await,
+            None => eprintln!("usage: desktop-cli --push <local-file>"),
+        },
         Some("--help") | Some("-h") => {
             println!("usage: desktop-cli [--simulate-phone]");
+            println!("       desktop-cli --list <remote-path>");
+            println!("       desktop-cli --thumbnail <remote-path>");
+            println!("       desktop-cli --push <local-file>");
             println!("  default: unified lifecycle mode (discover -> connect -> heartbeat)");
         }
         // Unified lifecycle mode (Milestone 6): drive the ConnectionManager
         // through discovery, connect, heartbeat, and reconnection.
-        _ => run_manager(&app).await,
+        _ => run_manager(&app, None).await,
     }
 }
 
@@ -65,13 +110,127 @@ fn print_security_prompt(title: &str, detail: &str) {
     print!("  > ");
     let _ = std::io::Write::flush(&mut std::io::stdout());
 }
+
+fn start_debug_command(app: &EchoApp, command: &DebugCommand) -> Option<PushState> {
+    match command {
+        DebugCommand::List { path } => {
+            if let Err(e) = app.send_packet(Packet::ListDirectory { path: path.clone() }) {
+                tracing::warn!(error = %e, "failed to send ListDirectory");
+            } else {
+                tracing::info!(%path, "sent ListDirectory");
+            }
+            None
+        }
+        DebugCommand::Thumbnail {
+            path,
+            max_dimension,
+        } => {
+            if let Err(e) = app.send_packet(Packet::RequestThumbnail {
+                path: path.clone(),
+                max_dimension: *max_dimension,
+            }) {
+                tracing::warn!(error = %e, "failed to send RequestThumbnail");
+            } else {
+                tracing::info!(%path, max_dimension, "sent RequestThumbnail");
+            }
+            None
+        }
+        DebugCommand::Push { path } => match build_push_state(path) {
+            Ok(state) => {
+                if let Err(e) = app.send_packet(Packet::FileOffer {
+                    transfer_id: state.transfer_id,
+                    path: state.display_path.clone(),
+                    size_bytes: state.bytes.len() as u64,
+                }) {
+                    tracing::warn!(error = %e, "failed to send FileOffer");
+                    None
+                } else {
+                    tracing::info!(
+                        transfer_id = %state.transfer_id,
+                        path = %state.display_path,
+                        bytes = state.bytes.len(),
+                        "sent FileOffer"
+                    );
+                    Some(state)
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, ?path, "failed to prepare push file");
+                None
+            }
+        },
+    }
+}
+
+fn build_push_state(path: &Path) -> std::io::Result<PushState> {
+    let bytes = std::fs::read(path)?;
+    let display_path = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "upload.bin".to_string());
+    Ok(PushState {
+        transfer_id: uuid::Uuid::new_v4(),
+        display_path,
+        bytes,
+        next_sequence: 0,
+        acked_sequence: 0,
+        accepted: false,
+        complete_sent: false,
+    })
+}
+
+fn pump_push_window(app: &EchoApp, state: &mut PushState) {
+    if !state.accepted || state.complete_sent {
+        return;
+    }
+    let total_chunks = total_chunks(state.bytes.len());
+    while state.next_sequence < total_chunks
+        && state.next_sequence.saturating_sub(state.acked_sequence) < 8
+    {
+        let start = state.next_sequence as usize * MAX_CHUNK_SIZE;
+        let end = (start + MAX_CHUNK_SIZE).min(state.bytes.len());
+        let data = state.bytes[start..end].to_vec();
+        let sequence = state.next_sequence;
+        if let Err(e) = app.send_packet(Packet::FileChunk {
+            transfer_id: state.transfer_id,
+            sequence,
+            data,
+        }) {
+            tracing::warn!(error = %e, transfer_id = %state.transfer_id, sequence, "failed to send FileChunk");
+            return;
+        }
+        state.next_sequence += 1;
+    }
+    if state.acked_sequence == total_chunks && !state.complete_sent {
+        if let Err(e) = app.send_packet(Packet::FileComplete {
+            transfer_id: state.transfer_id,
+        }) {
+            tracing::warn!(error = %e, transfer_id = %state.transfer_id, "failed to send FileComplete");
+        } else {
+            state.complete_sent = true;
+            tracing::info!(transfer_id = %state.transfer_id, "sent FileComplete");
+        }
+    }
+}
+
+fn total_chunks(byte_len: usize) -> u32 {
+    if byte_len == 0 {
+        0
+    } else {
+        byte_len.div_ceil(MAX_CHUNK_SIZE) as u32
+    }
+}
+
 /// Unified desktop mode: subscribe to the lifecycle events from
 /// [`EchoApp`], spawn the always-on connection loop, and answer any pairing
 /// prompt on stdin through the app's shared pairing control.
-async fn run_manager(app: &EchoApp) {
+async fn run_manager(app: &EchoApp, debug_command: Option<DebugCommand>) {
     let mut events = app.subscribe();
     let control = app.pairing_control();
     let mut run_task = app.start_connection();
+    let mut debug_started = false;
+    let mut push_state: Option<PushState> = None;
 
     // The M13 pairing gate blocks until the human answers; answer `y`/`n` on
     // stdin against the same `PairingControl` the manager installed.
@@ -145,7 +304,56 @@ async fn run_manager(app: &EchoApp) {
                         control.reject_pairing();
                     }
                 }
-                Ok(event) => log_event(&event),
+                Ok(event) => {
+                    if let Event::StateChanged { to: transport::ConnectionState::Connected, .. } = &event {
+                        if !debug_started {
+                            if let Some(command) = &debug_command {
+                                push_state = start_debug_command(app, command);
+                                if let Some(state) = push_state.as_mut() {
+                                    pump_push_window(app, state);
+                                }
+                            }
+                            debug_started = true;
+                        }
+                    }
+                    let mut clear_push = false;
+                    if let Some(state) = push_state.as_mut() {
+                        match &event {
+                            Event::FileAcceptReceived { transfer_id }
+                                if *transfer_id == state.transfer_id =>
+                            {
+                                state.accepted = true;
+                                pump_push_window(app, state);
+                            }
+                            Event::FileChunkAckReceived {
+                                transfer_id,
+                                sequence,
+                            } if *transfer_id == state.transfer_id => {
+                                state.acked_sequence = state.acked_sequence.max(sequence + 1);
+                                pump_push_window(app, state);
+                            }
+                            Event::FileRejectReceived {
+                                transfer_id,
+                                reason,
+                            } if *transfer_id == state.transfer_id => {
+                                tracing::warn!(%transfer_id, %reason, "debug push rejected");
+                                clear_push = true;
+                            }
+                            Event::FileCancelReceived {
+                                transfer_id,
+                                reason,
+                            } if *transfer_id == state.transfer_id => {
+                                tracing::warn!(%transfer_id, %reason, "debug push canceled");
+                                clear_push = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if clear_push {
+                        push_state = None;
+                    }
+                    log_event(&event)
+                },
                 Err(_) => {
                     tracing::warn!("event stream closed");
                     break;
@@ -201,6 +409,57 @@ fn log_event(event: &Event) {
             "pairing mode opened"
         ),
         Event::PairingModeClosed => tracing::info!("pairing mode closed"),
+        Event::DirectoryListingReceived { path, entries } => {
+            tracing::info!(%path, entries = entries.len(), "directory listing received")
+        }
+        Event::ListDirectoryRequested { path } => tracing::info!(%path, "directory listing requested"),
+        Event::FileOfferReceived {
+            transfer_id,
+            path,
+            size_bytes,
+        } => tracing::info!(%transfer_id, %path, size_bytes, "file offer received"),
+        Event::FileAcceptReceived { transfer_id } => {
+            tracing::info!(%transfer_id, "file transfer accepted")
+        }
+        Event::FileRejectReceived {
+            transfer_id,
+            reason,
+        } => tracing::warn!(%transfer_id, %reason, "file transfer rejected"),
+        Event::FileChunkReceived {
+            transfer_id,
+            sequence,
+            data,
+        } => tracing::info!(%transfer_id, sequence, bytes = data.len(), "file chunk received"),
+        Event::FileChunkAckReceived {
+            transfer_id,
+            sequence,
+        } => tracing::info!(%transfer_id, sequence, "file chunk acknowledged"),
+        Event::FileCompleteReceived { transfer_id } => {
+            tracing::info!(%transfer_id, "file complete received")
+        }
+        Event::FileCancelReceived {
+            transfer_id,
+            reason,
+        } => tracing::warn!(%transfer_id, %reason, "file transfer canceled"),
+        Event::ThumbnailDataReceived { path, jpeg_bytes } => {
+            tracing::info!(%path, bytes = jpeg_bytes.len(), "thumbnail received")
+        }
+        Event::ThumbnailRequested {
+            path,
+            max_dimension,
+        } => tracing::info!(%path, max_dimension, "thumbnail requested"),
+        Event::TransferProgress {
+            transfer_id,
+            bytes_done,
+            bytes_total,
+        } => tracing::info!(%transfer_id, bytes_done, bytes_total, "transfer progress"),
+        Event::TransferComplete { transfer_id } => {
+            tracing::info!(%transfer_id, "transfer complete")
+        }
+        Event::TransferFailed {
+            transfer_id,
+            reason,
+        } => tracing::warn!(%transfer_id, %reason, "transfer failed"),
     }
 }
 

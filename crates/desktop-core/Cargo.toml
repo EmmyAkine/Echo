@@ -8,6 +8,7 @@ edition = "2021"
 # and `desktop-gui` (eframe) are thin consumers of the same `EchoApp` API.
 
 [dependencies]
+protocol = { path = "../protocol" }
 transport = { path = "../transport" }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"

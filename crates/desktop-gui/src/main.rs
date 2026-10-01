@@ -315,6 +315,54 @@ fn event_summary(event: &Event) -> String {
             format!("pairing mode opened: {seconds_remaining}s")
         }
         Event::PairingModeClosed => "pairing mode closed".to_owned(),
+        Event::DirectoryListingReceived { path, entries } => {
+            format!("directory listing: {path} ({} entries)", entries.len())
+        }
+        Event::ListDirectoryRequested { path } => format!("directory requested: {path}"),
+        Event::FileOfferReceived {
+            transfer_id,
+            path,
+            size_bytes,
+        } => format!("file offer: {transfer_id} {path} ({size_bytes} bytes)"),
+        Event::FileAcceptReceived { transfer_id } => format!("file accepted: {transfer_id}"),
+        Event::FileRejectReceived {
+            transfer_id,
+            reason,
+        } => format!("file rejected: {transfer_id} {reason}"),
+        Event::FileChunkReceived {
+            transfer_id,
+            sequence,
+            data,
+        } => format!(
+            "file chunk: {transfer_id} seq={sequence} bytes={}",
+            data.len()
+        ),
+        Event::FileChunkAckReceived {
+            transfer_id,
+            sequence,
+        } => format!("file chunk ack: {transfer_id} seq={sequence}"),
+        Event::FileCompleteReceived { transfer_id } => format!("file complete: {transfer_id}"),
+        Event::FileCancelReceived {
+            transfer_id,
+            reason,
+        } => format!("file canceled: {transfer_id} {reason}"),
+        Event::ThumbnailDataReceived { path, jpeg_bytes } => {
+            format!("thumbnail: {path} ({} bytes)", jpeg_bytes.len())
+        }
+        Event::ThumbnailRequested {
+            path,
+            max_dimension,
+        } => format!("thumbnail requested: {path} max={max_dimension}"),
+        Event::TransferProgress {
+            transfer_id,
+            bytes_done,
+            bytes_total,
+        } => format!("transfer progress: {transfer_id} {bytes_done}/{bytes_total}"),
+        Event::TransferComplete { transfer_id } => format!("transfer complete: {transfer_id}"),
+        Event::TransferFailed {
+            transfer_id,
+            reason,
+        } => format!("transfer failed: {transfer_id} {reason}"),
     }
 }
 
