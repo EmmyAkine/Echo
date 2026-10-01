@@ -5,18 +5,22 @@
 //! events over a synchronous channel, and requests an egui repaint after each
 //! forwarded event so the window updates without waiting for mouse input.
 
-use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
 use desktop_core::identity::{FileIdentityStore, FileKeyStore};
 use desktop_core::EchoApp;
 use eframe::egui;
+use protocol::{DirEntry, Packet, MAX_CHUNK_SIZE};
 use transport::keys;
 use transport::{ConnectionState, Event};
+use uuid::Uuid;
 
 const MAX_LOG_ENTRIES: usize = 200;
+const DEFAULT_REMOTE_PATH: &str = "/storage/emulated/0/Download";
+const THUMBNAIL_DIMENSION: u32 = 192;
 
 fn main() -> eframe::Result {
     tracing_subscriber::fmt()
@@ -58,12 +62,46 @@ struct PendingPairing {
     detail: String,
 }
 
+struct IncomingOffer {
+    transfer_id: Uuid,
+    path: String,
+    size_bytes: u64,
+}
+
+struct PushState {
+    transfer_id: Uuid,
+    display_path: String,
+    bytes: Vec<u8>,
+    next_sequence: u32,
+    acked_sequence: u32,
+    accepted: bool,
+    complete_sent: bool,
+}
+
+struct TransferStatus {
+    name: String,
+    bytes_done: u64,
+    bytes_total: u64,
+    state: String,
+}
+
 /// The M18 shell window: live status, pairing controls, and event log.
 struct EchoGui {
     core: Arc<EchoApp>,
     events: mpsc::Receiver<Event>,
     status: ConnectionState,
     pending_pairing: Option<PendingPairing>,
+    incoming_offer: Option<IncomingOffer>,
+    remote_path: String,
+    listing_path: Option<String>,
+    entries: Vec<DirEntry>,
+    selected_entry: Option<String>,
+    local_push_path: String,
+    push_state: Option<PushState>,
+    transfers: HashMap<Uuid, TransferStatus>,
+    thumbnail_bytes: HashMap<String, Vec<u8>>,
+    thumbnail_textures: HashMap<String, egui::TextureHandle>,
+    requested_thumbnails: HashMap<String, bool>,
     log: VecDeque<String>,
 }
 
@@ -79,6 +117,17 @@ impl EchoGui {
             events: event_rx,
             status: ConnectionState::Idle,
             pending_pairing: None,
+            incoming_offer: None,
+            remote_path: DEFAULT_REMOTE_PATH.to_owned(),
+            listing_path: None,
+            entries: Vec::new(),
+            selected_entry: None,
+            local_push_path: String::new(),
+            push_state: None,
+            transfers: HashMap::new(),
+            thumbnail_bytes: HashMap::new(),
+            thumbnail_textures: HashMap::new(),
+            requested_thumbnails: HashMap::new(),
             log: VecDeque::with_capacity(MAX_LOG_ENTRIES),
         };
         gui.push_log("GUI ready; starting connection lifecycle.".to_owned());
@@ -128,6 +177,114 @@ impl EchoGui {
             Event::Disconnected { reason } => {
                 self.status = ConnectionState::Disconnected(reason.clone());
             }
+            Event::DirectoryListingReceived { path, entries } => {
+                self.listing_path = Some(path.clone());
+                self.remote_path = path.clone();
+                self.entries = entries.clone();
+                self.selected_entry = None;
+                self.requested_thumbnails.clear();
+                self.thumbnail_bytes.clear();
+                self.thumbnail_textures.clear();
+            }
+            Event::ThumbnailDataReceived { path, jpeg_bytes } => {
+                self.thumbnail_bytes.insert(path.clone(), jpeg_bytes.clone());
+            }
+            Event::FileOfferReceived {
+                transfer_id,
+                path,
+                size_bytes,
+            } => {
+                self.incoming_offer = Some(IncomingOffer {
+                    transfer_id: *transfer_id,
+                    path: path.clone(),
+                    size_bytes: *size_bytes,
+                });
+                self.transfers.insert(
+                    *transfer_id,
+                    TransferStatus {
+                        name: path.clone(),
+                        bytes_done: 0,
+                        bytes_total: *size_bytes,
+                        state: "waiting".to_owned(),
+                    },
+                );
+            }
+            Event::FileAcceptReceived { transfer_id } => {
+                if let Some(state) = self.push_state.as_mut() {
+                    if *transfer_id == state.transfer_id {
+                        state.accepted = true;
+                        if let Some(transfer) = self.transfers.get_mut(transfer_id) {
+                            transfer.state = "sending".to_owned();
+                        }
+                    }
+                }
+            }
+            Event::FileChunkAckReceived {
+                transfer_id,
+                sequence,
+            } => {
+                if let Some(state) = self.push_state.as_mut() {
+                    if *transfer_id == state.transfer_id {
+                        state.acked_sequence = state.acked_sequence.max(sequence + 1);
+                        let done = (state.acked_sequence as usize * MAX_CHUNK_SIZE)
+                            .min(state.bytes.len()) as u64;
+                        if let Some(transfer) = self.transfers.get_mut(transfer_id) {
+                            transfer.bytes_done = done;
+                        }
+                    }
+                }
+            }
+            Event::TransferProgress {
+                transfer_id,
+                bytes_done,
+                bytes_total,
+            } => {
+                let entry = self.transfers.entry(*transfer_id).or_insert_with(|| TransferStatus {
+                    name: transfer_id.to_string(),
+                    bytes_done: 0,
+                    bytes_total: *bytes_total,
+                    state: "receiving".to_owned(),
+                });
+                entry.bytes_done = *bytes_done;
+                entry.bytes_total = *bytes_total;
+                entry.state = "receiving".to_owned();
+            }
+            Event::TransferComplete { transfer_id } => {
+                if let Some(transfer) = self.transfers.get_mut(transfer_id) {
+                    transfer.bytes_done = transfer.bytes_total;
+                    transfer.state = "complete".to_owned();
+                }
+                if self
+                    .push_state
+                    .as_ref()
+                    .is_some_and(|state| state.transfer_id == *transfer_id)
+                {
+                    self.push_state = None;
+                }
+            }
+            Event::FileRejectReceived {
+                transfer_id,
+                reason,
+            }
+            | Event::FileCancelReceived {
+                transfer_id,
+                reason,
+            }
+            | Event::TransferFailed {
+                transfer_id,
+                reason,
+            } => {
+                if let Some(transfer) = self.transfers.get_mut(transfer_id) {
+                    transfer.state = format!("failed: {reason}");
+                }
+                if self
+                    .push_state
+                    .as_ref()
+                    .is_some_and(|state| state.transfer_id == *transfer_id)
+                {
+                    self.push_state = None;
+                }
+            }
             _ => {}
         }
     }
@@ -172,11 +329,269 @@ impl EchoGui {
                 });
             });
     }
+
+    fn request_listing(&mut self) {
+        let path = self.remote_path.trim().to_owned();
+        if path.is_empty() {
+            self.push_log("File Explorer: remote path is empty.".to_owned());
+            return;
+        }
+        match self.core.send_packet(Packet::ListDirectory { path: path.clone() }) {
+            Ok(()) => self.push_log(format!("File Explorer: requested {path}")),
+            Err(e) => self.push_log(format!("File Explorer: list failed to send: {e}")),
+        }
+    }
+
+    fn request_thumbnail(&mut self, path: String) {
+        if self.requested_thumbnails.contains_key(&path) || self.thumbnail_bytes.contains_key(&path)
+        {
+            return;
+        }
+        match self.core.send_packet(Packet::RequestThumbnail {
+            path: path.clone(),
+            max_dimension: THUMBNAIL_DIMENSION,
+        }) {
+            Ok(()) => {
+                self.requested_thumbnails.insert(path, true);
+            }
+            Err(e) => self.push_log(format!("File Explorer: thumbnail request failed: {e}")),
+        }
+    }
+
+    fn start_push(&mut self) {
+        match build_push_state(Path::new(self.local_push_path.trim())) {
+            Ok(state) => {
+                let transfer_id = state.transfer_id;
+                let name = state.display_path.clone();
+                let bytes_total = state.bytes.len() as u64;
+                match self.core.send_packet(Packet::FileOffer {
+                    transfer_id,
+                    path: name.clone(),
+                    size_bytes: bytes_total,
+                }) {
+                    Ok(()) => {
+                        self.transfers.insert(
+                            transfer_id,
+                            TransferStatus {
+                                name,
+                                bytes_done: 0,
+                                bytes_total,
+                                state: "offered".to_owned(),
+                            },
+                        );
+                        self.push_state = Some(state);
+                    }
+                    Err(e) => self.push_log(format!("File Explorer: push offer failed: {e}")),
+                }
+            }
+            Err(e) => self.push_log(format!("File Explorer: could not read local file: {e}")),
+        }
+    }
+
+    fn pump_push_window(&mut self) {
+        let Some(state) = self.push_state.as_mut() else {
+            return;
+        };
+        if !state.accepted || state.complete_sent {
+            return;
+        }
+        let total_chunks = total_chunks(state.bytes.len());
+        while state.next_sequence < total_chunks
+            && state.next_sequence.saturating_sub(state.acked_sequence) < 8
+        {
+            let start = state.next_sequence as usize * MAX_CHUNK_SIZE;
+            let end = (start + MAX_CHUNK_SIZE).min(state.bytes.len());
+            let data = state.bytes[start..end].to_vec();
+            let sequence = state.next_sequence;
+            if let Err(e) = self.core.send_packet(Packet::FileChunk {
+                transfer_id: state.transfer_id,
+                sequence,
+                data,
+            }) {
+                self.push_log(format!("File Explorer: chunk send failed: {e}"));
+                return;
+            }
+            state.next_sequence += 1;
+        }
+        if state.acked_sequence == total_chunks && !state.complete_sent {
+            if let Err(e) = self.core.send_packet(Packet::FileComplete {
+                transfer_id: state.transfer_id,
+            }) {
+                self.push_log(format!("File Explorer: completion send failed: {e}"));
+            } else {
+                state.complete_sent = true;
+            }
+        }
+    }
+
+    fn show_incoming_offer_window(&mut self, ctx: &egui::Context) {
+        let Some(offer) = self.incoming_offer.as_ref() else {
+            return;
+        };
+        let transfer_id = offer.transfer_id;
+        let path = offer.path.clone();
+        let size_bytes = offer.size_bytes;
+        egui::Window::new("Incoming File")
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(path);
+                ui.label(format_size(size_bytes));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Accept").clicked() {
+                        let _ = self.core.send_packet(Packet::FileAccept { transfer_id });
+                        self.incoming_offer = None;
+                    }
+                    if ui.button("Reject").clicked() {
+                        let _ = self.core.send_packet(Packet::FileReject {
+                            transfer_id,
+                            reason: "rejected in desktop GUI".to_owned(),
+                        });
+                        self.incoming_offer = None;
+                    }
+                });
+            });
+    }
+
+    fn show_file_explorer(&mut self, ui: &mut egui::Ui) {
+        ui.heading("File Explorer");
+        ui.horizontal(|ui| {
+            ui.label("Remote path");
+            let response = ui.text_edit_singleline(&mut self.remote_path);
+            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.request_listing();
+            }
+            if ui.button("List").clicked() {
+                self.request_listing();
+            }
+            if ui.button("Up").clicked() {
+                self.remote_path = parent_path(&self.remote_path);
+                self.request_listing();
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Local file");
+            ui.text_edit_singleline(&mut self.local_push_path);
+            let enabled = !self.local_push_path.trim().is_empty() && self.push_state.is_none();
+            if ui.add_enabled(enabled, egui::Button::new("Push")).clicked() {
+                self.start_push();
+            }
+        });
+
+        if !self.transfers.is_empty() {
+            ui.add_space(4.0);
+            for transfer in self.transfers.values() {
+                ui.horizontal(|ui| {
+                    ui.label(&transfer.name);
+                    let fraction = if transfer.bytes_total == 0 {
+                        1.0
+                    } else {
+                        transfer.bytes_done as f32 / transfer.bytes_total as f32
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
+                            .desired_width(160.0)
+                            .text(format!(
+                                "{} / {}",
+                                format_size(transfer.bytes_done),
+                                format_size(transfer.bytes_total)
+                            )),
+                    );
+                    ui.label(&transfer.state);
+                });
+            }
+        }
+
+        ui.separator();
+        if is_photo_folder(self.listing_path.as_deref().unwrap_or(&self.remote_path), &self.entries)
+        {
+            self.show_thumbnail_grid(ui);
+        } else {
+            self.show_file_list(ui);
+        }
+    }
+
+    fn show_file_list(&mut self, ui: &mut egui::Ui) {
+        egui::Grid::new("file-list")
+            .striped(true)
+            .min_col_width(80.0)
+            .show(ui, |ui| {
+                ui.strong("Name");
+                ui.strong("Size");
+                ui.strong("Modified");
+                ui.end_row();
+                let entries = self.entries.clone();
+                for entry in entries {
+                    let selected = self.selected_entry.as_deref() == Some(entry.name.as_str());
+                    let name = if entry.is_dir {
+                        format!("{}/", entry.name)
+                    } else {
+                        entry.name.clone()
+                    };
+                    let response = ui.selectable_label(selected, name);
+                    if response.double_clicked() && entry.is_dir {
+                        self.remote_path = join_remote_path(&self.remote_path, &entry.name);
+                        self.request_listing();
+                    } else if response.clicked() {
+                        self.selected_entry = Some(entry.name.clone());
+                    }
+                    ui.label(if entry.is_dir {
+                        "-".to_owned()
+                    } else {
+                        format_size(entry.size_bytes)
+                    });
+                    ui.label(entry.modified_unix.to_string());
+                    ui.end_row();
+                }
+            });
+    }
+
+    fn show_thumbnail_grid(&mut self, ui: &mut egui::Ui) {
+        let entries = self.entries.clone();
+        egui::ScrollArea::vertical()
+            .max_height(260.0)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for entry in entries.iter().filter(|entry| !entry.is_dir && is_image_name(&entry.name)) {
+                        let full_path = join_remote_path(&self.remote_path, &entry.name);
+                        self.request_thumbnail(full_path.clone());
+                        ui.vertical(|ui| {
+                            if let Some(texture) = self.texture_for_thumbnail(ui.ctx(), &full_path) {
+                                ui.image((texture.id(), egui::vec2(96.0, 96.0)));
+                            } else {
+                                ui.add_sized([96.0, 96.0], egui::Label::new("Loading"));
+                            }
+                            ui.add_sized([96.0, 34.0], egui::Label::new(entry.name.clone()).wrap());
+                        });
+                    }
+                });
+            });
+    }
+
+    fn texture_for_thumbnail(
+        &mut self,
+        ctx: &egui::Context,
+        path: &str,
+    ) -> Option<&egui::TextureHandle> {
+        if !self.thumbnail_textures.contains_key(path) {
+            let bytes = self.thumbnail_bytes.get(path)?;
+            let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+            let size = [image.width() as usize, image.height() as usize];
+            let pixels = image.into_raw();
+            let color = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
+            let texture = ctx.load_texture(path.to_owned(), color, egui::TextureOptions::LINEAR);
+            self.thumbnail_textures.insert(path.to_owned(), texture);
+        }
+        self.thumbnail_textures.get(path)
+    }
 }
 
 impl eframe::App for EchoGui {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.pump_push_window();
 
         let device_id = self.core.device_id();
         let fingerprint = keys::fingerprint_hex(&self.core.local_fingerprint());
@@ -194,6 +609,9 @@ impl eframe::App for EchoGui {
             ui.monospace(format!("fingerprint: {fingerprint}"));
 
             ui.separator();
+            self.show_file_explorer(ui);
+
+            ui.separator();
             ui.heading("Event log");
             egui::ScrollArea::vertical()
                 .stick_to_bottom(true)
@@ -206,6 +624,7 @@ impl eframe::App for EchoGui {
         });
 
         self.show_pairing_window(ui.ctx());
+        self.show_incoming_offer_window(ui.ctx());
     }
 }
 
@@ -265,6 +684,85 @@ fn status_style(state: &ConnectionState) -> (&'static str, egui::Color32) {
             ("Disconnected", egui::Color32::from_rgb(255, 110, 110))
         }
     }
+}
+
+fn build_push_state(path: &Path) -> std::io::Result<PushState> {
+    let bytes = std::fs::read(path)?;
+    let display_path = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "upload.bin".to_owned());
+    Ok(PushState {
+        transfer_id: Uuid::new_v4(),
+        display_path,
+        bytes,
+        next_sequence: 0,
+        acked_sequence: 0,
+        accepted: false,
+        complete_sent: false,
+    })
+}
+
+fn total_chunks(byte_len: usize) -> u32 {
+    if byte_len == 0 {
+        0
+    } else {
+        byte_len.div_ceil(MAX_CHUNK_SIZE) as u32
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = KIB * 1024;
+    if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn parent_path(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rsplit_once('/') {
+        Some(("", _)) | None => "/".to_owned(),
+        Some((parent, _)) => parent.to_owned(),
+    }
+}
+
+fn join_remote_path(base: &str, name: &str) -> String {
+    if base == "/" {
+        format!("/{name}")
+    } else {
+        format!("{}/{}", base.trim_end_matches('/'), name)
+    }
+}
+
+fn is_photo_folder(path: &str, entries: &[DirEntry]) -> bool {
+    let lower = path.to_lowercase();
+    if lower.contains("dcim") || lower.contains("camera") {
+        return true;
+    }
+    let file_count = entries.iter().filter(|entry| !entry.is_dir).count();
+    if file_count == 0 {
+        return false;
+    }
+    let image_count = entries
+        .iter()
+        .filter(|entry| !entry.is_dir && is_image_name(&entry.name))
+        .count();
+    image_count * 2 > file_count
+}
+
+fn is_image_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".png")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".heic")
 }
 
 fn event_summary(event: &Event) -> String {

@@ -873,10 +873,13 @@ dependencies = [
  "desktop-core",
  "eframe",
  "egui",
+ "image",
+ "protocol",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "transport",
+ "uuid",
 ]
 
 [[package]]
