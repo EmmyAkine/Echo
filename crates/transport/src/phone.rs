@@ -365,6 +365,7 @@ async fn handle_phone_connection(
         }
     };
     let mut events = conn.subscribe();
+    let sender = conn.outgoing_sender();
     let mut incoming: HashMap<uuid::Uuid, IncomingTransfer> = HashMap::new();
     let _ = conn.send(Packet::Hello);
     tracing::info!("sent Hello; awaiting manager handshake and heartbeats");
@@ -396,29 +397,33 @@ async fn handle_phone_connection(
                         report(status, "heartbeat: Pong received");
                     }
                 }
-                Ok(Event::ListDirectoryRequested { path }) => match directory_entries(&path) {
-                    Ok(entries) => {
-                        let _ = conn.send(Packet::DirectoryListing { path, entries });
-                    }
-                    Err(e) => {
-                        let _ = conn.send(Packet::Error {
-                            message: format!("list directory failed for {path}: {e}"),
-                        });
-                    }
-                },
+                Ok(Event::ListDirectoryRequested { path }) => {
+                    let sender = sender.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let packet = match directory_entries(&path) {
+                            Ok(entries) => Packet::DirectoryListing { path, entries },
+                            Err(e) => Packet::Error {
+                                message: format!("list directory failed for {path}: {e}"),
+                            },
+                        };
+                        let _ = sender.send(packet);
+                    });
+                }
                 Ok(Event::ThumbnailRequested {
                     path,
                     max_dimension,
-                }) => match thumbnail_jpeg(&path, max_dimension) {
-                    Ok(jpeg_bytes) => {
-                        let _ = conn.send(Packet::ThumbnailData { path, jpeg_bytes });
-                    }
-                    Err(e) => {
-                        let _ = conn.send(Packet::Error {
-                            message: format!("thumbnail failed for {path}: {e}"),
-                        });
-                    }
-                },
+                }) => {
+                    let sender = sender.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let packet = match thumbnail_jpeg(&path, max_dimension) {
+                            Ok(jpeg_bytes) => Packet::ThumbnailData { path, jpeg_bytes },
+                            Err(e) => Packet::Error {
+                                message: format!("thumbnail failed for {path}: {e}"),
+                            },
+                        };
+                        let _ = sender.send(packet);
+                    });
+                }
                 Ok(Event::NotificationDismissed { id }) => {
                     report(status, &format!("NOTIFICATION_DISMISSED {id}"));
                 }

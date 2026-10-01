@@ -644,10 +644,11 @@ impl ConnectionManager {
                 *guard = Some(sender.clone());
             }
         }
+        let heartbeat_sender = sender.clone();
         let heartbeat = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                if sender.send(Packet::Ping).is_err() {
+                if heartbeat_sender.send(Packet::Ping).is_err() {
                     tracing::info!("heartbeat stopped (connection closed)");
                     break;
                 }
@@ -682,16 +683,18 @@ impl ConnectionManager {
                         tracing::info!("heartbeat pong received");
                         last_alive = Instant::now();
                     }
-                    Event::ListDirectoryRequested { path } => match directory_entries(&path) {
-                        Ok(entries) => {
-                            let _ = conn.send(Packet::DirectoryListing { path, entries });
-                        }
-                        Err(e) => {
-                            let _ = conn.send(Packet::Error {
-                                message: format!("list directory failed for {path}: {e}"),
-                            });
-                        }
-                    },
+                    Event::ListDirectoryRequested { path } => {
+                        let sender = sender.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let packet = match directory_entries(&path) {
+                                Ok(entries) => Packet::DirectoryListing { path, entries },
+                                Err(e) => Packet::Error {
+                                    message: format!("list directory failed for {path}: {e}"),
+                                },
+                            };
+                            let _ = sender.send(packet);
+                        });
+                    }
                     Event::ThumbnailRequested { path, .. } => {
                         let _ = conn.send(Packet::Error {
                             message: format!(

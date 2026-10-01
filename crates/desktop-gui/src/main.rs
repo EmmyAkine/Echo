@@ -653,6 +653,7 @@ impl EchoGui {
     fn show_thumbnail_grid(&mut self, ui: &mut egui::Ui) {
         let entries = self.entries.clone();
         egui::ScrollArea::vertical()
+            .id_salt("echo-file-thumbnail-scroll")
             .max_height(260.0)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -696,6 +697,7 @@ impl EchoGui {
     fn show_productivity(&mut self, ui: &mut egui::Ui) {
         ui.heading("Productivity");
         egui::CollapsingHeader::new("Notifications")
+            .id_salt("echo-productivity-notifications")
             .default_open(true)
             .show(ui, |ui| {
                 if self.notifications.is_empty() {
@@ -731,7 +733,9 @@ impl EchoGui {
                 }
             });
 
-        egui::CollapsingHeader::new("SMS").show(ui, |ui| {
+        egui::CollapsingHeader::new("SMS")
+            .id_salt("echo-productivity-sms")
+            .show(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("Refresh threads").clicked() {
                     let _ = self.core.send_packet(Packet::RequestSmsThreads);
@@ -779,9 +783,11 @@ impl EchoGui {
                     message.body
                 ));
             }
-        });
+            });
 
-        egui::CollapsingHeader::new("Call Log").show(ui, |ui| {
+        egui::CollapsingHeader::new("Call Log")
+            .id_salt("echo-productivity-call-log")
+            .show(ui, |ui| {
             if ui.button("Refresh call log").clicked() {
                 let _ = self.core.send_packet(Packet::RequestCallLog);
             }
@@ -798,9 +804,11 @@ impl EchoGui {
                     entry.timestamp_unix
                 ));
             }
-        });
+            });
 
-        egui::CollapsingHeader::new("Clipboard").show(ui, |ui| {
+        egui::CollapsingHeader::new("Clipboard")
+            .id_salt("echo-productivity-clipboard")
+            .show(ui, |ui| {
             ui.text_edit_multiline(&mut self.clipboard_text);
             if ui.button("Send text clipboard").clicked() {
                 let _ = self.core.send_packet(Packet::ClipboardUpdate {
@@ -809,9 +817,11 @@ impl EchoGui {
                     image_jpeg: None,
                 });
             }
-        });
+            });
 
-        egui::CollapsingHeader::new("Media").show(ui, |ui| {
+        egui::CollapsingHeader::new("Media")
+            .id_salt("echo-productivity-media")
+            .show(ui, |ui| {
             if let Some(media) = &self.media_state {
                 ui.strong(format!("{} - {}", media.title, media.artist));
                 ui.label(format!(
@@ -837,7 +847,7 @@ impl EchoGui {
                     self.send_media_command(MediaAction::Next);
                 }
             });
-        });
+            });
     }
 
     fn send_media_command(&self, action: MediaAction) {
@@ -874,6 +884,7 @@ impl eframe::App for EchoGui {
             ui.separator();
             ui.heading("Event log");
             egui::ScrollArea::vertical()
+                .id_salt("echo-event-log-scroll")
                 .stick_to_bottom(true)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
