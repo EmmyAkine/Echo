@@ -12,7 +12,7 @@ use protocol::Packet;
 use rand::Rng;
 use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpStream, UdpSocket};
@@ -54,6 +54,26 @@ fn backoff_delay(attempt: u32) -> Duration {
     let base_ms: u64 = (1000u64 << exponent).min(30_000);
     let jitter = 0.8 + rand::thread_rng().gen::<f64>() * 0.4; // [0.8, 1.2)
     Duration::from_millis((base_ms as f64 * jitter) as u64)
+}
+
+/// Directed broadcast for the IPv4 interface the OS would use for normal
+/// outbound traffic. On Windows this avoids `255.255.255.255` being swallowed
+/// by Hyper-V/VPN/virtual adapters instead of the Wi-Fi interface.
+fn default_route_directed_broadcast() -> Option<SocketAddr> {
+    let socket = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    // UDP connect only selects a route/local address; it does not send data.
+    socket.connect((Ipv4Addr::new(8, 8, 8, 8), 80)).ok()?;
+    let SocketAddr::V4(local) = socket.local_addr().ok()? else {
+        return None;
+    };
+    let octets = local.ip().octets();
+    if octets[0] == 127 || octets[0] == 0 {
+        return None;
+    }
+    Some(SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::new(octets[0], octets[1], octets[2], 255),
+        DISCOVERY_PORT,
+    )))
 }
 
 /// Owns the full connect lifecycle and reports transitions as events.
@@ -216,11 +236,13 @@ impl ConnectionManager {
     /// [`ConnectionManager::discover_bounded`] (reconnection window) so the
     /// probe/reply handling lives in exactly one place.
     fn discover_targets() -> Vec<SocketAddr> {
-        let mut targets = vec![
-            format!("255.255.255.255:{DISCOVERY_PORT}")
-                .parse::<SocketAddr>()
-                .expect("valid broadcast address"),
-        ];
+        let mut targets = vec![SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::BROADCAST,
+            DISCOVERY_PORT,
+        ))];
+        if let Some(addr) = default_route_directed_broadcast() {
+            targets.push(addr);
+        }
         match std::env::var("ECHO_DISCOVER_PEERS") {
             Ok(s) => {
                 for peer in s.split(',') {
@@ -242,6 +264,9 @@ impl ConnectionManager {
             }
             Err(_) => {}
         }
+        targets.sort_unstable();
+        targets.dedup();
+        tracing::info!(?targets, "discovery targets");
         targets
     }
 
