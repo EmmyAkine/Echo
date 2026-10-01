@@ -7,6 +7,7 @@
 //! small [`EchoApp`] API that both front-ends consume identically.
 
 pub mod identity;
+pub mod local_control;
 
 use identity::{FileIdentityStore, FileKeyStore};
 use std::path::PathBuf;

@@ -6,11 +6,13 @@
 //! forwarded event so the window updates without waiting for mouse input.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
 use desktop_core::identity::{FileIdentityStore, FileKeyStore};
+use desktop_core::local_control::{self, ControlCommand};
 use desktop_core::EchoApp;
 use eframe::egui;
 use protocol::{
@@ -91,6 +93,7 @@ struct TransferStatus {
 struct EchoGui {
     core: Arc<EchoApp>,
     events: mpsc::Receiver<Event>,
+    commands: mpsc::Receiver<ControlCommand>,
     status: ConnectionState,
     pending_pairing: Option<PendingPairing>,
     incoming_offer: Option<IncomingOffer>,
@@ -134,13 +137,15 @@ struct MediaRow {
 impl EchoGui {
     fn new(cc: &eframe::CreationContext<'_>, core: Arc<EchoApp>) -> Self {
         let (event_tx, event_rx) = mpsc::channel();
+        let (command_tx, command_rx) = mpsc::channel();
         let repaint = cc.egui_ctx.clone();
-        spawn_runtime_bridge(core.clone(), event_tx, repaint);
+        spawn_runtime_bridge(core.clone(), event_tx, command_tx, repaint);
 
         tracing::info!("desktop-gui: eframe window starting");
         let mut gui = Self {
             core,
             events: event_rx,
+            commands: command_rx,
             status: ConnectionState::Idle,
             pending_pairing: None,
             incoming_offer: None,
@@ -173,6 +178,30 @@ impl EchoGui {
         while let Ok(event) = self.events.try_recv() {
             self.apply_event(&event);
             self.push_log(event_summary(&event));
+        }
+    }
+
+    fn drain_commands(&mut self) {
+        while let Ok(command) = self.commands.try_recv() {
+            match command {
+                ControlCommand::Ping => {
+                    self.push_log("Local control: ping".to_owned());
+                }
+                ControlCommand::List { path } => {
+                    self.remote_path = path;
+                    self.request_listing();
+                }
+                ControlCommand::Thumbnail {
+                    path,
+                    max_dimension: _,
+                } => {
+                    self.request_thumbnail(path);
+                }
+                ControlCommand::Push { path } => {
+                    self.local_push_path = path.to_string_lossy().into_owned();
+                    self.start_push();
+                }
+            }
         }
     }
 
@@ -736,117 +765,117 @@ impl EchoGui {
         egui::CollapsingHeader::new("SMS")
             .id_salt("echo-productivity-sms")
             .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("Refresh threads").clicked() {
-                    let _ = self.core.send_packet(Packet::RequestSmsThreads);
-                }
-                ui.label("To");
-                ui.text_edit_singleline(&mut self.sms_to);
-            });
-            ui.text_edit_multiline(&mut self.sms_body);
-            if ui.button("Send SMS").clicked()
-                && !self.sms_to.trim().is_empty()
-                && !self.sms_body.trim().is_empty()
-            {
-                let _ = self.core.send_packet(Packet::SendSms {
-                    to: self.sms_to.trim().to_owned(),
-                    body: self.sms_body.clone(),
+                ui.horizontal(|ui| {
+                    if ui.button("Refresh threads").clicked() {
+                        let _ = self.core.send_packet(Packet::RequestSmsThreads);
+                    }
+                    ui.label("To");
+                    ui.text_edit_singleline(&mut self.sms_to);
                 });
-                self.sms_body.clear();
-            }
-            ui.separator();
-            let threads = self.sms_threads.clone();
-            for thread in threads {
-                if ui
-                    .selectable_label(
-                        self.selected_sms_thread.as_deref() == Some(thread.thread_id.as_str()),
-                        format!(
-                            "{}: {} ({})",
-                            thread.display_name, thread.last_body, thread.unread_count
-                        ),
-                    )
-                    .clicked()
+                ui.text_edit_multiline(&mut self.sms_body);
+                if ui.button("Send SMS").clicked()
+                    && !self.sms_to.trim().is_empty()
+                    && !self.sms_body.trim().is_empty()
                 {
-                    let _ = self.core.send_packet(Packet::RequestSmsMessages {
-                        thread_id: thread.thread_id.clone(),
+                    let _ = self.core.send_packet(Packet::SendSms {
+                        to: self.sms_to.trim().to_owned(),
+                        body: self.sms_body.clone(),
                     });
+                    self.sms_body.clear();
                 }
-            }
-            for message in &self.sms_messages {
-                ui.label(format!(
-                    "{}: {}",
-                    if message.outgoing {
-                        "me"
-                    } else {
-                        &message.address
-                    },
-                    message.body
-                ));
-            }
+                ui.separator();
+                let threads = self.sms_threads.clone();
+                for thread in threads {
+                    if ui
+                        .selectable_label(
+                            self.selected_sms_thread.as_deref() == Some(thread.thread_id.as_str()),
+                            format!(
+                                "{}: {} ({})",
+                                thread.display_name, thread.last_body, thread.unread_count
+                            ),
+                        )
+                        .clicked()
+                    {
+                        let _ = self.core.send_packet(Packet::RequestSmsMessages {
+                            thread_id: thread.thread_id.clone(),
+                        });
+                    }
+                }
+                for message in &self.sms_messages {
+                    ui.label(format!(
+                        "{}: {}",
+                        if message.outgoing {
+                            "me"
+                        } else {
+                            &message.address
+                        },
+                        message.body
+                    ));
+                }
             });
 
         egui::CollapsingHeader::new("Call Log")
             .id_salt("echo-productivity-call-log")
             .show(ui, |ui| {
-            if ui.button("Refresh call log").clicked() {
-                let _ = self.core.send_packet(Packet::RequestCallLog);
-            }
-            for entry in &self.call_log {
-                ui.label(format!(
-                    "{}{} duration={}s timestamp={}",
-                    entry
-                        .contact_name
-                        .as_ref()
-                        .map(|name| format!("{name} ({})", entry.number))
-                        .unwrap_or_else(|| entry.number.clone()),
-                    if entry.missed { " missed" } else { "" },
-                    entry.duration_seconds,
-                    entry.timestamp_unix
-                ));
-            }
+                if ui.button("Refresh call log").clicked() {
+                    let _ = self.core.send_packet(Packet::RequestCallLog);
+                }
+                for entry in &self.call_log {
+                    ui.label(format!(
+                        "{}{} duration={}s timestamp={}",
+                        entry
+                            .contact_name
+                            .as_ref()
+                            .map(|name| format!("{name} ({})", entry.number))
+                            .unwrap_or_else(|| entry.number.clone()),
+                        if entry.missed { " missed" } else { "" },
+                        entry.duration_seconds,
+                        entry.timestamp_unix
+                    ));
+                }
             });
 
         egui::CollapsingHeader::new("Clipboard")
             .id_salt("echo-productivity-clipboard")
             .show(ui, |ui| {
-            ui.text_edit_multiline(&mut self.clipboard_text);
-            if ui.button("Send text clipboard").clicked() {
-                let _ = self.core.send_packet(Packet::ClipboardUpdate {
-                    content_type: protocol::ClipboardType::Text,
-                    text: Some(self.clipboard_text.clone()),
-                    image_jpeg: None,
-                });
-            }
+                ui.text_edit_multiline(&mut self.clipboard_text);
+                if ui.button("Send text clipboard").clicked() {
+                    let _ = self.core.send_packet(Packet::ClipboardUpdate {
+                        content_type: protocol::ClipboardType::Text,
+                        text: Some(self.clipboard_text.clone()),
+                        image_jpeg: None,
+                    });
+                }
             });
 
         egui::CollapsingHeader::new("Media")
             .id_salt("echo-productivity-media")
             .show(ui, |ui| {
-            if let Some(media) = &self.media_state {
-                ui.strong(format!("{} - {}", media.title, media.artist));
-                ui.label(format!(
-                    "{} ({})",
-                    media.app_name,
-                    if media.is_playing {
-                        "playing"
-                    } else {
-                        "paused"
+                if let Some(media) = &self.media_state {
+                    ui.strong(format!("{} - {}", media.title, media.artist));
+                    ui.label(format!(
+                        "{} ({})",
+                        media.app_name,
+                        if media.is_playing {
+                            "playing"
+                        } else {
+                            "paused"
+                        }
+                    ));
+                } else {
+                    ui.label("No media state");
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Play/Pause").clicked() {
+                        self.send_media_command(MediaAction::PlayPause);
                     }
-                ));
-            } else {
-                ui.label("No media state");
-            }
-            ui.horizontal(|ui| {
-                if ui.button("Play/Pause").clicked() {
-                    self.send_media_command(MediaAction::PlayPause);
-                }
-                if ui.button("Previous").clicked() {
-                    self.send_media_command(MediaAction::Previous);
-                }
-                if ui.button("Next").clicked() {
-                    self.send_media_command(MediaAction::Next);
-                }
-            });
+                    if ui.button("Previous").clicked() {
+                        self.send_media_command(MediaAction::Previous);
+                    }
+                    if ui.button("Next").clicked() {
+                        self.send_media_command(MediaAction::Next);
+                    }
+                });
             });
     }
 
@@ -858,6 +887,7 @@ impl EchoGui {
 impl eframe::App for EchoGui {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.drain_commands();
         self.pump_push_window();
 
         let device_id = self.core.device_id();
@@ -902,6 +932,7 @@ impl eframe::App for EchoGui {
 fn spawn_runtime_bridge(
     core: Arc<EchoApp>,
     gui_events: mpsc::Sender<Event>,
+    gui_commands: mpsc::Sender<ControlCommand>,
     repaint: egui::Context,
 ) {
     thread::Builder::new()
@@ -916,6 +947,17 @@ fn spawn_runtime_bridge(
             };
 
             runtime.block_on(async move {
+                if start_local_control_server(gui_commands, repaint.clone()).is_err() {
+                    let _ = gui_events.send(Event::ErrorReceived {
+                        message: format!(
+                            "desktop owner already running on {}; not starting another connection manager",
+                            local_control::CONTROL_ADDR
+                        ),
+                    });
+                    repaint.request_repaint();
+                    return;
+                }
+
                 let mut events = core.subscribe();
                 let mut run_task = core.start_connection();
 
@@ -942,6 +984,48 @@ fn spawn_runtime_bridge(
             });
         })
         .expect("desktop-gui tokio runtime thread should spawn");
+}
+
+fn start_local_control_server(
+    gui_commands: mpsc::Sender<ControlCommand>,
+    repaint: egui::Context,
+) -> std::io::Result<()> {
+    let listener = std::net::TcpListener::bind(local_control::CONTROL_ADDR)?;
+    thread::Builder::new()
+        .name("echo-gui-control".to_owned())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else {
+                    continue;
+                };
+                handle_control_stream(stream, &gui_commands);
+                repaint.request_repaint();
+            }
+        })
+        .expect("desktop-gui control thread should spawn");
+    Ok(())
+}
+
+fn handle_control_stream(
+    mut stream: std::net::TcpStream,
+    gui_commands: &mpsc::Sender<ControlCommand>,
+) {
+    let mut line = String::new();
+    let read =
+        BufReader::new(stream.try_clone().expect("control stream clone")).read_line(&mut line);
+    let response = match read {
+        Ok(0) => local_control::response_err("empty command"),
+        Ok(_) => match ControlCommand::parse(&line) {
+            Ok(command) => match gui_commands.send(command) {
+                Ok(()) => local_control::response_ok("queued"),
+                Err(_) => local_control::response_err("GUI command queue closed"),
+            },
+            Err(e) => local_control::response_err(&e),
+        },
+        Err(e) => local_control::response_err(&format!("read failed: {e}")),
+    };
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
 }
 
 fn status_style(state: &ConnectionState) -> (&'static str, egui::Color32) {

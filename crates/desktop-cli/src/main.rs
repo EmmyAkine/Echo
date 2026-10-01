@@ -6,8 +6,10 @@
 //! public API. Behavior is identical to the pre-split `desktop` binary (M16).
 
 use protocol::{Packet, MAX_CHUNK_SIZE};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
 use tokio::io::AsyncBufReadExt;
 use tracing_subscriber::EnvFilter;
@@ -15,6 +17,7 @@ use transport::keys;
 use transport::Event;
 
 use desktop_core::identity::{FileIdentityStore, FileKeyStore};
+use desktop_core::local_control::{self, ControlCommand};
 use desktop_core::EchoApp;
 
 enum DebugCommand {
@@ -59,31 +62,46 @@ async fn main() {
     match args.next().as_deref() {
         Some("--simulate-phone") => simulate_phone(&app).await,
         Some("--list") => match args.next() {
-            Some(path) => run_manager(&app, Some(DebugCommand::List { path })).await,
+            Some(path) => {
+                let command = DebugCommand::List { path };
+                if dispatch_to_owner(&command) {
+                    return;
+                }
+                let Some(_guard) = start_cli_owner_guard() else {
+                    return;
+                };
+                run_manager(&app, Some(command)).await
+            }
             None => eprintln!("usage: desktop-cli --list <remote-path>"),
         },
         Some("--thumbnail") => match args.next() {
             Some(path) => {
-                run_manager(
-                    &app,
-                    Some(DebugCommand::Thumbnail {
-                        path,
-                        max_dimension: 256,
-                    }),
-                )
-                .await
+                let command = DebugCommand::Thumbnail {
+                    path,
+                    max_dimension: 256,
+                };
+                if dispatch_to_owner(&command) {
+                    return;
+                }
+                let Some(_guard) = start_cli_owner_guard() else {
+                    return;
+                };
+                run_manager(&app, Some(command)).await
             }
             None => eprintln!("usage: desktop-cli --thumbnail <remote-path>"),
         },
         Some("--push") | Some("--send-to-phone") => match args.next() {
             Some(path) => {
-                run_manager(
-                    &app,
-                    Some(DebugCommand::Push {
-                        path: PathBuf::from(path),
-                    }),
-                )
-                .await
+                let command = DebugCommand::Push {
+                    path: PathBuf::from(path),
+                };
+                if dispatch_to_owner(&command) {
+                    return;
+                }
+                let Some(_guard) = start_cli_owner_guard() else {
+                    return;
+                };
+                run_manager(&app, Some(command)).await
             }
             None => eprintln!("usage: desktop-cli --push <local-file>"),
         },
@@ -97,8 +115,107 @@ async fn main() {
         }
         // Unified lifecycle mode (Milestone 6): drive the ConnectionManager
         // through discovery, connect, heartbeat, and reconnection.
-        _ => run_manager(&app, None).await,
+        _ => {
+            if desktop_owner_running() {
+                tracing::warn!(
+                    addr = local_control::CONTROL_ADDR,
+                    "desktop owner already running; not starting a second connection manager"
+                );
+                return;
+            }
+            let Some(_guard) = start_cli_owner_guard() else {
+                return;
+            };
+            run_manager(&app, None).await
+        }
     }
+}
+
+fn dispatch_to_owner(command: &DebugCommand) -> bool {
+    let control = match command {
+        DebugCommand::List { path } => ControlCommand::List { path: path.clone() },
+        DebugCommand::Thumbnail {
+            path,
+            max_dimension,
+        } => ControlCommand::Thumbnail {
+            path: path.clone(),
+            max_dimension: *max_dimension,
+        },
+        DebugCommand::Push { path } => ControlCommand::Push { path: path.clone() },
+    };
+
+    match local_control::send_command(&control) {
+        Ok(response) if response.starts_with("OK") => {
+            tracing::info!(%response, "dispatched command to desktop owner");
+            true
+        }
+        Ok(response) => {
+            tracing::warn!(%response, "desktop owner rejected command");
+            true
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            false
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to dispatch to desktop owner");
+            true
+        }
+    }
+}
+
+fn desktop_owner_running() -> bool {
+    local_control::send_command(&ControlCommand::Ping).is_ok()
+}
+
+fn start_cli_owner_guard() -> Option<thread::JoinHandle<()>> {
+    let listener = match std::net::TcpListener::bind(local_control::CONTROL_ADDR) {
+        Ok(listener) => listener,
+        Err(e) => {
+            tracing::warn!(
+                addr = local_control::CONTROL_ADDR,
+                error = %e,
+                "desktop owner already running; not starting a second connection manager"
+            );
+            return None;
+        }
+    };
+
+    Some(
+        thread::Builder::new()
+            .name("echo-cli-owner-guard".to_owned())
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else {
+                        continue;
+                    };
+                    let mut line = String::new();
+                    let response = match stream.try_clone() {
+                        Ok(clone) => match std::io::BufReader::new(clone).read_line(&mut line) {
+                            Ok(0) => local_control::response_err("empty command"),
+                            Ok(_) => match ControlCommand::parse(&line) {
+                                Ok(ControlCommand::Ping) => local_control::response_ok("cli owner"),
+                                Ok(_) => local_control::response_err(
+                                    "desktop-cli owns the connection; open desktop-gui for command dispatch",
+                                ),
+                                Err(e) => local_control::response_err(&e),
+                            },
+                            Err(e) => local_control::response_err(&format!("read failed: {e}")),
+                        },
+                        Err(e) => local_control::response_err(&format!("clone failed: {e}")),
+                    };
+                    let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+                    let _ = std::io::Write::flush(&mut stream);
+                }
+            })
+            .expect("desktop-cli owner guard thread should spawn"),
+    )
 }
 
 /// Print a clear terminal banner that a decision is required, and that the
