@@ -73,7 +73,7 @@ async fn main() {
             .await,
             None => eprintln!("usage: desktop-cli --thumbnail <remote-path>"),
         },
-        Some("--push") => match args.next() {
+        Some("--push") | Some("--send-to-phone") => match args.next() {
             Some(path) => run_manager(
                 &app,
                 Some(DebugCommand::Push {
@@ -88,6 +88,7 @@ async fn main() {
             println!("       desktop-cli --list <remote-path>");
             println!("       desktop-cli --thumbnail <remote-path>");
             println!("       desktop-cli --push <local-file>");
+            println!("       desktop-cli --send-to-phone <local-file>");
             println!("  default: unified lifecycle mode (discover -> connect -> heartbeat)");
         }
         // Unified lifecycle mode (Milestone 6): drive the ConnectionManager

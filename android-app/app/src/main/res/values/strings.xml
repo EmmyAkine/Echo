@@ -10,8 +10,15 @@
     <string name="grant_all_files_access">Grant All Files Access</string>
     <string name="all_files_access_granted">All files access: granted</string>
     <string name="all_files_access_missing">All files access: not granted</string>
+    <string name="share_target_label">Echo</string>
+    <string name="share_no_file">No shared file found</string>
+    <string name="share_copy_failed">Echo could not stage the shared file</string>
     <string name="pairing_open">Pairing mode open</string>
     <string name="pairing_closed">Pairing mode closed</string>
     <string name="clear_logs">Clear Logs</string>
     <string name="oem_autostart_note">Echo runs itself. On some devices (Xiaomi, Huawei, OnePlus, …) grant its auto-start under the vendor battery/autostart settings so it survives a reboot on every boot.</string>
+    <plurals name="share_staged">
+        <item quantity="one">%d file staged for Echo</item>
+        <item quantity="other">%d files staged for Echo</item>
+    </plurals>
 </resources>
