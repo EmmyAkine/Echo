@@ -8,6 +8,7 @@ pub const CONTROL_ADDR: &str = "127.0.0.1:7430";
 #[derive(Debug, Clone)]
 pub enum ControlCommand {
     Ping,
+    Status,
     List { path: String },
     Thumbnail { path: String, max_dimension: u32 },
     Push { path: PathBuf },
@@ -17,6 +18,7 @@ impl ControlCommand {
     pub fn to_line(&self) -> String {
         match self {
             ControlCommand::Ping => "PING\n".to_string(),
+            ControlCommand::Status => "STATUS\n".to_string(),
             ControlCommand::List { path } => format!("LIST\t{}\n", escape(path)),
             ControlCommand::Thumbnail {
                 path,
@@ -33,6 +35,7 @@ impl ControlCommand {
         let mut parts = line.split('\t');
         match parts.next() {
             Some("PING") => Ok(ControlCommand::Ping),
+            Some("STATUS") => Ok(ControlCommand::Status),
             Some("LIST") => Ok(ControlCommand::List {
                 path: unescape(parts.next().ok_or("LIST missing path")?)?,
             }),
@@ -59,7 +62,11 @@ impl ControlCommand {
 pub fn send_command(command: &ControlCommand) -> std::io::Result<String> {
     let addr: SocketAddr = CONTROL_ADDR.parse().expect("static control address");
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250))?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let read_timeout = match command {
+        ControlCommand::Push { .. } => Duration::from_secs(35),
+        _ => Duration::from_secs(2),
+    };
+    stream.set_read_timeout(Some(read_timeout))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(command.to_line().as_bytes())?;
     stream.flush()?;

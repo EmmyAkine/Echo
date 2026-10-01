@@ -25,6 +25,7 @@ enum ShellCommand {
     Debug(DebugCommand),
     ConfirmPairing,
     RejectPairing,
+    Status,
     Help,
     Quit,
 }
@@ -121,6 +122,14 @@ async fn main() {
     match args.next().as_deref() {
         Some("--simulate-phone") => simulate_phone(&app).await,
         Some("--shell") => run_shell(&app, shell_logs.expect("shell logs initialized")).await,
+        Some("--status") => {
+            if !dispatch_control_to_owner(ControlCommand::Status) {
+                println!(
+                    "owner missing: no desktop core is listening on {}",
+                    local_control::CONTROL_ADDR
+                );
+            }
+        }
         Some("--list") => match args.next() {
             Some(path) => {
                 let command = DebugCommand::List { path };
@@ -170,6 +179,7 @@ async fn main() {
         },
         Some("--help") | Some("-h") => {
             println!("usage: desktop-cli [--simulate-phone]");
+            println!("       desktop-cli --status");
             println!("       desktop-cli --list <remote-path>");
             println!("       desktop-cli --thumbnail <remote-path>");
             println!("       desktop-cli --push <local-file>");
@@ -230,7 +240,11 @@ fn dispatch_to_owner(command: &DebugCommand) -> bool {
         DebugCommand::Push { path } => ControlCommand::Push { path: path.clone() },
     };
 
-    match local_control::send_command(&control) {
+    dispatch_control_to_owner(control)
+}
+
+fn dispatch_control_to_owner(command: ControlCommand) -> bool {
+    match local_control::send_command(&command) {
         Ok(response) if response.starts_with("OK") => {
             println!("{}", format_owner_response(&response));
             tracing::info!(%response, "dispatched command to desktop owner");
@@ -373,6 +387,14 @@ async fn run_dispatch_shell(logs: ShellLogBuffer) -> Option<DebugCommand> {
                     return Some(command);
                 }
             }
+            Ok(ShellCommand::Status) => {
+                if !dispatch_control_to_owner(ControlCommand::Status) {
+                    println!(
+                        "owner missing: no desktop core is listening on {}",
+                        local_control::CONTROL_ADDR
+                    );
+                }
+            }
             Ok(ShellCommand::Help) => print_shell_help(),
             Ok(ShellCommand::Quit) => break,
             Ok(ShellCommand::ConfirmPairing | ShellCommand::RejectPairing) => {
@@ -416,6 +438,7 @@ async fn run_owner_shell(
 
     let mut push_state: Option<PushState> = None;
     let mut pending_initial_command = initial_command;
+    let mut current_status = transport::ConnectionState::Idle;
     loop {
         tokio::select! {
             _ = &mut run_task => {
@@ -435,6 +458,12 @@ async fn run_owner_shell(
                                 pump_push_window(app, state, CommandOutput::Shell);
                             }
                         }
+                    }
+                    Ok(ShellCommand::Status) => {
+                        println!(
+                            "mode=owner owner=desktop-cli state={}",
+                            connection_state_text(&current_status)
+                        );
                     }
                     Ok(ShellCommand::ConfirmPairing) => {
                         control.confirm_pairing("");
@@ -460,10 +489,16 @@ async fn run_owner_shell(
                     &mut push_state,
                     CommandOutput::Quiet,
                     owner_command.response,
+                    &current_status,
                 );
             }
             res = events.recv() => match res {
                 Ok(event) => {
+                    if let Event::StateChanged { to, .. } = &event {
+                        current_status = to.clone();
+                    } else if let Event::Disconnected { reason } = &event {
+                        current_status = transport::ConnectionState::Disconnected(reason.clone());
+                    }
                     if let Event::StateChanged { to: transport::ConnectionState::Connected, .. } = &event {
                         if let Some(command) = pending_initial_command.take() {
                             if let Some(state) = start_debug_command(app, &command, CommandOutput::Shell) {
@@ -578,6 +613,7 @@ fn parse_shell_command(line: &str) -> Result<ShellCommand, String> {
         "push" | "send" if !rest.is_empty() => Ok(ShellCommand::Debug(DebugCommand::Push {
             path: PathBuf::from(rest),
         })),
+        "status" | "st" => Ok(ShellCommand::Status),
         "pair" => match rest {
             "yes" | "y" | "confirm" => Ok(ShellCommand::ConfirmPairing),
             "no" | "n" | "reject" => Ok(ShellCommand::RejectPairing),
@@ -595,6 +631,7 @@ fn print_shell_help() {
     println!("  list <remote-path>");
     println!("  thumbnail <remote-path>");
     println!("  push <local-file>");
+    println!("  status");
     println!("  pair yes|no");
     println!("  help");
     println!("  quit");
@@ -712,10 +749,17 @@ fn run_owner_command(
     push_state: &mut Option<PushState>,
     output: CommandOutput,
     response: std_mpsc::Sender<String>,
+    current_status: &transport::ConnectionState,
 ) {
     match command {
         ControlCommand::Ping => {
             let _ = response.send(local_control::response_ok("cli owner"));
+        }
+        ControlCommand::Status => {
+            let _ = response.send(local_control::response_ok(&format!(
+                "owner=desktop-cli state={}",
+                connection_state_text(current_status)
+            )));
         }
         ControlCommand::List { path } => {
             let command = DebugCommand::List { path };
@@ -834,6 +878,7 @@ async fn run_manager(
     let mut run_task = app.start_connection();
     let mut debug_started = false;
     let mut push_state: Option<PushState> = None;
+    let mut current_status = transport::ConnectionState::Idle;
 
     // The M13 pairing gate blocks until the human answers; answer `y`/`n` on
     // stdin against the same `PairingControl` the manager installed.
@@ -908,6 +953,11 @@ async fn run_manager(
                     }
                 }
                 Ok(event) => {
+                    if let Event::StateChanged { to, .. } = &event {
+                        current_status = to.clone();
+                    } else if let Event::Disconnected { reason } = &event {
+                        current_status = transport::ConnectionState::Disconnected(reason.clone());
+                    }
                     if let Event::StateChanged { to: transport::ConnectionState::Connected, .. } = &event {
                         if !debug_started {
                             if let Some(command) = &debug_command {
@@ -990,6 +1040,7 @@ async fn run_manager(
                         &mut push_state,
                         CommandOutput::Quiet,
                         owner_command.response,
+                        &current_status,
                     );
                 }
             }
@@ -1145,6 +1196,17 @@ fn log_event(event: &Event) {
         Event::MediaCommandReceived { action } => {
             tracing::info!(?action, "media command received")
         }
+    }
+}
+
+fn connection_state_text(state: &transport::ConnectionState) -> String {
+    match state {
+        transport::ConnectionState::Idle => "idle".to_string(),
+        transport::ConnectionState::Discovering => "discovering".to_string(),
+        transport::ConnectionState::Connecting => "connecting".to_string(),
+        transport::ConnectionState::Connected => "connected".to_string(),
+        transport::ConnectionState::Reconnecting => "reconnecting".to_string(),
+        transport::ConnectionState::Disconnected(reason) => format!("disconnected:{reason}"),
     }
 }
 

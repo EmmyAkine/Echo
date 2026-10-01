@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc, Arc,
+    mpsc, Arc, Mutex,
 };
 use std::thread;
 
@@ -96,6 +96,7 @@ struct TransferStatus {
 struct EchoGui {
     core: Arc<EchoApp>,
     remote_owner: Arc<AtomicBool>,
+    control_status: Arc<Mutex<ConnectionState>>,
     events: mpsc::Receiver<Event>,
     commands: mpsc::Receiver<ControlCommand>,
     status: ConnectionState,
@@ -144,18 +145,21 @@ impl EchoGui {
         let (command_tx, command_rx) = mpsc::channel();
         let repaint = cc.egui_ctx.clone();
         let remote_owner = Arc::new(AtomicBool::new(false));
+        let control_status = Arc::new(Mutex::new(ConnectionState::Idle));
         spawn_runtime_bridge(
             core.clone(),
             event_tx,
             command_tx,
             repaint,
             remote_owner.clone(),
+            control_status.clone(),
         );
 
         tracing::info!("desktop-gui: eframe window starting");
         let mut gui = Self {
             core,
             remote_owner,
+            control_status,
             events: event_rx,
             commands: command_rx,
             status: ConnectionState::Idle,
@@ -189,6 +193,9 @@ impl EchoGui {
     fn drain_events(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             self.apply_event(&event);
+            if let Ok(mut status) = self.control_status.lock() {
+                *status = self.status.clone();
+            }
             self.push_log(event_summary(&event));
         }
     }
@@ -198,6 +205,9 @@ impl EchoGui {
             match command {
                 ControlCommand::Ping => {
                     self.push_log("Local control: ping".to_owned());
+                }
+                ControlCommand::Status => {
+                    self.push_log("Local control: status".to_owned());
                 }
                 ControlCommand::List { path } => {
                     self.remote_path = path;
@@ -976,6 +986,7 @@ fn spawn_runtime_bridge(
     gui_commands: mpsc::Sender<ControlCommand>,
     repaint: egui::Context,
     remote_owner: Arc<AtomicBool>,
+    control_status: Arc<Mutex<ConnectionState>>,
 ) {
     thread::Builder::new()
         .name("echo-gui-tokio".to_owned())
@@ -989,7 +1000,9 @@ fn spawn_runtime_bridge(
             };
 
             runtime.block_on(async move {
-                if start_local_control_server(gui_commands, repaint.clone()).is_err() {
+                if start_local_control_server(gui_commands, repaint.clone(), control_status)
+                    .is_err()
+                {
                     remote_owner.store(true, Ordering::Relaxed);
                     let _ = gui_events.send(Event::ErrorReceived {
                         message: format!(
@@ -1032,6 +1045,7 @@ fn spawn_runtime_bridge(
 fn start_local_control_server(
     gui_commands: mpsc::Sender<ControlCommand>,
     repaint: egui::Context,
+    control_status: Arc<Mutex<ConnectionState>>,
 ) -> std::io::Result<()> {
     let listener = std::net::TcpListener::bind(local_control::CONTROL_ADDR)?;
     thread::Builder::new()
@@ -1041,7 +1055,7 @@ fn start_local_control_server(
                 let Ok(stream) = stream else {
                     continue;
                 };
-                handle_control_stream(stream, &gui_commands);
+                handle_control_stream(stream, &gui_commands, &control_status);
                 repaint.request_repaint();
             }
         })
@@ -1052,6 +1066,7 @@ fn start_local_control_server(
 fn handle_control_stream(
     mut stream: std::net::TcpStream,
     gui_commands: &mpsc::Sender<ControlCommand>,
+    control_status: &Arc<Mutex<ConnectionState>>,
 ) {
     let mut line = String::new();
     let read =
@@ -1059,6 +1074,14 @@ fn handle_control_stream(
     let response = match read {
         Ok(0) => local_control::response_err("empty command"),
         Ok(_) => match ControlCommand::parse(&line) {
+            Ok(ControlCommand::Ping) => local_control::response_ok("gui owner"),
+            Ok(ControlCommand::Status) => {
+                let state = control_status
+                    .lock()
+                    .map(|state| connection_state_text(&state))
+                    .unwrap_or_else(|_| "unknown".to_owned());
+                local_control::response_ok(&format!("owner=desktop-gui state={state}"))
+            }
             Ok(command) => match gui_commands.send(command) {
                 Ok(()) => local_control::response_ok("queued"),
                 Err(_) => local_control::response_err("GUI command queue closed"),
@@ -1081,6 +1104,17 @@ fn status_style(state: &ConnectionState) -> (&'static str, egui::Color32) {
         ConnectionState::Disconnected(_) => {
             ("Disconnected", egui::Color32::from_rgb(255, 110, 110))
         }
+    }
+}
+
+fn connection_state_text(state: &ConnectionState) -> String {
+    match state {
+        ConnectionState::Idle => "idle".to_owned(),
+        ConnectionState::Discovering => "discovering".to_owned(),
+        ConnectionState::Connecting => "connecting".to_owned(),
+        ConnectionState::Connected => "connected".to_owned(),
+        ConnectionState::Reconnecting => "reconnecting".to_owned(),
+        ConnectionState::Disconnected(reason) => format!("disconnected:{reason}"),
     }
 }
 
