@@ -68,8 +68,8 @@ class ShareActivity : Activity() {
             else -> emptyList()
         }
 
-    private fun copySharedUri(uri: Uri, targetDir: File): Boolean =
-        try {
+    private fun copySharedUri(uri: Uri, targetDir: File): Boolean {
+        return try {
             val name = displayName(uri).ifBlank { "shared-${System.currentTimeMillis()}" }
             val target = uniqueTarget(targetDir, safeFileName(name))
             contentResolver.openInputStream(uri)?.use { input ->
@@ -81,6 +81,7 @@ class ShareActivity : Activity() {
             EchoLog.report("share failed: ${e.message}")
             false
         }
+    }
 
     private fun displayName(uri: Uri): String {
         contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
