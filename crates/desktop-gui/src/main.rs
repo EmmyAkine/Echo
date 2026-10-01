@@ -8,7 +8,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc,
+};
 use std::thread;
 
 use desktop_core::identity::{FileIdentityStore, FileKeyStore};
@@ -92,6 +95,7 @@ struct TransferStatus {
 /// The M18 shell window: live status, pairing controls, and event log.
 struct EchoGui {
     core: Arc<EchoApp>,
+    remote_owner: Arc<AtomicBool>,
     events: mpsc::Receiver<Event>,
     commands: mpsc::Receiver<ControlCommand>,
     status: ConnectionState,
@@ -139,11 +143,19 @@ impl EchoGui {
         let (event_tx, event_rx) = mpsc::channel();
         let (command_tx, command_rx) = mpsc::channel();
         let repaint = cc.egui_ctx.clone();
-        spawn_runtime_bridge(core.clone(), event_tx, command_tx, repaint);
+        let remote_owner = Arc::new(AtomicBool::new(false));
+        spawn_runtime_bridge(
+            core.clone(),
+            event_tx,
+            command_tx,
+            repaint,
+            remote_owner.clone(),
+        );
 
         tracing::info!("desktop-gui: eframe window starting");
         let mut gui = Self {
             core,
+            remote_owner,
             events: event_rx,
             commands: command_rx,
             status: ConnectionState::Idle,
@@ -462,6 +474,12 @@ impl EchoGui {
             self.push_log("File Explorer: remote path is empty.".to_owned());
             return;
         }
+        if self.send_to_remote_owner(ControlCommand::List { path: path.clone() }) {
+            self.push_log(format!(
+                "File Explorer: sent list to active owner for {path}"
+            ));
+            return;
+        }
         match self
             .core
             .send_packet(Packet::ListDirectory { path: path.clone() })
@@ -476,6 +494,13 @@ impl EchoGui {
         {
             return;
         }
+        if self.send_to_remote_owner(ControlCommand::Thumbnail {
+            path: path.clone(),
+            max_dimension: THUMBNAIL_DIMENSION,
+        }) {
+            self.requested_thumbnails.insert(path, true);
+            return;
+        }
         match self.core.send_packet(Packet::RequestThumbnail {
             path: path.clone(),
             max_dimension: THUMBNAIL_DIMENSION,
@@ -488,6 +513,11 @@ impl EchoGui {
     }
 
     fn start_push(&mut self) {
+        if self.send_to_remote_owner(ControlCommand::Push {
+            path: PathBuf::from(self.local_push_path.trim()),
+        }) {
+            return;
+        }
         match build_push_state(Path::new(self.local_push_path.trim())) {
             Ok(state) => {
                 let transfer_id = state.transfer_id;
@@ -882,6 +912,17 @@ impl EchoGui {
     fn send_media_command(&self, action: MediaAction) {
         let _ = self.core.send_packet(Packet::MediaCommand { action });
     }
+
+    fn send_to_remote_owner(&mut self, command: ControlCommand) -> bool {
+        if !self.remote_owner.load(Ordering::Relaxed) {
+            return false;
+        }
+        match local_control::send_command(&command) {
+            Ok(response) => self.push_log(format!("Active owner: {response}")),
+            Err(e) => self.push_log(format!("Active owner command failed: {e}")),
+        }
+        true
+    }
 }
 
 impl eframe::App for EchoGui {
@@ -934,6 +975,7 @@ fn spawn_runtime_bridge(
     gui_events: mpsc::Sender<Event>,
     gui_commands: mpsc::Sender<ControlCommand>,
     repaint: egui::Context,
+    remote_owner: Arc<AtomicBool>,
 ) {
     thread::Builder::new()
         .name("echo-gui-tokio".to_owned())
@@ -948,9 +990,10 @@ fn spawn_runtime_bridge(
 
             runtime.block_on(async move {
                 if start_local_control_server(gui_commands, repaint.clone()).is_err() {
+                    remote_owner.store(true, Ordering::Relaxed);
                     let _ = gui_events.send(Event::ErrorReceived {
                         message: format!(
-                            "desktop owner already running on {}; not starting another connection manager",
+                            "desktop owner already running on {}; using it through local control",
                             local_control::CONTROL_ADDR
                         ),
                     });

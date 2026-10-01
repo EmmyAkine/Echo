@@ -8,6 +8,7 @@
 use protocol::{Packet, MAX_CHUNK_SIZE};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -42,6 +43,12 @@ struct PushState {
     acked_sequence: u32,
     accepted: bool,
     complete_sent: bool,
+    owner_response: Option<std_mpsc::Sender<String>>,
+}
+
+struct OwnerCommand {
+    command: ControlCommand,
+    response: std_mpsc::Sender<String>,
 }
 
 #[derive(Clone, Default)]
@@ -120,10 +127,11 @@ async fn main() {
                 if dispatch_to_owner(&command) {
                     return;
                 }
-                let Some(_guard) = start_cli_owner_guard() else {
+                let (owner_tx, owner_rx) = tokio::sync::mpsc::unbounded_channel();
+                let Some(_guard) = start_cli_owner_guard(owner_tx) else {
                     return;
                 };
-                run_manager(&app, Some(command)).await
+                run_manager(&app, Some(command), Some(owner_rx)).await
             }
             None => eprintln!("usage: desktop-cli --list <remote-path>"),
         },
@@ -136,10 +144,11 @@ async fn main() {
                 if dispatch_to_owner(&command) {
                     return;
                 }
-                let Some(_guard) = start_cli_owner_guard() else {
+                let (owner_tx, owner_rx) = tokio::sync::mpsc::unbounded_channel();
+                let Some(_guard) = start_cli_owner_guard(owner_tx) else {
                     return;
                 };
-                run_manager(&app, Some(command)).await
+                run_manager(&app, Some(command), Some(owner_rx)).await
             }
             None => eprintln!("usage: desktop-cli --thumbnail <remote-path>"),
         },
@@ -151,10 +160,11 @@ async fn main() {
                 if dispatch_to_owner(&command) {
                     return;
                 }
-                let Some(_guard) = start_cli_owner_guard() else {
+                let (owner_tx, owner_rx) = tokio::sync::mpsc::unbounded_channel();
+                let Some(_guard) = start_cli_owner_guard(owner_tx) else {
                     return;
                 };
-                run_manager(&app, Some(command)).await
+                run_manager(&app, Some(command), Some(owner_rx)).await
             }
             None => eprintln!("usage: desktop-cli --push <local-file>"),
         },
@@ -177,10 +187,11 @@ async fn main() {
                 );
                 return;
             }
-            let Some(_guard) = start_cli_owner_guard() else {
+            let (owner_tx, owner_rx) = tokio::sync::mpsc::unbounded_channel();
+            let Some(_guard) = start_cli_owner_guard(owner_tx) else {
                 return;
             };
-            run_manager(&app, None).await
+            run_manager(&app, None, Some(owner_rx)).await
         }
     }
 }
@@ -221,10 +232,12 @@ fn dispatch_to_owner(command: &DebugCommand) -> bool {
 
     match local_control::send_command(&control) {
         Ok(response) if response.starts_with("OK") => {
+            println!("{}", format_owner_response(&response));
             tracing::info!(%response, "dispatched command to desktop owner");
             true
         }
         Ok(response) => {
+            println!("{}", format_owner_response(&response));
             tracing::warn!(%response, "desktop owner rejected command");
             true
         }
@@ -245,11 +258,23 @@ fn dispatch_to_owner(command: &DebugCommand) -> bool {
     }
 }
 
+fn format_owner_response(response: &str) -> String {
+    if let Some(message) = response.strip_prefix("OK\t") {
+        format!("owner ok: {message}")
+    } else if let Some(message) = response.strip_prefix("ERR\t") {
+        format!("owner error: {message}")
+    } else {
+        format!("owner: {response}")
+    }
+}
+
 fn desktop_owner_running() -> bool {
     local_control::send_command(&ControlCommand::Ping).is_ok()
 }
 
-fn start_cli_owner_guard() -> Option<thread::JoinHandle<()>> {
+fn start_cli_owner_guard(
+    owner_tx: tokio::sync::mpsc::UnboundedSender<OwnerCommand>,
+) -> Option<thread::JoinHandle<()>> {
     let listener = match std::net::TcpListener::bind(local_control::CONTROL_ADDR) {
         Ok(listener) => listener,
         Err(e) => {
@@ -276,9 +301,27 @@ fn start_cli_owner_guard() -> Option<thread::JoinHandle<()>> {
                             Ok(0) => local_control::response_err("empty command"),
                             Ok(_) => match ControlCommand::parse(&line) {
                                 Ok(ControlCommand::Ping) => local_control::response_ok("cli owner"),
-                                Ok(_) => local_control::response_err(
-                                    "desktop-cli owns the connection; open desktop-gui for command dispatch",
-                                ),
+                                Ok(command) => {
+                                    let (response_tx, response_rx) = std_mpsc::channel();
+                                    if owner_tx
+                                        .send(OwnerCommand {
+                                            command,
+                                            response: response_tx,
+                                        })
+                                        .is_err()
+                                    {
+                                        local_control::response_err(
+                                            "desktop-cli owner command queue closed",
+                                        )
+                                    } else {
+                                        match response_rx.recv_timeout(Duration::from_secs(30)) {
+                                            Ok(response) => response,
+                                            Err(_) => local_control::response_err(
+                                                "desktop-cli owner command timed out",
+                                            ),
+                                        }
+                                    }
+                                }
                                 Err(e) => local_control::response_err(&e),
                             },
                             Err(e) => local_control::response_err(&format!("read failed: {e}")),
@@ -299,21 +342,28 @@ async fn run_shell(app: &EchoApp, logs: ShellLogBuffer) {
         return;
     }
 
-    let Some(_guard) = start_cli_owner_guard() else {
+    let (owner_tx, owner_rx) = tokio::sync::mpsc::unbounded_channel();
+    let Some(_guard) = start_cli_owner_guard(owner_tx) else {
         return;
     };
-    run_owner_shell(app, logs).await;
+    run_owner_shell(app, logs, owner_rx).await;
 }
 
 async fn run_dispatch_shell(logs: ShellLogBuffer) {
-    println!("Echo dev shell connected to desktop owner at {}", local_control::CONTROL_ADDR);
+    println!(
+        "Echo dev shell connected to desktop owner at {}",
+        local_control::CONTROL_ADDR
+    );
     print_shell_help();
+    print_shell_prompt();
     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     while let Ok(Some(line)) = stdin.next_line().await {
         logs.drain_to_stdout();
         match parse_shell_command(&line) {
             Ok(ShellCommand::Debug(command)) => {
-                let _ = dispatch_to_owner(&command);
+                if !dispatch_to_owner(&command) {
+                    println!("no desktop owner is available");
+                }
             }
             Ok(ShellCommand::Help) => print_shell_help(),
             Ok(ShellCommand::Quit) => break,
@@ -322,12 +372,18 @@ async fn run_dispatch_shell(logs: ShellLogBuffer) {
             }
             Err(e) => println!("{e}"),
         }
+        print_shell_prompt();
     }
 }
 
-async fn run_owner_shell(app: &EchoApp, logs: ShellLogBuffer) {
+async fn run_owner_shell(
+    app: &EchoApp,
+    logs: ShellLogBuffer,
+    mut owner_rx: tokio::sync::mpsc::UnboundedReceiver<OwnerCommand>,
+) {
     println!("Echo dev shell owning desktop connection");
     print_shell_help();
+    print_shell_prompt();
 
     let mut events = app.subscribe();
     let control = app.pairing_control();
@@ -362,10 +418,10 @@ async fn run_owner_shell(app: &EchoApp, logs: ShellLogBuffer) {
                 logs.drain_to_stdout();
                 match parse_shell_command(&line) {
                     Ok(ShellCommand::Debug(command)) => {
-                        if let Some(state) = start_debug_command(app, &command) {
+                        if let Some(state) = start_debug_command(app, &command, CommandOutput::Shell) {
                             push_state = Some(state);
                             if let Some(state) = push_state.as_mut() {
-                                pump_push_window(app, state);
+                                pump_push_window(app, state, CommandOutput::Shell);
                             }
                         }
                     }
@@ -381,14 +437,27 @@ async fn run_owner_shell(app: &EchoApp, logs: ShellLogBuffer) {
                     Ok(ShellCommand::Quit) => break,
                     Err(e) => println!("{e}"),
                 }
+                print_shell_prompt();
+            }
+            owner_command = owner_rx.recv() => {
+                let Some(owner_command) = owner_command else {
+                    continue;
+                };
+                run_owner_command(
+                    app,
+                    owner_command.command,
+                    &mut push_state,
+                    CommandOutput::Quiet,
+                    owner_command.response,
+                );
             }
             res = events.recv() => match res {
                 Ok(event) => {
                     if let Event::PairingRequired { code, peer_fingerprint } = &event {
-                        println!(
+                        print_shell_async_message(format!(
                             "PAIRING REQUIRED code={code} fingerprint={}. Type `pair yes` or `pair no`.",
                             keys::fingerprint_hex(peer_fingerprint)
-                        );
+                        ));
                     }
                     let mut clear_push = false;
                     if let Some(state) = push_state.as_mut() {
@@ -397,20 +466,26 @@ async fn run_owner_shell(app: &EchoApp, logs: ShellLogBuffer) {
                                 if *transfer_id == state.transfer_id =>
                             {
                                 state.accepted = true;
-                                pump_push_window(app, state);
+                                print_shell_async_message(format!(
+                                    "push accepted: {}",
+                                    state.display_path
+                                ));
+                                pump_push_window(app, state, CommandOutput::Shell);
                             }
                             Event::FileChunkAckReceived {
                                 transfer_id,
                                 sequence,
                             } if *transfer_id == state.transfer_id => {
                                 state.acked_sequence = state.acked_sequence.max(sequence + 1);
-                                pump_push_window(app, state);
+                                pump_push_window(app, state, CommandOutput::Shell);
                             }
                             Event::FileRejectReceived {
                                 transfer_id,
                                 reason,
                             } if *transfer_id == state.transfer_id => {
                                 tracing::warn!(%transfer_id, %reason, "shell push rejected");
+                                print_shell_async_message(format!("push rejected: {reason}"));
+                                respond_to_owner(state, local_control::response_err(&format!("push rejected: {reason}")));
                                 clear_push = true;
                             }
                             Event::FileCancelReceived {
@@ -418,11 +493,26 @@ async fn run_owner_shell(app: &EchoApp, logs: ShellLogBuffer) {
                                 reason,
                             } if *transfer_id == state.transfer_id => {
                                 tracing::warn!(%transfer_id, %reason, "shell push canceled");
+                                print_shell_async_message(format!("push canceled: {reason}"));
+                                respond_to_owner(state, local_control::response_err(&format!("push canceled: {reason}")));
                                 clear_push = true;
                             }
                             Event::TransferComplete { transfer_id }
                                 if *transfer_id == state.transfer_id =>
                             {
+                                print_shell_async_message(format!(
+                                    "push complete: {}",
+                                    state.display_path
+                                ));
+                                respond_to_owner(state, local_control::response_ok("push complete"));
+                                clear_push = true;
+                            }
+                            Event::TransferFailed {
+                                transfer_id,
+                                reason,
+                            } if *transfer_id == state.transfer_id => {
+                                print_shell_async_message(format!("push failed: {reason}"));
+                                respond_to_owner(state, local_control::response_err(&format!("push failed: {reason}")));
                                 clear_push = true;
                             }
                             _ => {}
@@ -488,6 +578,17 @@ fn print_shell_help() {
     println!("  quit");
 }
 
+fn print_shell_prompt() {
+    print!("$ ");
+    let _ = std::io::stdout().flush();
+}
+
+fn print_shell_async_message(message: impl AsRef<str>) {
+    println!();
+    println!("{}", message.as_ref());
+    print_shell_prompt();
+}
+
 /// Print a clear terminal banner that a decision is required, and that the
 /// transport/trust layer is verified. Used for every interactive security
 /// prompt on the desktop so the user never sees a silent stdin block.
@@ -503,13 +604,33 @@ fn print_security_prompt(title: &str, detail: &str) {
     let _ = std::io::Write::flush(&mut std::io::stdout());
 }
 
-fn start_debug_command(app: &EchoApp, command: &DebugCommand) -> Option<PushState> {
+#[derive(Clone, Copy)]
+enum CommandOutput {
+    Shell,
+    Quiet,
+}
+
+impl CommandOutput {
+    fn print(self, message: impl AsRef<str>) {
+        if matches!(self, CommandOutput::Shell) {
+            println!("{}", message.as_ref());
+        }
+    }
+}
+
+fn start_debug_command(
+    app: &EchoApp,
+    command: &DebugCommand,
+    output: CommandOutput,
+) -> Option<PushState> {
     match command {
         DebugCommand::List { path } => {
             if let Err(e) = app.send_packet(Packet::ListDirectory { path: path.clone() }) {
                 tracing::warn!(error = %e, "failed to send ListDirectory");
+                output.print(format!("list failed to send: {e}"));
             } else {
                 tracing::info!(%path, "sent ListDirectory");
+                output.print(format!("list requested: {path}"));
             }
             None
         }
@@ -522,8 +643,10 @@ fn start_debug_command(app: &EchoApp, command: &DebugCommand) -> Option<PushStat
                 max_dimension: *max_dimension,
             }) {
                 tracing::warn!(error = %e, "failed to send RequestThumbnail");
+                output.print(format!("thumbnail failed to send: {e}"));
             } else {
                 tracing::info!(%path, max_dimension, "sent RequestThumbnail");
+                output.print(format!("thumbnail requested: {path}"));
             }
             None
         }
@@ -535,6 +658,7 @@ fn start_debug_command(app: &EchoApp, command: &DebugCommand) -> Option<PushStat
                     size_bytes: state.bytes.len() as u64,
                 }) {
                     tracing::warn!(error = %e, "failed to send FileOffer");
+                    output.print(format!("push offer failed: {e}"));
                     None
                 } else {
                     tracing::info!(
@@ -543,14 +667,65 @@ fn start_debug_command(app: &EchoApp, command: &DebugCommand) -> Option<PushStat
                         bytes = state.bytes.len(),
                         "sent FileOffer"
                     );
+                    output.print(format!(
+                        "push offered: {} ({} bytes)",
+                        state.display_path,
+                        state.bytes.len()
+                    ));
                     Some(state)
                 }
             }
             Err(e) => {
                 tracing::warn!(error = %e, ?path, "failed to prepare push file");
+                output.print(format!("push failed to read local file: {e}"));
                 None
             }
         },
+    }
+}
+
+fn run_owner_command(
+    app: &EchoApp,
+    command: ControlCommand,
+    push_state: &mut Option<PushState>,
+    output: CommandOutput,
+    response: std_mpsc::Sender<String>,
+) {
+    match command {
+        ControlCommand::Ping => {
+            let _ = response.send(local_control::response_ok("cli owner"));
+        }
+        ControlCommand::List { path } => {
+            let command = DebugCommand::List { path };
+            start_debug_command(app, &command, output);
+            let _ = response.send(local_control::response_ok("list requested"));
+        }
+        ControlCommand::Thumbnail {
+            path,
+            max_dimension,
+        } => {
+            let command = DebugCommand::Thumbnail {
+                path,
+                max_dimension,
+            };
+            start_debug_command(app, &command, output);
+            let _ = response.send(local_control::response_ok("thumbnail requested"));
+        }
+        ControlCommand::Push { path } => {
+            let command = DebugCommand::Push { path };
+            match start_debug_command(app, &command, output) {
+                Some(mut state) => {
+                    state.owner_response = Some(response);
+                    *push_state = Some(state);
+                    if let Some(state) = push_state.as_mut() {
+                        pump_push_window(app, state, output);
+                    }
+                }
+                None => {
+                    let _ = response.send(local_control::response_err("push failed to start"));
+                }
+            }
+        }
     }
 }
 
@@ -569,10 +744,17 @@ fn build_push_state(path: &Path) -> std::io::Result<PushState> {
         acked_sequence: 0,
         accepted: false,
         complete_sent: false,
+        owner_response: None,
     })
 }
 
-fn pump_push_window(app: &EchoApp, state: &mut PushState) {
+fn respond_to_owner(state: &mut PushState, response: String) {
+    if let Some(sender) = state.owner_response.take() {
+        let _ = sender.send(response);
+    }
+}
+
+fn pump_push_window(app: &EchoApp, state: &mut PushState, output: CommandOutput) {
     if !state.accepted || state.complete_sent {
         return;
     }
@@ -590,6 +772,7 @@ fn pump_push_window(app: &EchoApp, state: &mut PushState) {
             data,
         }) {
             tracing::warn!(error = %e, transfer_id = %state.transfer_id, sequence, "failed to send FileChunk");
+            output.print(format!("push chunk send failed: {e}"));
             return;
         }
         state.next_sequence += 1;
@@ -599,9 +782,11 @@ fn pump_push_window(app: &EchoApp, state: &mut PushState) {
             transfer_id: state.transfer_id,
         }) {
             tracing::warn!(error = %e, transfer_id = %state.transfer_id, "failed to send FileComplete");
+            output.print(format!("push completion send failed: {e}"));
         } else {
             state.complete_sent = true;
             tracing::info!(transfer_id = %state.transfer_id, "sent FileComplete");
+            output.print("push complete sent; waiting for peer confirmation");
         }
     }
 }
@@ -617,7 +802,11 @@ fn total_chunks(byte_len: usize) -> u32 {
 /// Unified desktop mode: subscribe to the lifecycle events from
 /// [`EchoApp`], spawn the always-on connection loop, and answer any pairing
 /// prompt on stdin through the app's shared pairing control.
-async fn run_manager(app: &EchoApp, debug_command: Option<DebugCommand>) {
+async fn run_manager(
+    app: &EchoApp,
+    debug_command: Option<DebugCommand>,
+    mut owner_rx: Option<tokio::sync::mpsc::UnboundedReceiver<OwnerCommand>>,
+) {
     let mut events = app.subscribe();
     let control = app.pairing_control();
     let mut run_task = app.start_connection();
@@ -700,9 +889,9 @@ async fn run_manager(app: &EchoApp, debug_command: Option<DebugCommand>) {
                     if let Event::StateChanged { to: transport::ConnectionState::Connected, .. } = &event {
                         if !debug_started {
                             if let Some(command) = &debug_command {
-                                push_state = start_debug_command(app, command);
+                                push_state = start_debug_command(app, command, CommandOutput::Quiet);
                                 if let Some(state) = push_state.as_mut() {
-                                    pump_push_window(app, state);
+                                    pump_push_window(app, state, CommandOutput::Quiet);
                                 }
                             }
                             debug_started = true;
@@ -715,20 +904,21 @@ async fn run_manager(app: &EchoApp, debug_command: Option<DebugCommand>) {
                                 if *transfer_id == state.transfer_id =>
                             {
                                 state.accepted = true;
-                                pump_push_window(app, state);
+                                pump_push_window(app, state, CommandOutput::Quiet);
                             }
                             Event::FileChunkAckReceived {
                                 transfer_id,
                                 sequence,
                             } if *transfer_id == state.transfer_id => {
                                 state.acked_sequence = state.acked_sequence.max(sequence + 1);
-                                pump_push_window(app, state);
+                                pump_push_window(app, state, CommandOutput::Quiet);
                             }
                             Event::FileRejectReceived {
                                 transfer_id,
                                 reason,
                             } if *transfer_id == state.transfer_id => {
                                 tracing::warn!(%transfer_id, %reason, "debug push rejected");
+                                respond_to_owner(state, local_control::response_err(&format!("push rejected: {reason}")));
                                 clear_push = true;
                             }
                             Event::FileCancelReceived {
@@ -736,6 +926,20 @@ async fn run_manager(app: &EchoApp, debug_command: Option<DebugCommand>) {
                                 reason,
                             } if *transfer_id == state.transfer_id => {
                                 tracing::warn!(%transfer_id, %reason, "debug push canceled");
+                                respond_to_owner(state, local_control::response_err(&format!("push canceled: {reason}")));
+                                clear_push = true;
+                            }
+                            Event::TransferComplete { transfer_id }
+                                if *transfer_id == state.transfer_id =>
+                            {
+                                respond_to_owner(state, local_control::response_ok("push complete"));
+                                clear_push = true;
+                            }
+                            Event::TransferFailed {
+                                transfer_id,
+                                reason,
+                            } if *transfer_id == state.transfer_id => {
+                                respond_to_owner(state, local_control::response_err(&format!("push failed: {reason}")));
                                 clear_push = true;
                             }
                             _ => {}
@@ -751,6 +955,22 @@ async fn run_manager(app: &EchoApp, debug_command: Option<DebugCommand>) {
                     break;
                 }
             },
+            owner_command = async {
+                match owner_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(owner_command) = owner_command {
+                    run_owner_command(
+                        app,
+                        owner_command.command,
+                        &mut push_state,
+                        CommandOutput::Quiet,
+                        owner_command.response,
+                    );
+                }
+            }
         }
     }
     wait_for_ctrl_c().await;
