@@ -6,9 +6,9 @@
 //! public API. Behavior is identical to the pre-split `desktop` binary (M16).
 
 use protocol::{Packet, MAX_CHUNK_SIZE};
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tokio::io::AsyncBufReadExt;
@@ -44,13 +44,57 @@ struct PushState {
     complete_sent: bool,
 }
 
+#[derive(Clone, Default)]
+struct ShellLogBuffer {
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl ShellLogBuffer {
+    fn push(&self, line: String) {
+        if line.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut lines) = self.lines.lock() {
+            lines.push(line);
+        }
+    }
+
+    fn drain_to_stdout(&self) {
+        let Ok(mut lines) = self.lines.lock() else {
+            return;
+        };
+        if lines.is_empty() {
+            return;
+        }
+        println!("background logs:");
+        for line in lines.drain(..) {
+            print!("{line}");
+            if !line.ends_with('\n') {
+                println!();
+            }
+        }
+    }
+}
+
+struct ShellLogWriter {
+    buffer: ShellLogBuffer,
+}
+
+impl Write for ShellLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buffer.push(String::from_utf8_lossy(buf).into_owned());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let shell_logs = init_tracing(args.first().map(String::as_str) == Some("--shell"));
 
     // Build the shared desktop app: loads/creates identity, signing key, cert
     // and the mutual-TLS configs, and opens the event channel.
@@ -66,10 +110,10 @@ async fn main() {
         }
     };
 
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     match args.next().as_deref() {
         Some("--simulate-phone") => simulate_phone(&app).await,
-        Some("--shell") => run_shell(&app).await,
+        Some("--shell") => run_shell(&app, shell_logs.expect("shell logs initialized")).await,
         Some("--list") => match args.next() {
             Some(path) => {
                 let command = DebugCommand::List { path };
@@ -138,6 +182,27 @@ async fn main() {
             };
             run_manager(&app, None).await
         }
+    }
+}
+
+fn init_tracing(shell_mode: bool) -> Option<ShellLogBuffer> {
+    if shell_mode {
+        let buffer = ShellLogBuffer::default();
+        let writer_buffer = buffer.clone();
+        tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::new("warn"))
+            .with_writer(move || ShellLogWriter {
+                buffer: writer_buffer.clone(),
+            })
+            .init();
+        Some(buffer)
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            )
+            .init();
+        None
     }
 }
 
@@ -228,23 +293,24 @@ fn start_cli_owner_guard() -> Option<thread::JoinHandle<()>> {
     )
 }
 
-async fn run_shell(app: &EchoApp) {
+async fn run_shell(app: &EchoApp, logs: ShellLogBuffer) {
     if desktop_owner_running() {
-        run_dispatch_shell().await;
+        run_dispatch_shell(logs).await;
         return;
     }
 
     let Some(_guard) = start_cli_owner_guard() else {
         return;
     };
-    run_owner_shell(app).await;
+    run_owner_shell(app, logs).await;
 }
 
-async fn run_dispatch_shell() {
+async fn run_dispatch_shell(logs: ShellLogBuffer) {
     println!("Echo dev shell connected to desktop owner at {}", local_control::CONTROL_ADDR);
     print_shell_help();
     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     while let Ok(Some(line)) = stdin.next_line().await {
+        logs.drain_to_stdout();
         match parse_shell_command(&line) {
             Ok(ShellCommand::Debug(command)) => {
                 let _ = dispatch_to_owner(&command);
@@ -259,7 +325,7 @@ async fn run_dispatch_shell() {
     }
 }
 
-async fn run_owner_shell(app: &EchoApp) {
+async fn run_owner_shell(app: &EchoApp, logs: ShellLogBuffer) {
     println!("Echo dev shell owning desktop connection");
     print_shell_help();
 
@@ -293,6 +359,7 @@ async fn run_owner_shell(app: &EchoApp) {
                 let Some(line) = line else {
                     break;
                 };
+                logs.drain_to_stdout();
                 match parse_shell_command(&line) {
                     Ok(ShellCommand::Debug(command)) => {
                         if let Some(state) = start_debug_command(app, &command) {
