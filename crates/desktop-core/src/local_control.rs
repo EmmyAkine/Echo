@@ -4,6 +4,14 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub const CONTROL_ADDR: &str = "127.0.0.1:7430";
+const OWNER_FILE: &str = "echo-desktop-owner.tsv";
+
+#[derive(Debug, Clone)]
+pub struct OwnerRecord {
+    pub pid: u32,
+    pub kind: String,
+    pub addr: String,
+}
 
 #[derive(Debug, Clone)]
 pub enum ControlCommand {
@@ -60,7 +68,19 @@ impl ControlCommand {
 }
 
 pub fn send_command(command: &ControlCommand) -> std::io::Result<String> {
-    let addr: SocketAddr = CONTROL_ADDR.parse().expect("static control address");
+    let addr = active_owner_record()
+        .map(|owner| owner.addr)
+        .unwrap_or_else(|| CONTROL_ADDR.to_owned());
+    send_command_to_addr(&addr, command)
+}
+
+fn send_command_to_addr(addr: &str, command: &ControlCommand) -> std::io::Result<String> {
+    let addr: SocketAddr = addr.parse().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("bad control address {addr}: {e}"),
+        )
+    })?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250))?;
     let read_timeout = match command {
         ControlCommand::Push { .. } => Duration::from_secs(35),
@@ -74,6 +94,39 @@ pub fn send_command(command: &ControlCommand) -> std::io::Result<String> {
     let mut response = String::new();
     BufReader::new(stream).read_line(&mut response)?;
     Ok(response.trim_end_matches(['\r', '\n']).to_string())
+}
+
+pub fn register_owner(kind: &str) -> std::io::Result<()> {
+    let record = OwnerRecord {
+        pid: std::process::id(),
+        kind: kind.to_owned(),
+        addr: CONTROL_ADDR.to_owned(),
+    };
+    std::fs::write(
+        owner_record_path(),
+        format!("{}\t{}\t{}\n", record.pid, escape(&record.kind), escape(&record.addr)),
+    )
+}
+
+pub fn active_owner_record() -> Option<OwnerRecord> {
+    let record = read_owner_record()?;
+    match send_command_to_addr(&record.addr, &ControlCommand::Status) {
+        Ok(response) if response.starts_with("OK") => Some(record),
+        _ => None,
+    }
+}
+
+fn read_owner_record() -> Option<OwnerRecord> {
+    let text = std::fs::read_to_string(owner_record_path()).ok()?;
+    let mut parts = text.trim_end_matches(['\r', '\n']).split('\t');
+    let pid = parts.next()?.parse::<u32>().ok()?;
+    let kind = unescape(parts.next()?).ok()?;
+    let addr = unescape(parts.next()?).ok()?;
+    Some(OwnerRecord { pid, kind, addr })
+}
+
+fn owner_record_path() -> PathBuf {
+    std::env::temp_dir().join(OWNER_FILE)
 }
 
 pub fn response_ok(message: &str) -> String {

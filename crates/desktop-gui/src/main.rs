@@ -1048,6 +1048,9 @@ fn start_local_control_server(
     control_status: Arc<Mutex<ConnectionState>>,
 ) -> std::io::Result<()> {
     let listener = std::net::TcpListener::bind(local_control::CONTROL_ADDR)?;
+    if let Err(e) = local_control::register_owner("desktop-gui") {
+        tracing::warn!(error = %e, "failed to write desktop owner registry");
+    }
     thread::Builder::new()
         .name("echo-gui-control".to_owned())
         .spawn(move || {

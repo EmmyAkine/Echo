@@ -104,6 +104,55 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let shell_logs = init_tracing(args.first().map(String::as_str) == Some("--shell"));
 
+    let mut pre_args = args.iter();
+    match pre_args.next().map(String::as_str) {
+        Some("--status") => {
+            if !dispatch_control_to_owner(ControlCommand::Status) {
+                println!(
+                    "owner missing: no desktop core is listening on {}",
+                    local_control::CONTROL_ADDR
+                );
+            }
+            return;
+        }
+        Some("--list") => {
+            if let Some(path) = pre_args.next() {
+                let command = DebugCommand::List { path: path.clone() };
+                if dispatch_to_owner(&command) {
+                    return;
+                }
+            }
+        }
+        Some("--thumbnail") => {
+            if let Some(path) = pre_args.next() {
+                let command = DebugCommand::Thumbnail {
+                    path: path.clone(),
+                    max_dimension: 256,
+                };
+                if dispatch_to_owner(&command) {
+                    return;
+                }
+            }
+        }
+        Some("--push") | Some("--send-to-phone") => {
+            if let Some(path) = pre_args.next() {
+                let command = DebugCommand::Push {
+                    path: PathBuf::from(path),
+                };
+                if dispatch_to_owner(&command) {
+                    return;
+                }
+            }
+        }
+        Some("--simulate-phone") | Some("--shell") | Some("--help") | Some("-h") => {}
+        Some(_) => {}
+        None => {
+            if dispatch_control_to_owner(ControlCommand::Status) {
+                return;
+            }
+        }
+    }
+
     // Build the shared desktop app: loads/creates identity, signing key, cert
     // and the mutual-TLS configs, and opens the event channel.
     let app = match EchoApp::new(
@@ -123,12 +172,7 @@ async fn main() {
         Some("--simulate-phone") => simulate_phone(&app).await,
         Some("--shell") => run_shell(&app, shell_logs.expect("shell logs initialized")).await,
         Some("--status") => {
-            if !dispatch_control_to_owner(ControlCommand::Status) {
-                println!(
-                    "owner missing: no desktop core is listening on {}",
-                    local_control::CONTROL_ADDR
-                );
-            }
+            unreachable!("--status is handled before EchoApp startup")
         }
         Some("--list") => match args.next() {
             Some(path) => {
@@ -300,6 +344,9 @@ fn start_cli_owner_guard(
             return None;
         }
     };
+    if let Err(e) = local_control::register_owner("desktop-cli") {
+        tracing::warn!(error = %e, "failed to write desktop owner registry");
+    }
 
     Some(
         thread::Builder::new()
