@@ -43,6 +43,46 @@ pub struct DirEntry {
     pub modified_unix: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmsThreadSummary {
+    pub thread_id: String,
+    pub display_name: String,
+    pub last_body: String,
+    pub timestamp_unix: u64,
+    pub unread_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmsMessage {
+    pub id: String,
+    pub address: String,
+    pub body: String,
+    pub timestamp_unix: u64,
+    pub outgoing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallLogEntry {
+    pub number: String,
+    pub contact_name: Option<String>,
+    pub timestamp_unix: u64,
+    pub duration_seconds: u32,
+    pub missed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipboardType {
+    Text,
+    Image,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaAction {
+    PlayPause,
+    Next,
+    Previous,
+}
+
 bitflags! {
     /// Capabilities a device can advertise. None of these features are
     /// implemented yet — this type only lets a device declare which it
@@ -60,6 +100,8 @@ bitflags! {
         const BATTERY       = 1 << 4;
         const CAMERA        = 1 << 5;
         const SCREEN_SHARE  = 1 << 6;
+        const CALL_LOG      = 1 << 7;
+        const AUDIO_CONTROL = 1 << 8;
     }
 }
 
@@ -123,6 +165,56 @@ pub enum Packet {
     ThumbnailData {
         path: String,
         jpeg_bytes: Vec<u8>,
+    },
+    NotificationPosted {
+        id: String,
+        app_name: String,
+        title: String,
+        body: String,
+        timestamp_unix: u64,
+    },
+    NotificationDismissed {
+        id: String,
+    },
+    RequestSmsThreads,
+    SmsThreadList {
+        threads: Vec<SmsThreadSummary>,
+    },
+    RequestSmsMessages {
+        thread_id: String,
+    },
+    SmsMessages {
+        thread_id: String,
+        messages: Vec<SmsMessage>,
+    },
+    SendSms {
+        to: String,
+        body: String,
+    },
+    SmsReceived {
+        thread_id: String,
+        message: SmsMessage,
+    },
+    RequestCallLog,
+    CallLogEntries {
+        entries: Vec<CallLogEntry>,
+    },
+    CallLogEntryAdded {
+        entry: CallLogEntry,
+    },
+    ClipboardUpdate {
+        content_type: ClipboardType,
+        text: Option<String>,
+        image_jpeg: Option<Vec<u8>>,
+    },
+    MediaStateChanged {
+        app_name: String,
+        title: String,
+        artist: String,
+        is_playing: bool,
+    },
+    MediaCommand {
+        action: MediaAction,
     },
 }
 
@@ -209,6 +301,20 @@ impl Packet {
     pub const TYPE_FILE_CANCEL: u8 = 0x0F;
     pub const TYPE_REQUEST_THUMBNAIL: u8 = 0x10;
     pub const TYPE_THUMBNAIL_DATA: u8 = 0x11;
+    pub const TYPE_NOTIFICATION_POSTED: u8 = 0x12;
+    pub const TYPE_NOTIFICATION_DISMISSED: u8 = 0x13;
+    pub const TYPE_REQUEST_SMS_THREADS: u8 = 0x14;
+    pub const TYPE_SMS_THREAD_LIST: u8 = 0x15;
+    pub const TYPE_REQUEST_SMS_MESSAGES: u8 = 0x16;
+    pub const TYPE_SMS_MESSAGES: u8 = 0x17;
+    pub const TYPE_SEND_SMS: u8 = 0x18;
+    pub const TYPE_SMS_RECEIVED: u8 = 0x19;
+    pub const TYPE_REQUEST_CALL_LOG: u8 = 0x1A;
+    pub const TYPE_CALL_LOG_ENTRIES: u8 = 0x1B;
+    pub const TYPE_CALL_LOG_ENTRY_ADDED: u8 = 0x1C;
+    pub const TYPE_CLIPBOARD_UPDATE: u8 = 0x1D;
+    pub const TYPE_MEDIA_STATE_CHANGED: u8 = 0x1E;
+    pub const TYPE_MEDIA_COMMAND: u8 = 0x1F;
 
     /// The stable [`u8`] discriminant this variant is serialized with.
     pub fn packet_type_id(&self) -> u8 {
@@ -230,6 +336,20 @@ impl Packet {
             Packet::FileCancel { .. } => Self::TYPE_FILE_CANCEL,
             Packet::RequestThumbnail { .. } => Self::TYPE_REQUEST_THUMBNAIL,
             Packet::ThumbnailData { .. } => Self::TYPE_THUMBNAIL_DATA,
+            Packet::NotificationPosted { .. } => Self::TYPE_NOTIFICATION_POSTED,
+            Packet::NotificationDismissed { .. } => Self::TYPE_NOTIFICATION_DISMISSED,
+            Packet::RequestSmsThreads => Self::TYPE_REQUEST_SMS_THREADS,
+            Packet::SmsThreadList { .. } => Self::TYPE_SMS_THREAD_LIST,
+            Packet::RequestSmsMessages { .. } => Self::TYPE_REQUEST_SMS_MESSAGES,
+            Packet::SmsMessages { .. } => Self::TYPE_SMS_MESSAGES,
+            Packet::SendSms { .. } => Self::TYPE_SEND_SMS,
+            Packet::SmsReceived { .. } => Self::TYPE_SMS_RECEIVED,
+            Packet::RequestCallLog => Self::TYPE_REQUEST_CALL_LOG,
+            Packet::CallLogEntries { .. } => Self::TYPE_CALL_LOG_ENTRIES,
+            Packet::CallLogEntryAdded { .. } => Self::TYPE_CALL_LOG_ENTRY_ADDED,
+            Packet::ClipboardUpdate { .. } => Self::TYPE_CLIPBOARD_UPDATE,
+            Packet::MediaStateChanged { .. } => Self::TYPE_MEDIA_STATE_CHANGED,
+            Packet::MediaCommand { .. } => Self::TYPE_MEDIA_COMMAND,
         }
     }
 
@@ -253,6 +373,20 @@ impl Packet {
                 | Self::TYPE_FILE_CANCEL
                 | Self::TYPE_REQUEST_THUMBNAIL
                 | Self::TYPE_THUMBNAIL_DATA
+                | Self::TYPE_NOTIFICATION_POSTED
+                | Self::TYPE_NOTIFICATION_DISMISSED
+                | Self::TYPE_REQUEST_SMS_THREADS
+                | Self::TYPE_SMS_THREAD_LIST
+                | Self::TYPE_REQUEST_SMS_MESSAGES
+                | Self::TYPE_SMS_MESSAGES
+                | Self::TYPE_SEND_SMS
+                | Self::TYPE_SMS_RECEIVED
+                | Self::TYPE_REQUEST_CALL_LOG
+                | Self::TYPE_CALL_LOG_ENTRIES
+                | Self::TYPE_CALL_LOG_ENTRY_ADDED
+                | Self::TYPE_CLIPBOARD_UPDATE
+                | Self::TYPE_MEDIA_STATE_CHANGED
+                | Self::TYPE_MEDIA_COMMAND
         )
     }
 }
@@ -350,6 +484,14 @@ fn validate_packet_limits(packet: &Packet) -> Result<(), FrameError> {
                 actual: jpeg_bytes.len(),
             })
         }
+        Packet::ClipboardUpdate {
+            image_jpeg: Some(image_jpeg),
+            ..
+        } if image_jpeg.len() > MAX_THUMBNAIL_SIZE => Err(FrameError::PayloadTooLarge {
+            packet: "ClipboardUpdate",
+            limit: MAX_THUMBNAIL_SIZE,
+            actual: image_jpeg.len(),
+        }),
         _ => Ok(()),
     }
 }
@@ -380,6 +522,36 @@ mod tests {
 
     fn sample_transfer_id() -> Uuid {
         Uuid::from_u128(0x12345678_90ab_cdef_1234_567890abcdef)
+    }
+
+    fn sample_sms_thread() -> SmsThreadSummary {
+        SmsThreadSummary {
+            thread_id: "thread-1".to_string(),
+            display_name: "Ada".to_string(),
+            last_body: "see you soon".to_string(),
+            timestamp_unix: 1_725_000_100,
+            unread_count: 1,
+        }
+    }
+
+    fn sample_sms_message() -> SmsMessage {
+        SmsMessage {
+            id: "sms-1".to_string(),
+            address: "+15551234567".to_string(),
+            body: "hello".to_string(),
+            timestamp_unix: 1_725_000_200,
+            outgoing: false,
+        }
+    }
+
+    fn sample_call_log_entry() -> CallLogEntry {
+        CallLogEntry {
+            number: "+15557654321".to_string(),
+            contact_name: Some("Grace".to_string()),
+            timestamp_unix: 1_725_000_300,
+            duration_seconds: 12,
+            missed: false,
+        }
     }
 
     fn all_variants() -> Vec<Packet> {
@@ -434,6 +606,56 @@ mod tests {
             Packet::ThumbnailData {
                 path: "/DCIM/Camera/photo.jpg".to_string(),
                 jpeg_bytes: vec![0xff, 0xd8, 0xff, 0xd9],
+            },
+            Packet::NotificationPosted {
+                id: "notif-1".to_string(),
+                app_name: "Messages".to_string(),
+                title: "Ada".to_string(),
+                body: "Lunch?".to_string(),
+                timestamp_unix: 1_725_000_400,
+            },
+            Packet::NotificationDismissed {
+                id: "notif-1".to_string(),
+            },
+            Packet::RequestSmsThreads,
+            Packet::SmsThreadList {
+                threads: vec![sample_sms_thread()],
+            },
+            Packet::RequestSmsMessages {
+                thread_id: "thread-1".to_string(),
+            },
+            Packet::SmsMessages {
+                thread_id: "thread-1".to_string(),
+                messages: vec![sample_sms_message()],
+            },
+            Packet::SendSms {
+                to: "+15551234567".to_string(),
+                body: "on my way".to_string(),
+            },
+            Packet::SmsReceived {
+                thread_id: "thread-1".to_string(),
+                message: sample_sms_message(),
+            },
+            Packet::RequestCallLog,
+            Packet::CallLogEntries {
+                entries: vec![sample_call_log_entry()],
+            },
+            Packet::CallLogEntryAdded {
+                entry: sample_call_log_entry(),
+            },
+            Packet::ClipboardUpdate {
+                content_type: ClipboardType::Text,
+                text: Some("copied text".to_string()),
+                image_jpeg: None,
+            },
+            Packet::MediaStateChanged {
+                app_name: "Music".to_string(),
+                title: "Track".to_string(),
+                artist: "Artist".to_string(),
+                is_playing: true,
+            },
+            Packet::MediaCommand {
+                action: MediaAction::PlayPause,
             },
         ]
     }
@@ -588,6 +810,107 @@ mod tests {
             .packet_type_id(),
             Packet::TYPE_THUMBNAIL_DATA
         );
+        assert_eq!(
+            Packet::NotificationPosted {
+                id: String::new(),
+                app_name: String::new(),
+                title: String::new(),
+                body: String::new(),
+                timestamp_unix: 0
+            }
+            .packet_type_id(),
+            Packet::TYPE_NOTIFICATION_POSTED
+        );
+        assert_eq!(
+            Packet::NotificationDismissed { id: String::new() }.packet_type_id(),
+            Packet::TYPE_NOTIFICATION_DISMISSED
+        );
+        assert_eq!(
+            Packet::RequestSmsThreads.packet_type_id(),
+            Packet::TYPE_REQUEST_SMS_THREADS
+        );
+        assert_eq!(
+            Packet::SmsThreadList {
+                threads: Vec::new()
+            }
+            .packet_type_id(),
+            Packet::TYPE_SMS_THREAD_LIST
+        );
+        assert_eq!(
+            Packet::RequestSmsMessages {
+                thread_id: String::new()
+            }
+            .packet_type_id(),
+            Packet::TYPE_REQUEST_SMS_MESSAGES
+        );
+        assert_eq!(
+            Packet::SmsMessages {
+                thread_id: String::new(),
+                messages: Vec::new()
+            }
+            .packet_type_id(),
+            Packet::TYPE_SMS_MESSAGES
+        );
+        assert_eq!(
+            Packet::SendSms {
+                to: String::new(),
+                body: String::new()
+            }
+            .packet_type_id(),
+            Packet::TYPE_SEND_SMS
+        );
+        assert_eq!(
+            Packet::SmsReceived {
+                thread_id: String::new(),
+                message: sample_sms_message()
+            }
+            .packet_type_id(),
+            Packet::TYPE_SMS_RECEIVED
+        );
+        assert_eq!(
+            Packet::RequestCallLog.packet_type_id(),
+            Packet::TYPE_REQUEST_CALL_LOG
+        );
+        assert_eq!(
+            Packet::CallLogEntries {
+                entries: Vec::new()
+            }
+            .packet_type_id(),
+            Packet::TYPE_CALL_LOG_ENTRIES
+        );
+        assert_eq!(
+            Packet::CallLogEntryAdded {
+                entry: sample_call_log_entry()
+            }
+            .packet_type_id(),
+            Packet::TYPE_CALL_LOG_ENTRY_ADDED
+        );
+        assert_eq!(
+            Packet::ClipboardUpdate {
+                content_type: ClipboardType::Text,
+                text: None,
+                image_jpeg: None
+            }
+            .packet_type_id(),
+            Packet::TYPE_CLIPBOARD_UPDATE
+        );
+        assert_eq!(
+            Packet::MediaStateChanged {
+                app_name: String::new(),
+                title: String::new(),
+                artist: String::new(),
+                is_playing: false
+            }
+            .packet_type_id(),
+            Packet::TYPE_MEDIA_STATE_CHANGED
+        );
+        assert_eq!(
+            Packet::MediaCommand {
+                action: MediaAction::Next
+            }
+            .packet_type_id(),
+            Packet::TYPE_MEDIA_COMMAND
+        );
     }
 
     #[test]
@@ -600,6 +923,8 @@ mod tests {
         assert!(!caps.contains(Capabilities::BATTERY));
         assert!(!caps.contains(Capabilities::CAMERA));
         assert!(!caps.contains(Capabilities::SCREEN_SHARE));
+        assert!(!caps.contains(Capabilities::CALL_LOG));
+        assert!(!caps.contains(Capabilities::AUDIO_CONTROL));
 
         // Every advertised flag is a distinct, non-overlapping bit.
         let all = Capabilities::all().bits();
@@ -609,9 +934,11 @@ mod tests {
             | Capabilities::SMS.bits()
             | Capabilities::BATTERY.bits()
             | Capabilities::CAMERA.bits()
-            | Capabilities::SCREEN_SHARE.bits();
+            | Capabilities::SCREEN_SHARE.bits()
+            | Capabilities::CALL_LOG.bits()
+            | Capabilities::AUDIO_CONTROL.bits();
         assert_eq!(all, sum, "capability bits must not overlap");
-        assert_eq!(sum.count_ones(), 7, "expected exactly 7 distinct flags");
+        assert_eq!(sum.count_ones(), 9, "expected exactly 9 distinct flags");
     }
 
     #[test]
@@ -785,6 +1112,28 @@ mod tests {
                 assert_eq!(actual, MAX_THUMBNAIL_SIZE + 1);
             }
             other => panic!("expected PayloadTooLarge for ThumbnailData, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_clipboard_image_over_max_thumbnail_size() {
+        let packet = Packet::ClipboardUpdate {
+            content_type: ClipboardType::Image,
+            text: None,
+            image_jpeg: Some(vec![0xEE; MAX_THUMBNAIL_SIZE + 1]),
+        };
+
+        match decode_frame(&encode_frame(&packet)) {
+            Err(FrameError::PayloadTooLarge {
+                packet,
+                limit,
+                actual,
+            }) => {
+                assert_eq!(packet, "ClipboardUpdate");
+                assert_eq!(limit, MAX_THUMBNAIL_SIZE);
+                assert_eq!(actual, MAX_THUMBNAIL_SIZE + 1);
+            }
+            other => panic!("expected PayloadTooLarge for ClipboardUpdate, got {other:?}"),
         }
     }
 }

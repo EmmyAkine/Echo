@@ -5,13 +5,13 @@
 //! security prompts, and event logging) and drives the shared app via its small
 //! public API. Behavior is identical to the pre-split `desktop` binary (M16).
 
+use protocol::{Packet, MAX_CHUNK_SIZE};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use protocol::{Packet, MAX_CHUNK_SIZE};
 use tokio::io::AsyncBufReadExt;
 use tracing_subscriber::EnvFilter;
-use transport::keys as keys;
+use transport::keys;
 use transport::Event;
 
 use desktop_core::identity::{FileIdentityStore, FileKeyStore};
@@ -63,24 +63,28 @@ async fn main() {
             None => eprintln!("usage: desktop-cli --list <remote-path>"),
         },
         Some("--thumbnail") => match args.next() {
-            Some(path) => run_manager(
-                &app,
-                Some(DebugCommand::Thumbnail {
-                    path,
-                    max_dimension: 256,
-                }),
-            )
-            .await,
+            Some(path) => {
+                run_manager(
+                    &app,
+                    Some(DebugCommand::Thumbnail {
+                        path,
+                        max_dimension: 256,
+                    }),
+                )
+                .await
+            }
             None => eprintln!("usage: desktop-cli --thumbnail <remote-path>"),
         },
         Some("--push") | Some("--send-to-phone") => match args.next() {
-            Some(path) => run_manager(
-                &app,
-                Some(DebugCommand::Push {
-                    path: PathBuf::from(path),
-                }),
-            )
-            .await,
+            Some(path) => {
+                run_manager(
+                    &app,
+                    Some(DebugCommand::Push {
+                        path: PathBuf::from(path),
+                    }),
+                )
+                .await
+            }
             None => eprintln!("usage: desktop-cli --push <local-file>"),
         },
         Some("--help") | Some("-h") => {
@@ -405,15 +409,16 @@ fn log_event(event: &Event) {
             fingerprint = %keys::fingerprint_hex(fingerprint),
             "untrusted peer rejected (or pairing timed out)"
         ),
-        Event::PairingModeOpened { seconds_remaining } => tracing::info!(
-            seconds_remaining,
-            "pairing mode opened"
-        ),
+        Event::PairingModeOpened { seconds_remaining } => {
+            tracing::info!(seconds_remaining, "pairing mode opened")
+        }
         Event::PairingModeClosed => tracing::info!("pairing mode closed"),
         Event::DirectoryListingReceived { path, entries } => {
             tracing::info!(%path, entries = entries.len(), "directory listing received")
         }
-        Event::ListDirectoryRequested { path } => tracing::info!(%path, "directory listing requested"),
+        Event::ListDirectoryRequested { path } => {
+            tracing::info!(%path, "directory listing requested")
+        }
         Event::FileOfferReceived {
             transfer_id,
             path,
@@ -461,6 +466,56 @@ fn log_event(event: &Event) {
             transfer_id,
             reason,
         } => tracing::warn!(%transfer_id, %reason, "transfer failed"),
+        Event::NotificationPosted {
+            id,
+            app_name,
+            title,
+            ..
+        } => tracing::info!(%id, %app_name, %title, "notification posted"),
+        Event::NotificationDismissed { id } => tracing::info!(%id, "notification dismissed"),
+        Event::SmsThreadsRequested => tracing::info!("SMS threads requested"),
+        Event::SmsThreadListReceived { threads } => {
+            tracing::info!(threads = threads.len(), "SMS thread list received")
+        }
+        Event::SmsMessagesRequested { thread_id } => {
+            tracing::info!(%thread_id, "SMS messages requested")
+        }
+        Event::SmsMessagesReceived {
+            thread_id,
+            messages,
+        } => tracing::info!(%thread_id, messages = messages.len(), "SMS messages received"),
+        Event::SendSmsRequested { to, body } => {
+            tracing::info!(%to, bytes = body.len(), "send SMS requested")
+        }
+        Event::SmsReceived { thread_id, message } => {
+            tracing::info!(%thread_id, id = %message.id, "SMS received")
+        }
+        Event::CallLogRequested => tracing::info!("call log requested"),
+        Event::CallLogEntriesReceived { entries } => {
+            tracing::info!(entries = entries.len(), "call log entries received")
+        }
+        Event::CallLogEntryAdded { entry } => {
+            tracing::info!(number = %entry.number, missed = entry.missed, "call log entry added")
+        }
+        Event::ClipboardUpdateReceived {
+            content_type,
+            text,
+            image_jpeg,
+        } => tracing::info!(
+            ?content_type,
+            text_bytes = text.as_ref().map(|s| s.len()).unwrap_or(0),
+            image_bytes = image_jpeg.as_ref().map(|b| b.len()).unwrap_or(0),
+            "clipboard update received"
+        ),
+        Event::MediaStateChanged {
+            app_name,
+            title,
+            artist,
+            is_playing,
+        } => tracing::info!(%app_name, %title, %artist, is_playing, "media state changed"),
+        Event::MediaCommandReceived { action } => {
+            tracing::info!(?action, "media command received")
+        }
     }
 }
 
@@ -485,7 +540,9 @@ async fn simulate_phone(app: &EchoApp) {
                 Ok(_) if line.trim().is_empty() => continue,
                 Ok(_) => match line.trim() {
                     "pair" => {
-                        tracing::info!("pairing mode opened for 120s (type anything else to stop/exit)");
+                        tracing::info!(
+                            "pairing mode opened for 120s (type anything else to stop/exit)"
+                        );
                         pairing_mode_input.open(Duration::from_secs(120));
                     }
                     _ => {
@@ -500,7 +557,9 @@ async fn simulate_phone(app: &EchoApp) {
 
     let pairing = transport::trust::PairingContext::new(
         app.local_fingerprint(),
-        Arc::new(transport::trust::FileTrustStore::new(PathBuf::from("echo_trust.json"))),
+        Arc::new(transport::trust::FileTrustStore::new(PathBuf::from(
+            "echo_trust.json",
+        ))),
     );
     transport::phone::run_phone(
         app.identity_store(),

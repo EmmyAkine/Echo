@@ -1,6 +1,8 @@
 package com.echo.android
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Build
@@ -13,6 +15,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 
 /**
@@ -49,6 +52,20 @@ class MainActivity : AppCompatActivity() {
         }
         storageButton.setOnClickListener {
             openAllFilesAccessSettings()
+        }
+
+        val notificationAccessButton = Button(this).apply {
+            text = getString(R.string.grant_notification_access)
+        }
+        notificationAccessButton.setOnClickListener {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        }
+
+        val productivityPermissionsButton = Button(this).apply {
+            text = getString(R.string.grant_productivity_permissions)
+        }
+        productivityPermissionsButton.setOnClickListener {
+            requestProductivityPermissions()
         }
 
         val startButton = Button(this).apply {
@@ -136,6 +153,8 @@ class MainActivity : AppCompatActivity() {
                     textSize = 12f
                 }
                 addView(storageAccessText)
+                addView(notificationAccessButton)
+                addView(productivityPermissionsButton)
                 addView(
                     LinearLayout(this.context).apply {
                         orientation = LinearLayout.HORIZONTAL
@@ -238,6 +257,30 @@ class MainActivity : AppCompatActivity() {
         startActivity(intent)
     }
 
+    private fun requestProductivityPermissions() {
+        val permissions = mutableListOf(
+            Manifest.permission.READ_SMS,
+            Manifest.permission.RECEIVE_SMS,
+            Manifest.permission.SEND_SMS,
+            Manifest.permission.READ_CALL_LOG,
+            Manifest.permission.READ_PHONE_STATE,
+            Manifest.permission.READ_CONTACTS,
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val missing = permissions
+            .filter {
+                ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+            }
+            .toTypedArray()
+        if (missing.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, missing, PRODUCTIVITY_PERMISSION_REQUEST)
+        } else {
+            appendLine(getString(R.string.productivity_permissions_granted))
+        }
+    }
+
     /**
      * M16: show a live countdown while the pairing window is open. The window
      * itself is owned by the Rust phone role ([EchoBridge.enablePairingMode]);
@@ -281,5 +324,9 @@ class MainActivity : AppCompatActivity() {
         uiListener?.let { EchoLog.removeListener(it) }
         uiListener = null
         super.onDestroy()
+    }
+
+    companion object {
+        private const val PRODUCTIVITY_PERMISSION_REQUEST = 2401
     }
 }

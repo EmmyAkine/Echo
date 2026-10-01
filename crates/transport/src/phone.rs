@@ -6,10 +6,10 @@
 //! side of the handshake plus the heartbeat. A single implementation keeps the
 //! desktop simulator and the real device from drifting apart.
 
-use crate::{Connection, Event, IdentityStore, DISCOVERY_PORT, TCP_PORT};
 use crate::keys;
 use crate::pairing_mode::PairingMode;
 use crate::trust::{self, PairingContext, PairingOutcome};
+use crate::{Connection, Event, IdentityStore, DISCOVERY_PORT, TCP_PORT};
 use protocol::{Capabilities, Packet, Platform, MAX_THUMBNAIL_SIZE, PROTOCOL_VERSION};
 use rustls::ServerConfig;
 use std::collections::HashMap;
@@ -132,7 +132,11 @@ pub fn device_info(identity: &dyn IdentityStore, name: &str) -> Packet {
         platform: Platform::Android,
         protocol_version: PROTOCOL_VERSION,
         tcp_port: TCP_PORT,
-        capabilities: Capabilities::CLIPBOARD | Capabilities::NOTIFICATIONS,
+        capabilities: Capabilities::CLIPBOARD
+            | Capabilities::NOTIFICATIONS
+            | Capabilities::SMS
+            | Capabilities::CALL_LOG
+            | Capabilities::AUDIO_CONTROL,
     }
 }
 
@@ -170,8 +174,13 @@ pub async fn run_phone(
         }
     };
     let info = device_info(identity, name);
-    report(&status, &format!("ready (udp {}, tcp {})", DISCOVERY_PORT, TCP_PORT));
-    tracing::info!("phone role ready (discovery udp {DISCOVERY_PORT}, tcp {TCP_PORT}); awaiting requests");
+    report(
+        &status,
+        &format!("ready (udp {}, tcp {})", DISCOVERY_PORT, TCP_PORT),
+    );
+    tracing::info!(
+        "phone role ready (discovery udp {DISCOVERY_PORT}, tcp {TCP_PORT}); awaiting requests"
+    );
 
     let mut buf = vec![0u8; 1024];
     loop {
@@ -248,7 +257,6 @@ pub async fn run_phone(
     }
 }
 
-
 /// Serve one manager-initiated TLS connection from the phone side: run the M13
 /// trust gate on the peer's cert fingerprint, then send `Hello`, reply `Pong`
 /// to heartbeats, and send a clean `Goodbye` on shutdown.
@@ -287,7 +295,10 @@ async fn handle_phone_connection(
         if !pairing_mode.is_open() {
             report(
                 status,
-                &format!("UNTRUSTED_REJECTED fingerprint={}", keys::fingerprint_hex(&peer_fp)),
+                &format!(
+                    "UNTRUSTED_REJECTED fingerprint={}",
+                    keys::fingerprint_hex(&peer_fp)
+                ),
             );
             tracing::warn!(
                 fingerprint = %keys::fingerprint_hex(&peer_fp),
@@ -408,6 +419,55 @@ async fn handle_phone_connection(
                         });
                     }
                 },
+                Ok(Event::NotificationDismissed { id }) => {
+                    report(status, &format!("NOTIFICATION_DISMISSED {id}"));
+                }
+                Ok(Event::SmsThreadsRequested) => {
+                    let _ = conn.send(Packet::SmsThreadList {
+                        threads: Vec::new(),
+                    });
+                    report(status, "SMS_THREADS_REQUESTED empty response");
+                }
+                Ok(Event::SmsMessagesRequested { thread_id }) => {
+                    let _ = conn.send(Packet::SmsMessages {
+                        thread_id: thread_id.clone(),
+                        messages: Vec::new(),
+                    });
+                    report(status, &format!("SMS_MESSAGES_REQUESTED {thread_id} empty response"));
+                }
+                Ok(Event::SendSmsRequested { to, body }) => {
+                    let _ = conn.send(Packet::Error {
+                        message: format!(
+                            "SMS send provider is not wired yet for {to} ({} bytes)",
+                            body.len()
+                        ),
+                    });
+                    report(status, &format!("SEND_SMS_REQUESTED {to}"));
+                }
+                Ok(Event::CallLogRequested) => {
+                    let _ = conn.send(Packet::CallLogEntries {
+                        entries: Vec::new(),
+                    });
+                    report(status, "CALL_LOG_REQUESTED empty response");
+                }
+                Ok(Event::ClipboardUpdateReceived {
+                    content_type,
+                    text,
+                    image_jpeg,
+                }) => {
+                    report(
+                        status,
+                        &format!(
+                            "CLIPBOARD_UPDATE {:?} text={} image_bytes={}",
+                            content_type,
+                            text.as_ref().map(|s| s.len()).unwrap_or(0),
+                            image_jpeg.as_ref().map(|b| b.len()).unwrap_or(0)
+                        ),
+                    );
+                }
+                Ok(Event::MediaCommandReceived { action }) => {
+                    report(status, &format!("MEDIA_COMMAND {:?}", action));
+                }
                 Ok(Event::FileOfferReceived {
                     transfer_id,
                     path,
@@ -545,7 +605,14 @@ async fn handle_phone_connection(
                 | Ok(Event::ThumbnailDataReceived { .. })
                 | Ok(Event::TransferProgress { .. })
                 | Ok(Event::TransferComplete { .. })
-                | Ok(Event::TransferFailed { .. }) => {}
+                | Ok(Event::TransferFailed { .. })
+                | Ok(Event::NotificationPosted { .. })
+                | Ok(Event::SmsThreadListReceived { .. })
+                | Ok(Event::SmsMessagesReceived { .. })
+                | Ok(Event::SmsReceived { .. })
+                | Ok(Event::CallLogEntriesReceived { .. })
+                | Ok(Event::CallLogEntryAdded { .. })
+                | Ok(Event::MediaStateChanged { .. }) => {}
                 Ok(Event::DeviceInfoReceived { device_id, name, .. }) => {
                     tracing::info!(%device_id, %name, "received DeviceInfo");
                 }
@@ -575,7 +642,10 @@ async fn reply_to_discovery(
     info: &Packet,
     status: &Option<StatusSink>,
 ) {
-    report(status, &format!("discovered {}; replying DeviceInfo", requester.ip()));
+    report(
+        status,
+        &format!("discovered {}; replying DeviceInfo", requester.ip()),
+    );
     let mirror = crate::discovery::directed_broadcast(requester);
     if let Err(e) = crate::discovery::send_device_info(udp, requester, info).await {
         tracing::warn!(error = %e, "failed to send DeviceInfo reply");

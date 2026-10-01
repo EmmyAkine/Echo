@@ -6,8 +6,8 @@
 //! clean `Goodbye` is terminal; anything else triggers reconnection with
 //! exponential backoff and jitter (Milestone 7).
 
-use crate::{discovery, Connection, ConnectionState, Event, DISCOVERY_PORT, GOODBYE_REASON};
 use crate::trust::{self, GateDecision, PairingContext, PairingOutcome};
+use crate::{discovery, Connection, ConnectionState, Event, DISCOVERY_PORT, GOODBYE_REASON};
 use protocol::Packet;
 use rand::Rng;
 use rustls::pki_types::ServerName;
@@ -469,7 +469,10 @@ impl ConnectionManager {
 
         if decision != GateDecision::Trusted {
             let code = trust::pairing_code(&self.pairing.local_fp, &peer_fp);
-            if let GateDecision::KeyChange { old_fingerprint: old } = decision {
+            if let GateDecision::KeyChange {
+                old_fingerprint: old,
+            } = decision
+            {
                 let _ = event_tx.send(Event::TrustedPeerKeyChanged {
                     device_id: peer_device_id,
                     old_fingerprint: old,
@@ -592,7 +595,21 @@ impl ConnectionManager {
                 | Ok(Ok(Event::ThumbnailRequested { .. }))
                 | Ok(Ok(Event::TransferProgress { .. }))
                 | Ok(Ok(Event::TransferComplete { .. }))
-                | Ok(Ok(Event::TransferFailed { .. })) => {}
+                | Ok(Ok(Event::TransferFailed { .. }))
+                | Ok(Ok(Event::NotificationPosted { .. }))
+                | Ok(Ok(Event::NotificationDismissed { .. }))
+                | Ok(Ok(Event::SmsThreadsRequested))
+                | Ok(Ok(Event::SmsThreadListReceived { .. }))
+                | Ok(Ok(Event::SmsMessagesRequested { .. }))
+                | Ok(Ok(Event::SmsMessagesReceived { .. }))
+                | Ok(Ok(Event::SendSmsRequested { .. }))
+                | Ok(Ok(Event::SmsReceived { .. }))
+                | Ok(Ok(Event::CallLogRequested))
+                | Ok(Ok(Event::CallLogEntriesReceived { .. }))
+                | Ok(Ok(Event::CallLogEntryAdded { .. }))
+                | Ok(Ok(Event::ClipboardUpdateReceived { .. }))
+                | Ok(Ok(Event::MediaStateChanged { .. }))
+                | Ok(Ok(Event::MediaCommandReceived { .. })) => {}
                 Ok(Ok(Event::ErrorReceived { message })) => {
                     tracing::warn!(%message, "received Error event");
                 }
@@ -681,6 +698,37 @@ impl ConnectionManager {
                                 "thumbnail generation is not available on this endpoint for {path}"
                             ),
                         });
+                    }
+                    Event::SmsThreadsRequested => {
+                        let _ = conn.send(Packet::Error {
+                            message: "SMS threads are only available from the phone endpoint"
+                                .to_string(),
+                        });
+                    }
+                    Event::SmsMessagesRequested { thread_id } => {
+                        let _ = conn.send(Packet::Error {
+                            message: format!(
+                                "SMS thread {thread_id} is only available from the phone endpoint"
+                            ),
+                        });
+                    }
+                    Event::SendSmsRequested { .. } => {
+                        let _ = conn.send(Packet::Error {
+                            message: "sending SMS from the desktop endpoint is not supported"
+                                .to_string(),
+                        });
+                    }
+                    Event::CallLogRequested => {
+                        let _ = conn.send(Packet::Error {
+                            message: "call log is only available from the phone endpoint"
+                                .to_string(),
+                        });
+                    }
+                    Event::NotificationDismissed { id } => {
+                        let _ = event_tx.send(Event::NotificationDismissed { id });
+                    }
+                    Event::MediaCommandReceived { action } => {
+                        let _ = event_tx.send(Event::MediaCommandReceived { action });
                     }
                     Event::FileOfferReceived {
                         transfer_id,
@@ -785,7 +833,9 @@ impl ConnectionManager {
                             .file
                             .flush()
                             .and_then(|_| transfer.file.seek(SeekFrom::End(0)).map(|_| ()))
-                            .and_then(|_| std::fs::rename(&transfer.temp_path, &transfer.final_path));
+                            .and_then(|_| {
+                                std::fs::rename(&transfer.temp_path, &transfer.final_path)
+                            });
                         match result {
                             Ok(()) => {
                                 tracing::info!(%transfer_id, ?transfer.final_path, "incoming file complete");
@@ -821,7 +871,15 @@ impl ConnectionManager {
                     | Event::FileRejectReceived { .. }
                     | Event::FileChunkAckReceived { .. }
                     | Event::DirectoryListingReceived { .. }
-                    | Event::ThumbnailDataReceived { .. }) => {
+                    | Event::ThumbnailDataReceived { .. }
+                    | Event::NotificationPosted { .. }
+                    | Event::SmsThreadListReceived { .. }
+                    | Event::SmsMessagesReceived { .. }
+                    | Event::SmsReceived { .. }
+                    | Event::CallLogEntriesReceived { .. }
+                    | Event::CallLogEntryAdded { .. }
+                    | Event::ClipboardUpdateReceived { .. }
+                    | Event::MediaStateChanged { .. }) => {
                         let _ = event_tx.send(event);
                     }
                     Event::TransferProgress { .. }

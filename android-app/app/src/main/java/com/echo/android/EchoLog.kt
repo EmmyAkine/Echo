@@ -30,6 +30,10 @@ object EchoLog : EchoStatusListener {
         listeners.remove(l)
     }
 
+    fun report(line: String) {
+        onStatus(line)
+    }
+
     override fun onStatus(line: String) {
         synchronized(this) {
             history.addLast(line)

@@ -10,6 +10,10 @@
     <string name="grant_all_files_access">Grant All Files Access</string>
     <string name="all_files_access_granted">All files access: granted</string>
     <string name="all_files_access_missing">All files access: not granted</string>
+    <string name="grant_notification_access">Grant Notification Access</string>
+    <string name="grant_productivity_permissions">Grant SMS/Call Permissions</string>
+    <string name="productivity_permissions_granted">SMS/call permissions already granted</string>
+    <string name="notification_listener_label">Echo notification mirror</string>
     <string name="share_target_label">Echo</string>
     <string name="share_no_file">No shared file found</string>
     <string name="share_copy_failed">Echo could not stage the shared file</string>

@@ -7,9 +7,7 @@
 use std::sync::Arc;
 
 use protocol::Packet;
-use tokio::io::{
-    split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf,
-};
+use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::{broadcast, mpsc, RwLock};
 use uuid::Uuid;
 
@@ -168,6 +166,56 @@ pub enum Event {
     TransferFailed {
         transfer_id: Uuid,
         reason: String,
+    },
+    NotificationPosted {
+        id: String,
+        app_name: String,
+        title: String,
+        body: String,
+        timestamp_unix: u64,
+    },
+    NotificationDismissed {
+        id: String,
+    },
+    SmsThreadsRequested,
+    SmsThreadListReceived {
+        threads: Vec<protocol::SmsThreadSummary>,
+    },
+    SmsMessagesRequested {
+        thread_id: String,
+    },
+    SmsMessagesReceived {
+        thread_id: String,
+        messages: Vec<protocol::SmsMessage>,
+    },
+    SendSmsRequested {
+        to: String,
+        body: String,
+    },
+    SmsReceived {
+        thread_id: String,
+        message: protocol::SmsMessage,
+    },
+    CallLogRequested,
+    CallLogEntriesReceived {
+        entries: Vec<protocol::CallLogEntry>,
+    },
+    CallLogEntryAdded {
+        entry: protocol::CallLogEntry,
+    },
+    ClipboardUpdateReceived {
+        content_type: protocol::ClipboardType,
+        text: Option<String>,
+        image_jpeg: Option<Vec<u8>>,
+    },
+    MediaStateChanged {
+        app_name: String,
+        title: String,
+        artist: String,
+        is_playing: bool,
+    },
+    MediaCommandReceived {
+        action: protocol::MediaAction,
     },
 }
 
@@ -465,5 +513,57 @@ fn translate(packet: Packet, peer_device_id: Option<Uuid>) -> Option<Event> {
             path,
             max_dimension,
         }),
+        Packet::NotificationPosted {
+            id,
+            app_name,
+            title,
+            body,
+            timestamp_unix,
+        } => Some(Event::NotificationPosted {
+            id,
+            app_name,
+            title,
+            body,
+            timestamp_unix,
+        }),
+        Packet::NotificationDismissed { id } => Some(Event::NotificationDismissed { id }),
+        Packet::RequestSmsThreads => Some(Event::SmsThreadsRequested),
+        Packet::SmsThreadList { threads } => Some(Event::SmsThreadListReceived { threads }),
+        Packet::RequestSmsMessages { thread_id } => Some(Event::SmsMessagesRequested { thread_id }),
+        Packet::SmsMessages {
+            thread_id,
+            messages,
+        } => Some(Event::SmsMessagesReceived {
+            thread_id,
+            messages,
+        }),
+        Packet::SendSms { to, body } => Some(Event::SendSmsRequested { to, body }),
+        Packet::SmsReceived { thread_id, message } => {
+            Some(Event::SmsReceived { thread_id, message })
+        }
+        Packet::RequestCallLog => Some(Event::CallLogRequested),
+        Packet::CallLogEntries { entries } => Some(Event::CallLogEntriesReceived { entries }),
+        Packet::CallLogEntryAdded { entry } => Some(Event::CallLogEntryAdded { entry }),
+        Packet::ClipboardUpdate {
+            content_type,
+            text,
+            image_jpeg,
+        } => Some(Event::ClipboardUpdateReceived {
+            content_type,
+            text,
+            image_jpeg,
+        }),
+        Packet::MediaStateChanged {
+            app_name,
+            title,
+            artist,
+            is_playing,
+        } => Some(Event::MediaStateChanged {
+            app_name,
+            title,
+            artist,
+            is_playing,
+        }),
+        Packet::MediaCommand { action } => Some(Event::MediaCommandReceived { action }),
     }
 }

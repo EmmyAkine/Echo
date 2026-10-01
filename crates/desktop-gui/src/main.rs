@@ -13,7 +13,9 @@ use std::thread;
 use desktop_core::identity::{FileIdentityStore, FileKeyStore};
 use desktop_core::EchoApp;
 use eframe::egui;
-use protocol::{DirEntry, Packet, MAX_CHUNK_SIZE};
+use protocol::{
+    CallLogEntry, DirEntry, MediaAction, Packet, SmsMessage, SmsThreadSummary, MAX_CHUNK_SIZE,
+};
 use transport::keys;
 use transport::{ConnectionState, Event};
 use uuid::Uuid;
@@ -102,7 +104,31 @@ struct EchoGui {
     thumbnail_bytes: HashMap<String, Vec<u8>>,
     thumbnail_textures: HashMap<String, egui::TextureHandle>,
     requested_thumbnails: HashMap<String, bool>,
+    notifications: Vec<NotificationRow>,
+    sms_threads: Vec<SmsThreadSummary>,
+    sms_messages: Vec<SmsMessage>,
+    selected_sms_thread: Option<String>,
+    sms_to: String,
+    sms_body: String,
+    call_log: Vec<CallLogEntry>,
+    clipboard_text: String,
+    media_state: Option<MediaRow>,
     log: VecDeque<String>,
+}
+
+struct NotificationRow {
+    id: String,
+    app_name: String,
+    title: String,
+    body: String,
+    timestamp_unix: u64,
+}
+
+struct MediaRow {
+    app_name: String,
+    title: String,
+    artist: String,
+    is_playing: bool,
 }
 
 impl EchoGui {
@@ -128,6 +154,15 @@ impl EchoGui {
             thumbnail_bytes: HashMap::new(),
             thumbnail_textures: HashMap::new(),
             requested_thumbnails: HashMap::new(),
+            notifications: Vec::new(),
+            sms_threads: Vec::new(),
+            sms_messages: Vec::new(),
+            selected_sms_thread: None,
+            sms_to: String::new(),
+            sms_body: String::new(),
+            call_log: Vec::new(),
+            clipboard_text: String::new(),
+            media_state: None,
             log: VecDeque::with_capacity(MAX_LOG_ENTRIES),
         };
         gui.push_log("GUI ready; starting connection lifecycle.".to_owned());
@@ -187,7 +222,8 @@ impl EchoGui {
                 self.thumbnail_textures.clear();
             }
             Event::ThumbnailDataReceived { path, jpeg_bytes } => {
-                self.thumbnail_bytes.insert(path.clone(), jpeg_bytes.clone());
+                self.thumbnail_bytes
+                    .insert(path.clone(), jpeg_bytes.clone());
             }
             Event::FileOfferReceived {
                 transfer_id,
@@ -239,12 +275,15 @@ impl EchoGui {
                 bytes_done,
                 bytes_total,
             } => {
-                let entry = self.transfers.entry(*transfer_id).or_insert_with(|| TransferStatus {
-                    name: transfer_id.to_string(),
-                    bytes_done: 0,
-                    bytes_total: *bytes_total,
-                    state: "receiving".to_owned(),
-                });
+                let entry = self
+                    .transfers
+                    .entry(*transfer_id)
+                    .or_insert_with(|| TransferStatus {
+                        name: transfer_id.to_string(),
+                        bytes_done: 0,
+                        bytes_total: *bytes_total,
+                        state: "receiving".to_owned(),
+                    });
                 entry.bytes_done = *bytes_done;
                 entry.bytes_total = *bytes_total;
                 entry.state = "receiving".to_owned();
@@ -284,6 +323,64 @@ impl EchoGui {
                 {
                     self.push_state = None;
                 }
+            }
+            Event::NotificationPosted {
+                id,
+                app_name,
+                title,
+                body,
+                timestamp_unix,
+            } => {
+                self.notifications.retain(|row| row.id != *id);
+                self.notifications.push(NotificationRow {
+                    id: id.clone(),
+                    app_name: app_name.clone(),
+                    title: title.clone(),
+                    body: body.clone(),
+                    timestamp_unix: *timestamp_unix,
+                });
+            }
+            Event::NotificationDismissed { id } => {
+                self.notifications.retain(|row| row.id != *id);
+            }
+            Event::SmsThreadListReceived { threads } => {
+                self.sms_threads = threads.clone();
+            }
+            Event::SmsMessagesReceived {
+                thread_id,
+                messages,
+            } => {
+                self.selected_sms_thread = Some(thread_id.clone());
+                self.sms_messages = messages.clone();
+            }
+            Event::SmsReceived { thread_id, message } => {
+                if self.selected_sms_thread.as_deref() == Some(thread_id.as_str()) {
+                    self.sms_messages.push(message.clone());
+                }
+            }
+            Event::CallLogEntriesReceived { entries } => {
+                self.call_log = entries.clone();
+            }
+            Event::CallLogEntryAdded { entry } => {
+                self.call_log.insert(0, entry.clone());
+            }
+            Event::ClipboardUpdateReceived { text, .. } => {
+                if let Some(text) = text {
+                    self.clipboard_text = text.clone();
+                }
+            }
+            Event::MediaStateChanged {
+                app_name,
+                title,
+                artist,
+                is_playing,
+            } => {
+                self.media_state = Some(MediaRow {
+                    app_name: app_name.clone(),
+                    title: title.clone(),
+                    artist: artist.clone(),
+                    is_playing: *is_playing,
+                });
             }
             _ => {}
         }
@@ -336,7 +433,10 @@ impl EchoGui {
             self.push_log("File Explorer: remote path is empty.".to_owned());
             return;
         }
-        match self.core.send_packet(Packet::ListDirectory { path: path.clone() }) {
+        match self
+            .core
+            .send_packet(Packet::ListDirectory { path: path.clone() })
+        {
             Ok(()) => self.push_log(format!("File Explorer: requested {path}")),
             Err(e) => self.push_log(format!("File Explorer: list failed to send: {e}")),
         }
@@ -505,8 +605,10 @@ impl EchoGui {
         }
 
         ui.separator();
-        if is_photo_folder(self.listing_path.as_deref().unwrap_or(&self.remote_path), &self.entries)
-        {
+        if is_photo_folder(
+            self.listing_path.as_deref().unwrap_or(&self.remote_path),
+            &self.entries,
+        ) {
             self.show_thumbnail_grid(ui);
         } else {
             self.show_file_list(ui);
@@ -554,11 +656,15 @@ impl EchoGui {
             .max_height(260.0)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    for entry in entries.iter().filter(|entry| !entry.is_dir && is_image_name(&entry.name)) {
+                    for entry in entries
+                        .iter()
+                        .filter(|entry| !entry.is_dir && is_image_name(&entry.name))
+                    {
                         let full_path = join_remote_path(&self.remote_path, &entry.name);
                         self.request_thumbnail(full_path.clone());
                         ui.vertical(|ui| {
-                            if let Some(texture) = self.texture_for_thumbnail(ui.ctx(), &full_path) {
+                            if let Some(texture) = self.texture_for_thumbnail(ui.ctx(), &full_path)
+                            {
                                 ui.image((texture.id(), egui::vec2(96.0, 96.0)));
                             } else {
                                 ui.add_sized([96.0, 96.0], egui::Label::new("Loading"));
@@ -586,6 +692,157 @@ impl EchoGui {
         }
         self.thumbnail_textures.get(path)
     }
+
+    fn show_productivity(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Productivity");
+        egui::CollapsingHeader::new("Notifications")
+            .default_open(true)
+            .show(ui, |ui| {
+                if self.notifications.is_empty() {
+                    ui.label("No mirrored notifications");
+                }
+                let rows: Vec<_> = self
+                    .notifications
+                    .iter()
+                    .map(|row| {
+                        (
+                            row.id.clone(),
+                            row.app_name.clone(),
+                            row.title.clone(),
+                            row.body.clone(),
+                            row.timestamp_unix,
+                        )
+                    })
+                    .collect();
+                for (id, app_name, title, body, timestamp_unix) in rows {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.strong(format!("{app_name}: {title}"));
+                            ui.label(body);
+                            ui.small(format!("timestamp: {timestamp_unix}"));
+                        });
+                        if ui.button("Dismiss").clicked() {
+                            let _ = self
+                                .core
+                                .send_packet(Packet::NotificationDismissed { id: id.clone() });
+                            self.notifications.retain(|row| row.id != id);
+                        }
+                    });
+                }
+            });
+
+        egui::CollapsingHeader::new("SMS").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Refresh threads").clicked() {
+                    let _ = self.core.send_packet(Packet::RequestSmsThreads);
+                }
+                ui.label("To");
+                ui.text_edit_singleline(&mut self.sms_to);
+            });
+            ui.text_edit_multiline(&mut self.sms_body);
+            if ui.button("Send SMS").clicked()
+                && !self.sms_to.trim().is_empty()
+                && !self.sms_body.trim().is_empty()
+            {
+                let _ = self.core.send_packet(Packet::SendSms {
+                    to: self.sms_to.trim().to_owned(),
+                    body: self.sms_body.clone(),
+                });
+                self.sms_body.clear();
+            }
+            ui.separator();
+            let threads = self.sms_threads.clone();
+            for thread in threads {
+                if ui
+                    .selectable_label(
+                        self.selected_sms_thread.as_deref() == Some(thread.thread_id.as_str()),
+                        format!(
+                            "{}: {} ({})",
+                            thread.display_name, thread.last_body, thread.unread_count
+                        ),
+                    )
+                    .clicked()
+                {
+                    let _ = self.core.send_packet(Packet::RequestSmsMessages {
+                        thread_id: thread.thread_id.clone(),
+                    });
+                }
+            }
+            for message in &self.sms_messages {
+                ui.label(format!(
+                    "{}: {}",
+                    if message.outgoing {
+                        "me"
+                    } else {
+                        &message.address
+                    },
+                    message.body
+                ));
+            }
+        });
+
+        egui::CollapsingHeader::new("Call Log").show(ui, |ui| {
+            if ui.button("Refresh call log").clicked() {
+                let _ = self.core.send_packet(Packet::RequestCallLog);
+            }
+            for entry in &self.call_log {
+                ui.label(format!(
+                    "{}{} duration={}s timestamp={}",
+                    entry
+                        .contact_name
+                        .as_ref()
+                        .map(|name| format!("{name} ({})", entry.number))
+                        .unwrap_or_else(|| entry.number.clone()),
+                    if entry.missed { " missed" } else { "" },
+                    entry.duration_seconds,
+                    entry.timestamp_unix
+                ));
+            }
+        });
+
+        egui::CollapsingHeader::new("Clipboard").show(ui, |ui| {
+            ui.text_edit_multiline(&mut self.clipboard_text);
+            if ui.button("Send text clipboard").clicked() {
+                let _ = self.core.send_packet(Packet::ClipboardUpdate {
+                    content_type: protocol::ClipboardType::Text,
+                    text: Some(self.clipboard_text.clone()),
+                    image_jpeg: None,
+                });
+            }
+        });
+
+        egui::CollapsingHeader::new("Media").show(ui, |ui| {
+            if let Some(media) = &self.media_state {
+                ui.strong(format!("{} - {}", media.title, media.artist));
+                ui.label(format!(
+                    "{} ({})",
+                    media.app_name,
+                    if media.is_playing {
+                        "playing"
+                    } else {
+                        "paused"
+                    }
+                ));
+            } else {
+                ui.label("No media state");
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Play/Pause").clicked() {
+                    self.send_media_command(MediaAction::PlayPause);
+                }
+                if ui.button("Previous").clicked() {
+                    self.send_media_command(MediaAction::Previous);
+                }
+                if ui.button("Next").clicked() {
+                    self.send_media_command(MediaAction::Next);
+                }
+            });
+        });
+    }
+
+    fn send_media_command(&self, action: MediaAction) {
+        let _ = self.core.send_packet(Packet::MediaCommand { action });
+    }
 }
 
 impl eframe::App for EchoGui {
@@ -610,6 +867,9 @@ impl eframe::App for EchoGui {
 
             ui.separator();
             self.show_file_explorer(ui);
+
+            ui.separator();
+            self.show_productivity(ui);
 
             ui.separator();
             ui.heading("Event log");
@@ -861,6 +1121,53 @@ fn event_summary(event: &Event) -> String {
             transfer_id,
             reason,
         } => format!("transfer failed: {transfer_id} {reason}"),
+        Event::NotificationPosted {
+            app_name,
+            title,
+            body,
+            ..
+        } => format!("notification: {app_name}: {title} - {body}"),
+        Event::NotificationDismissed { id } => format!("notification dismissed: {id}"),
+        Event::SmsThreadsRequested => "SMS threads requested".to_owned(),
+        Event::SmsThreadListReceived { threads } => {
+            format!("SMS thread list: {} threads", threads.len())
+        }
+        Event::SmsMessagesRequested { thread_id } => {
+            format!("SMS messages requested: {thread_id}")
+        }
+        Event::SmsMessagesReceived {
+            thread_id,
+            messages,
+        } => format!("SMS messages: {thread_id} ({} messages)", messages.len()),
+        Event::SendSmsRequested { to, body } => {
+            format!("send SMS requested: {to} ({} bytes)", body.len())
+        }
+        Event::SmsReceived { thread_id, message } => {
+            format!("SMS received: {thread_id} {}", message.body)
+        }
+        Event::CallLogRequested => "call log requested".to_owned(),
+        Event::CallLogEntriesReceived { entries } => {
+            format!("call log entries: {}", entries.len())
+        }
+        Event::CallLogEntryAdded { entry } => {
+            format!("call log entry: {} missed={}", entry.number, entry.missed)
+        }
+        Event::ClipboardUpdateReceived {
+            content_type,
+            text,
+            image_jpeg,
+        } => format!(
+            "clipboard update: {content_type:?} text={} image_bytes={}",
+            text.as_ref().map(|s| s.len()).unwrap_or(0),
+            image_jpeg.as_ref().map(|b| b.len()).unwrap_or(0)
+        ),
+        Event::MediaStateChanged {
+            app_name,
+            title,
+            artist,
+            is_playing,
+        } => format!("media: {app_name}: {title} - {artist} playing={is_playing}"),
+        Event::MediaCommandReceived { action } => format!("media command: {action:?}"),
     }
 }
 
