@@ -20,6 +20,14 @@ use desktop_core::identity::{FileIdentityStore, FileKeyStore};
 use desktop_core::local_control::{self, ControlCommand};
 use desktop_core::EchoApp;
 
+enum ShellCommand {
+    Debug(DebugCommand),
+    ConfirmPairing,
+    RejectPairing,
+    Help,
+    Quit,
+}
+
 enum DebugCommand {
     List { path: String },
     Thumbnail { path: String, max_dimension: u32 },
@@ -61,6 +69,7 @@ async fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("--simulate-phone") => simulate_phone(&app).await,
+        Some("--shell") => run_shell(&app).await,
         Some("--list") => match args.next() {
             Some(path) => {
                 let command = DebugCommand::List { path };
@@ -111,6 +120,7 @@ async fn main() {
             println!("       desktop-cli --thumbnail <remote-path>");
             println!("       desktop-cli --push <local-file>");
             println!("       desktop-cli --send-to-phone <local-file>");
+            println!("       desktop-cli --shell");
             println!("  default: unified lifecycle mode (discover -> connect -> heartbeat)");
         }
         // Unified lifecycle mode (Milestone 6): drive the ConnectionManager
@@ -216,6 +226,199 @@ fn start_cli_owner_guard() -> Option<thread::JoinHandle<()>> {
             })
             .expect("desktop-cli owner guard thread should spawn"),
     )
+}
+
+async fn run_shell(app: &EchoApp) {
+    if desktop_owner_running() {
+        run_dispatch_shell().await;
+        return;
+    }
+
+    let Some(_guard) = start_cli_owner_guard() else {
+        return;
+    };
+    run_owner_shell(app).await;
+}
+
+async fn run_dispatch_shell() {
+    println!("Echo dev shell connected to desktop owner at {}", local_control::CONTROL_ADDR);
+    print_shell_help();
+    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    while let Ok(Some(line)) = stdin.next_line().await {
+        match parse_shell_command(&line) {
+            Ok(ShellCommand::Debug(command)) => {
+                let _ = dispatch_to_owner(&command);
+            }
+            Ok(ShellCommand::Help) => print_shell_help(),
+            Ok(ShellCommand::Quit) => break,
+            Ok(ShellCommand::ConfirmPairing | ShellCommand::RejectPairing) => {
+                println!("pair yes/no is only available when this shell owns the connection");
+            }
+            Err(e) => println!("{e}"),
+        }
+    }
+}
+
+async fn run_owner_shell(app: &EchoApp) {
+    println!("Echo dev shell owning desktop connection");
+    print_shell_help();
+
+    let mut events = app.subscribe();
+    let control = app.pairing_control();
+    let mut run_task = app.start_connection();
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    thread::Builder::new()
+        .name("echo-dev-shell-stdin".to_owned())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines() {
+                let Ok(line) = line else {
+                    return;
+                };
+                if line_tx.send(line).is_err() {
+                    return;
+                }
+            }
+        })
+        .expect("dev shell stdin thread should spawn");
+
+    let mut push_state: Option<PushState> = None;
+    loop {
+        tokio::select! {
+            _ = &mut run_task => {
+                tracing::info!("connection manager finished");
+                break;
+            }
+            line = line_rx.recv() => {
+                let Some(line) = line else {
+                    break;
+                };
+                match parse_shell_command(&line) {
+                    Ok(ShellCommand::Debug(command)) => {
+                        if let Some(state) = start_debug_command(app, &command) {
+                            push_state = Some(state);
+                            if let Some(state) = push_state.as_mut() {
+                                pump_push_window(app, state);
+                            }
+                        }
+                    }
+                    Ok(ShellCommand::ConfirmPairing) => {
+                        control.confirm_pairing("");
+                        println!("pairing confirmed");
+                    }
+                    Ok(ShellCommand::RejectPairing) => {
+                        control.reject_pairing();
+                        println!("pairing rejected");
+                    }
+                    Ok(ShellCommand::Help) => print_shell_help(),
+                    Ok(ShellCommand::Quit) => break,
+                    Err(e) => println!("{e}"),
+                }
+            }
+            res = events.recv() => match res {
+                Ok(event) => {
+                    if let Event::PairingRequired { code, peer_fingerprint } = &event {
+                        println!(
+                            "PAIRING REQUIRED code={code} fingerprint={}. Type `pair yes` or `pair no`.",
+                            keys::fingerprint_hex(peer_fingerprint)
+                        );
+                    }
+                    let mut clear_push = false;
+                    if let Some(state) = push_state.as_mut() {
+                        match &event {
+                            Event::FileAcceptReceived { transfer_id }
+                                if *transfer_id == state.transfer_id =>
+                            {
+                                state.accepted = true;
+                                pump_push_window(app, state);
+                            }
+                            Event::FileChunkAckReceived {
+                                transfer_id,
+                                sequence,
+                            } if *transfer_id == state.transfer_id => {
+                                state.acked_sequence = state.acked_sequence.max(sequence + 1);
+                                pump_push_window(app, state);
+                            }
+                            Event::FileRejectReceived {
+                                transfer_id,
+                                reason,
+                            } if *transfer_id == state.transfer_id => {
+                                tracing::warn!(%transfer_id, %reason, "shell push rejected");
+                                clear_push = true;
+                            }
+                            Event::FileCancelReceived {
+                                transfer_id,
+                                reason,
+                            } if *transfer_id == state.transfer_id => {
+                                tracing::warn!(%transfer_id, %reason, "shell push canceled");
+                                clear_push = true;
+                            }
+                            Event::TransferComplete { transfer_id }
+                                if *transfer_id == state.transfer_id =>
+                            {
+                                clear_push = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if clear_push {
+                        push_state = None;
+                    }
+                    log_event(&event);
+                }
+                Err(_) => {
+                    tracing::warn!("event stream closed");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn parse_shell_command(line: &str) -> Result<ShellCommand, String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err("empty command".to_string());
+    }
+    let (cmd, rest) = trimmed
+        .split_once(char::is_whitespace)
+        .map(|(cmd, rest)| (cmd, rest.trim()))
+        .unwrap_or((trimmed, ""));
+    match cmd {
+        "help" | "h" | "?" => Ok(ShellCommand::Help),
+        "quit" | "exit" => Ok(ShellCommand::Quit),
+        "list" | "ls" if !rest.is_empty() => Ok(ShellCommand::Debug(DebugCommand::List {
+            path: rest.to_string(),
+        })),
+        "thumbnail" | "thumb" if !rest.is_empty() => {
+            Ok(ShellCommand::Debug(DebugCommand::Thumbnail {
+                path: rest.to_string(),
+                max_dimension: 256,
+            }))
+        }
+        "push" | "send" if !rest.is_empty() => Ok(ShellCommand::Debug(DebugCommand::Push {
+            path: PathBuf::from(rest),
+        })),
+        "pair" => match rest {
+            "yes" | "y" | "confirm" => Ok(ShellCommand::ConfirmPairing),
+            "no" | "n" | "reject" => Ok(ShellCommand::RejectPairing),
+            _ => Err("usage: pair yes|no".to_string()),
+        },
+        "list" | "ls" => Err("usage: list <remote-path>".to_string()),
+        "thumbnail" | "thumb" => Err("usage: thumbnail <remote-path>".to_string()),
+        "push" | "send" => Err("usage: push <local-file>".to_string()),
+        other => Err(format!("unknown command `{other}`; type `help`")),
+    }
+}
+
+fn print_shell_help() {
+    println!("commands:");
+    println!("  list <remote-path>");
+    println!("  thumbnail <remote-path>");
+    println!("  push <local-file>");
+    println!("  pair yes|no");
+    println!("  help");
+    println!("  quit");
 }
 
 /// Print a clear terminal banner that a decision is required, and that the
