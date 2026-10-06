@@ -867,6 +867,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "desktop-daemon"
+version = "0.1.0"
+dependencies = [
+ "desktop-core",
+ "protocol",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "transport",
+ "uuid",
+]
+
+[[package]]
 name = "desktop-gui"
 version = "0.1.0"
 dependencies = [

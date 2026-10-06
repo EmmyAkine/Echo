@@ -1,0 +1,13 @@
+[package]
+name = "desktop-daemon"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+desktop-core = { path = "../desktop-core" }
+protocol = { path = "../protocol" }
+transport = { path = "../transport" }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }

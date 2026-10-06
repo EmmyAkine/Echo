@@ -6,8 +6,8 @@
 //! forwarded event so the window updates without waiting for mouse input.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc, Mutex,
@@ -208,6 +208,9 @@ impl EchoGui {
                 }
                 ControlCommand::Status => {
                     self.push_log("Local control: status".to_owned());
+                }
+                ControlCommand::PairConfirm | ControlCommand::PairReject => {
+                    self.push_log("Local control: pairing command".to_owned());
                 }
                 ControlCommand::List { path } => {
                     self.remote_path = path;
@@ -465,12 +468,12 @@ impl EchoGui {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui.button("Confirm").clicked() {
-                        self.core.confirm_pairing();
+                        let _ = local_control::send_command(&ControlCommand::PairConfirm);
                         self.pending_pairing = None;
                         self.push_log("Pairing confirmed from GUI.".to_owned());
                     }
                     if ui.button("Reject").clicked() {
-                        self.core.reject_pairing();
+                        let _ = local_control::send_command(&ControlCommand::PairReject);
                         self.pending_pairing = None;
                         self.push_log("Pairing rejected from GUI.".to_owned());
                     }
@@ -981,12 +984,12 @@ impl eframe::App for EchoGui {
 }
 
 fn spawn_runtime_bridge(
-    core: Arc<EchoApp>,
+    _core: Arc<EchoApp>,
     gui_events: mpsc::Sender<Event>,
-    gui_commands: mpsc::Sender<ControlCommand>,
+    _gui_commands: mpsc::Sender<ControlCommand>,
     repaint: egui::Context,
     remote_owner: Arc<AtomicBool>,
-    control_status: Arc<Mutex<ConnectionState>>,
+    _control_status: Arc<Mutex<ConnectionState>>,
 ) {
     thread::Builder::new()
         .name("echo-gui-tokio".to_owned())
@@ -1000,101 +1003,66 @@ fn spawn_runtime_bridge(
             };
 
             runtime.block_on(async move {
-                if start_local_control_server(gui_commands, repaint.clone(), control_status)
-                    .is_err()
-                {
-                    remote_owner.store(true, Ordering::Relaxed);
-                    let _ = gui_events.send(Event::ErrorReceived {
-                        message: format!(
-                            "desktop owner already running on {}; using it through local control",
-                            local_control::CONTROL_ADDR
-                        ),
-                    });
-                    repaint.request_repaint();
-                    return;
-                }
-
-                let mut events = core.subscribe();
-                let mut run_task = core.start_connection();
+                ensure_daemon_running();
+                remote_owner.store(true, Ordering::Relaxed);
+                let _ = gui_events.send(Event::ErrorReceived {
+                    message: format!(
+                        "using desktop daemon through local control at {}",
+                        local_control::CONTROL_ADDR
+                    ),
+                });
+                repaint.request_repaint();
 
                 loop {
-                    tokio::select! {
-                        _ = &mut run_task => {
-                            tracing::warn!("desktop-gui connection manager finished");
-                            break;
-                        }
-                        event = events.recv() => match event {
-                            Ok(event) => {
-                                if gui_events.send(event).is_err() {
-                                    break;
-                                }
-                                repaint.request_repaint();
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                                tracing::warn!(skipped, "desktop-gui event bridge lagged");
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
             });
         })
         .expect("desktop-gui tokio runtime thread should spawn");
 }
 
-fn start_local_control_server(
-    gui_commands: mpsc::Sender<ControlCommand>,
-    repaint: egui::Context,
-    control_status: Arc<Mutex<ConnectionState>>,
-) -> std::io::Result<()> {
-    let listener = std::net::TcpListener::bind(local_control::CONTROL_ADDR)?;
-    if let Err(e) = local_control::register_owner("desktop-gui") {
-        tracing::warn!(error = %e, "failed to write desktop owner registry");
+fn ensure_daemon_running() {
+    if local_control::active_owner_record()
+        .as_ref()
+        .is_some_and(|owner| owner.kind == "desktop-daemon")
+    {
+        return;
     }
-    thread::Builder::new()
-        .name("echo-gui-control".to_owned())
-        .spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else {
-                    continue;
-                };
-                handle_control_stream(stream, &gui_commands, &control_status);
-                repaint.request_repaint();
-            }
-        })
-        .expect("desktop-gui control thread should spawn");
-    Ok(())
+    if let Err(e) = spawn_daemon() {
+        tracing::warn!(error = %e, "failed to start desktop daemon");
+        return;
+    }
+    for _ in 0..300 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if local_control::active_owner_record()
+            .as_ref()
+            .is_some_and(|owner| owner.kind == "desktop-daemon")
+        {
+            return;
+        }
+    }
+    tracing::warn!("desktop daemon did not become ready");
 }
 
-fn handle_control_stream(
-    mut stream: std::net::TcpStream,
-    gui_commands: &mpsc::Sender<ControlCommand>,
-    control_status: &Arc<Mutex<ConnectionState>>,
-) {
-    let mut line = String::new();
-    let read =
-        BufReader::new(stream.try_clone().expect("control stream clone")).read_line(&mut line);
-    let response = match read {
-        Ok(0) => local_control::response_err("empty command"),
-        Ok(_) => match ControlCommand::parse(&line) {
-            Ok(ControlCommand::Ping) => local_control::response_ok("gui owner"),
-            Ok(ControlCommand::Status) => {
-                let state = control_status
-                    .lock()
-                    .map(|state| connection_state_text(&state))
-                    .unwrap_or_else(|_| "unknown".to_owned());
-                local_control::response_ok(&format!("owner=desktop-gui state={state}"))
-            }
-            Ok(command) => match gui_commands.send(command) {
-                Ok(()) => local_control::response_ok("queued"),
-                Err(_) => local_control::response_err("GUI command queue closed"),
-            },
-            Err(e) => local_control::response_err(&e),
-        },
-        Err(e) => local_control::response_err(&format!("read failed: {e}")),
-    };
-    let _ = stream.write_all(response.as_bytes());
-    let _ = stream.flush();
+fn spawn_daemon() -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let daemon_exe = exe.with_file_name(format!("desktop-daemon{}", std::env::consts::EXE_SUFFIX));
+    if daemon_exe.exists() {
+        Command::new(daemon_exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        return Ok(());
+    }
+
+    Command::new("cargo")
+        .args(["run", "-p", "desktop-daemon"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
 }
 
 fn status_style(state: &ConnectionState) -> (&'static str, egui::Color32) {
@@ -1107,17 +1075,6 @@ fn status_style(state: &ConnectionState) -> (&'static str, egui::Color32) {
         ConnectionState::Disconnected(_) => {
             ("Disconnected", egui::Color32::from_rgb(255, 110, 110))
         }
-    }
-}
-
-fn connection_state_text(state: &ConnectionState) -> String {
-    match state {
-        ConnectionState::Idle => "idle".to_owned(),
-        ConnectionState::Discovering => "discovering".to_owned(),
-        ConnectionState::Connecting => "connecting".to_owned(),
-        ConnectionState::Connected => "connected".to_owned(),
-        ConnectionState::Reconnecting => "reconnecting".to_owned(),
-        ConnectionState::Disconnected(reason) => format!("disconnected:{reason}"),
     }
 }
 

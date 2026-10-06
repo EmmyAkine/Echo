@@ -4,6 +4,7 @@ members = [
     "crates/protocol",
     "crates/transport",
     "crates/desktop-core",
+    "crates/desktop-daemon",
     "crates/desktop-cli",
     "crates/desktop-gui",
     "crates/android",

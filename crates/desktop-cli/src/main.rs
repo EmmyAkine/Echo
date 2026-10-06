@@ -8,6 +8,7 @@
 use protocol::{Packet, MAX_CHUNK_SIZE};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -104,52 +105,58 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let shell_logs = init_tracing(args.first().map(String::as_str) == Some("--shell"));
 
-    let mut pre_args = args.iter();
-    match pre_args.next().map(String::as_str) {
+    let mut client_args = args.iter();
+    match client_args.next().map(String::as_str) {
         Some("--status") => {
+            ensure_daemon_running();
             if !dispatch_control_to_owner(ControlCommand::Status) {
                 println!(
-                    "owner missing: no desktop core is listening on {}",
+                    "daemon missing: no desktop core is listening on {}",
                     local_control::CONTROL_ADDR
                 );
             }
             return;
         }
         Some("--list") => {
-            if let Some(path) = pre_args.next() {
+            if let Some(path) = client_args.next() {
+                ensure_daemon_running();
                 let command = DebugCommand::List { path: path.clone() };
-                if dispatch_to_owner(&command) {
-                    return;
-                }
+                let _ = dispatch_to_owner(&command);
+                return;
             }
         }
         Some("--thumbnail") => {
-            if let Some(path) = pre_args.next() {
+            if let Some(path) = client_args.next() {
+                ensure_daemon_running();
                 let command = DebugCommand::Thumbnail {
                     path: path.clone(),
                     max_dimension: 256,
                 };
-                if dispatch_to_owner(&command) {
-                    return;
-                }
+                let _ = dispatch_to_owner(&command);
+                return;
             }
         }
         Some("--push") | Some("--send-to-phone") => {
-            if let Some(path) = pre_args.next() {
+            if let Some(path) = client_args.next() {
+                ensure_daemon_running();
                 let command = DebugCommand::Push {
                     path: PathBuf::from(path),
                 };
-                if dispatch_to_owner(&command) {
-                    return;
-                }
-            }
-        }
-        Some("--simulate-phone") | Some("--shell") | Some("--help") | Some("-h") => {}
-        Some(_) => {}
-        None => {
-            if dispatch_control_to_owner(ControlCommand::Status) {
+                let _ = dispatch_to_owner(&command);
                 return;
             }
+        }
+        Some("--shell") => {
+            ensure_daemon_running();
+            run_dispatch_shell(shell_logs.expect("shell logs initialized")).await;
+            return;
+        }
+        Some("--simulate-phone") | Some("--help") | Some("-h") => {}
+        Some(_) => {}
+        None => {
+            ensure_daemon_running();
+            let _ = dispatch_control_to_owner(ControlCommand::Status);
+            return;
         }
     }
 
@@ -170,7 +177,7 @@ async fn main() {
     let mut args = args.into_iter();
     match args.next().as_deref() {
         Some("--simulate-phone") => simulate_phone(&app).await,
-        Some("--shell") => run_shell(&app, shell_logs.expect("shell logs initialized")).await,
+        Some("--shell") => unreachable!("--shell is handled as a daemon client"),
         Some("--status") => {
             unreachable!("--status is handled before EchoApp startup")
         }
@@ -248,6 +255,50 @@ async fn main() {
             run_manager(&app, None, Some(owner_rx)).await
         }
     }
+}
+
+fn ensure_daemon_running() {
+    if local_control::active_owner_record()
+        .as_ref()
+        .is_some_and(|owner| owner.kind == "desktop-daemon")
+    {
+        return;
+    }
+    if let Err(e) = spawn_daemon() {
+        eprintln!("failed to start desktop daemon: {e}");
+        return;
+    }
+    for _ in 0..300 {
+        std::thread::sleep(Duration::from_millis(100));
+        if local_control::active_owner_record()
+            .as_ref()
+            .is_some_and(|owner| owner.kind == "desktop-daemon")
+        {
+            return;
+        }
+    }
+    eprintln!("desktop daemon did not become ready");
+}
+
+fn spawn_daemon() -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let daemon_exe = exe.with_file_name(format!("desktop-daemon{}", std::env::consts::EXE_SUFFIX));
+    if daemon_exe.exists() {
+        Command::new(daemon_exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        return Ok(());
+    }
+
+    Command::new("cargo")
+        .args(["run", "-p", "desktop-daemon"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
 }
 
 fn init_tracing(shell_mode: bool) -> Option<ShellLogBuffer> {
@@ -397,27 +448,6 @@ fn start_cli_owner_guard(
     )
 }
 
-async fn run_shell(app: &EchoApp, logs: ShellLogBuffer) {
-    if desktop_owner_running() {
-        let Some(initial_command) = run_dispatch_shell(logs.clone()).await else {
-            return;
-        };
-        println!("desktop owner disappeared; this shell is taking ownership");
-        let (owner_tx, owner_rx) = tokio::sync::mpsc::unbounded_channel();
-        let Some(_guard) = start_cli_owner_guard(owner_tx) else {
-            return;
-        };
-        run_owner_shell(app, logs, owner_rx, Some(initial_command)).await;
-        return;
-    }
-
-    let (owner_tx, owner_rx) = tokio::sync::mpsc::unbounded_channel();
-    let Some(_guard) = start_cli_owner_guard(owner_tx) else {
-        return;
-    };
-    run_owner_shell(app, logs, owner_rx, None).await;
-}
-
 async fn run_dispatch_shell(logs: ShellLogBuffer) -> Option<DebugCommand> {
     println!(
         "Echo dev shell connected to desktop owner at {}",
@@ -444,196 +474,17 @@ async fn run_dispatch_shell(logs: ShellLogBuffer) -> Option<DebugCommand> {
             }
             Ok(ShellCommand::Help) => print_shell_help(),
             Ok(ShellCommand::Quit) => break,
-            Ok(ShellCommand::ConfirmPairing | ShellCommand::RejectPairing) => {
-                println!("pair yes/no is only available when this shell owns the connection");
+            Ok(ShellCommand::ConfirmPairing) => {
+                let _ = dispatch_control_to_owner(ControlCommand::PairConfirm);
+            }
+            Ok(ShellCommand::RejectPairing) => {
+                let _ = dispatch_control_to_owner(ControlCommand::PairReject);
             }
             Err(e) => println!("{e}"),
         }
         print_shell_prompt();
     }
     None
-}
-
-async fn run_owner_shell(
-    app: &EchoApp,
-    logs: ShellLogBuffer,
-    mut owner_rx: tokio::sync::mpsc::UnboundedReceiver<OwnerCommand>,
-    initial_command: Option<DebugCommand>,
-) {
-    println!("Echo dev shell owning desktop connection");
-    print_shell_help();
-    print_shell_prompt();
-
-    let mut events = app.subscribe();
-    let control = app.pairing_control();
-    let mut run_task = app.start_connection();
-    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    thread::Builder::new()
-        .name("echo-dev-shell-stdin".to_owned())
-        .spawn(move || {
-            let stdin = std::io::stdin();
-            for line in stdin.lock().lines() {
-                let Ok(line) = line else {
-                    return;
-                };
-                if line_tx.send(line).is_err() {
-                    return;
-                }
-            }
-        })
-        .expect("dev shell stdin thread should spawn");
-
-    let mut push_state: Option<PushState> = None;
-    let mut pending_initial_command = initial_command;
-    let mut current_status = transport::ConnectionState::Idle;
-    loop {
-        tokio::select! {
-            _ = &mut run_task => {
-                tracing::info!("connection manager finished");
-                break;
-            }
-            line = line_rx.recv() => {
-                let Some(line) = line else {
-                    break;
-                };
-                logs.drain_to_stdout();
-                match parse_shell_command(&line) {
-                    Ok(ShellCommand::Debug(command)) => {
-                        if let Some(state) = start_debug_command(app, &command, CommandOutput::Shell) {
-                            push_state = Some(state);
-                            if let Some(state) = push_state.as_mut() {
-                                pump_push_window(app, state, CommandOutput::Shell);
-                            }
-                        }
-                    }
-                    Ok(ShellCommand::Status) => {
-                        println!(
-                            "mode=owner owner=desktop-cli state={}",
-                            connection_state_text(&current_status)
-                        );
-                    }
-                    Ok(ShellCommand::ConfirmPairing) => {
-                        control.confirm_pairing("");
-                        println!("pairing confirmed");
-                    }
-                    Ok(ShellCommand::RejectPairing) => {
-                        control.reject_pairing();
-                        println!("pairing rejected");
-                    }
-                    Ok(ShellCommand::Help) => print_shell_help(),
-                    Ok(ShellCommand::Quit) => break,
-                    Err(e) => println!("{e}"),
-                }
-                print_shell_prompt();
-            }
-            owner_command = owner_rx.recv() => {
-                let Some(owner_command) = owner_command else {
-                    continue;
-                };
-                run_owner_command(
-                    app,
-                    owner_command.command,
-                    &mut push_state,
-                    CommandOutput::Quiet,
-                    owner_command.response,
-                    &current_status,
-                );
-            }
-            res = events.recv() => match res {
-                Ok(event) => {
-                    if let Event::StateChanged { to, .. } = &event {
-                        current_status = to.clone();
-                    } else if let Event::Disconnected { reason } = &event {
-                        current_status = transport::ConnectionState::Disconnected(reason.clone());
-                    }
-                    if let Event::StateChanged { to: transport::ConnectionState::Connected, .. } = &event {
-                        if let Some(command) = pending_initial_command.take() {
-                            if let Some(state) = start_debug_command(app, &command, CommandOutput::Shell) {
-                                push_state = Some(state);
-                                if let Some(state) = push_state.as_mut() {
-                                    pump_push_window(app, state, CommandOutput::Shell);
-                                }
-                            }
-                            print_shell_prompt();
-                        }
-                    }
-                    if let Event::PairingRequired { code, peer_fingerprint } = &event {
-                        print_shell_async_message(format!(
-                            "PAIRING REQUIRED code={code} fingerprint={}. Type `pair yes` or `pair no`.",
-                            keys::fingerprint_hex(peer_fingerprint)
-                        ));
-                    }
-                    let mut clear_push = false;
-                    if let Some(state) = push_state.as_mut() {
-                        match &event {
-                            Event::FileAcceptReceived { transfer_id }
-                                if *transfer_id == state.transfer_id =>
-                            {
-                                state.accepted = true;
-                                print_shell_async_message(format!(
-                                    "push accepted: {}",
-                                    state.display_path
-                                ));
-                                pump_push_window(app, state, CommandOutput::Shell);
-                            }
-                            Event::FileChunkAckReceived {
-                                transfer_id,
-                                sequence,
-                            } if *transfer_id == state.transfer_id => {
-                                state.acked_sequence = state.acked_sequence.max(sequence + 1);
-                                pump_push_window(app, state, CommandOutput::Shell);
-                            }
-                            Event::FileRejectReceived {
-                                transfer_id,
-                                reason,
-                            } if *transfer_id == state.transfer_id => {
-                                tracing::warn!(%transfer_id, %reason, "shell push rejected");
-                                print_shell_async_message(format!("push rejected: {reason}"));
-                                respond_to_owner(state, local_control::response_err(&format!("push rejected: {reason}")));
-                                clear_push = true;
-                            }
-                            Event::FileCancelReceived {
-                                transfer_id,
-                                reason,
-                            } if *transfer_id == state.transfer_id => {
-                                tracing::warn!(%transfer_id, %reason, "shell push canceled");
-                                print_shell_async_message(format!("push canceled: {reason}"));
-                                respond_to_owner(state, local_control::response_err(&format!("push canceled: {reason}")));
-                                clear_push = true;
-                            }
-                            Event::TransferComplete { transfer_id }
-                                if *transfer_id == state.transfer_id =>
-                            {
-                                print_shell_async_message(format!(
-                                    "push complete: {}",
-                                    state.display_path
-                                ));
-                                respond_to_owner(state, local_control::response_ok("push complete"));
-                                clear_push = true;
-                            }
-                            Event::TransferFailed {
-                                transfer_id,
-                                reason,
-                            } if *transfer_id == state.transfer_id => {
-                                print_shell_async_message(format!("push failed: {reason}"));
-                                respond_to_owner(state, local_control::response_err(&format!("push failed: {reason}")));
-                                clear_push = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                    if clear_push {
-                        push_state = None;
-                    }
-                    log_event(&event);
-                }
-                Err(_) => {
-                    tracing::warn!("event stream closed");
-                    break;
-                }
-            }
-        }
-    }
 }
 
 fn parse_shell_command(line: &str) -> Result<ShellCommand, String> {
@@ -689,12 +540,6 @@ fn print_shell_prompt() {
     let _ = std::io::stdout().flush();
 }
 
-fn print_shell_async_message(message: impl AsRef<str>) {
-    println!();
-    println!("{}", message.as_ref());
-    print_shell_prompt();
-}
-
 /// Print a clear terminal banner that a decision is required, and that the
 /// transport/trust layer is verified. Used for every interactive security
 /// prompt on the desktop so the user never sees a silent stdin block.
@@ -712,15 +557,12 @@ fn print_security_prompt(title: &str, detail: &str) {
 
 #[derive(Clone, Copy)]
 enum CommandOutput {
-    Shell,
     Quiet,
 }
 
 impl CommandOutput {
-    fn print(self, message: impl AsRef<str>) {
-        if matches!(self, CommandOutput::Shell) {
-            println!("{}", message.as_ref());
-        }
+    fn print(self, _message: impl AsRef<str>) {
+        let _ = self;
     }
 }
 
@@ -838,6 +680,14 @@ fn run_owner_command(
                     let _ = response.send(local_control::response_err("push failed to start"));
                 }
             }
+        }
+        ControlCommand::PairConfirm => {
+            app.confirm_pairing();
+            let _ = response.send(local_control::response_ok("pairing confirmed"));
+        }
+        ControlCommand::PairReject => {
+            app.reject_pairing();
+            let _ = response.send(local_control::response_ok("pairing rejected"));
         }
     }
 }

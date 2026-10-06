@@ -20,6 +20,8 @@ pub enum ControlCommand {
     List { path: String },
     Thumbnail { path: String, max_dimension: u32 },
     Push { path: PathBuf },
+    PairConfirm,
+    PairReject,
 }
 
 impl ControlCommand {
@@ -35,6 +37,8 @@ impl ControlCommand {
             ControlCommand::Push { path } => {
                 format!("PUSH\t{}\n", escape(&path.to_string_lossy()))
             }
+            ControlCommand::PairConfirm => "PAIR_CONFIRM\n".to_string(),
+            ControlCommand::PairReject => "PAIR_REJECT\n".to_string(),
         }
     }
 
@@ -61,6 +65,8 @@ impl ControlCommand {
             Some("PUSH") => Ok(ControlCommand::Push {
                 path: PathBuf::from(unescape(parts.next().ok_or("PUSH missing path")?)?),
             }),
+            Some("PAIR_CONFIRM") => Ok(ControlCommand::PairConfirm),
+            Some("PAIR_REJECT") => Ok(ControlCommand::PairReject),
             Some(other) => Err(format!("unknown command {other}")),
             None => Err("empty command".to_string()),
         }
@@ -104,7 +110,12 @@ pub fn register_owner(kind: &str) -> std::io::Result<()> {
     };
     std::fs::write(
         owner_record_path(),
-        format!("{}\t{}\t{}\n", record.pid, escape(&record.kind), escape(&record.addr)),
+        format!(
+            "{}\t{}\t{}\n",
+            record.pid,
+            escape(&record.kind),
+            escape(&record.addr)
+        ),
     )
 }
 
