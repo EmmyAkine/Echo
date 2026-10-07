@@ -198,7 +198,9 @@ async fn run_daemon(
                 let Some(command) = command else {
                     continue;
                 };
-                handle_daemon_command(app, command, &mut push_state, &current_status);
+                if handle_daemon_command(app, command, &mut push_state, &current_status) {
+                    break;
+                }
             }
             event = events.recv() => match event {
                 Ok(event) => {
@@ -239,7 +241,7 @@ fn handle_daemon_command(
     command: DaemonCommand,
     push_state: &mut Option<PushState>,
     current_status: &transport::ConnectionState,
-) {
+) -> bool {
     match command.command {
         ControlCommand::Ping => {
             let _ = command
@@ -289,6 +291,12 @@ fn handle_daemon_command(
             };
             let _ = command.response.send(response);
         }
+        ControlCommand::Shutdown => {
+            let _ = command
+                .response
+                .send(local_control::response_ok("desktop daemon shutting down"));
+            return true;
+        }
         ControlCommand::PairConfirm => {
             app.confirm_pairing();
             let _ = command
@@ -302,6 +310,7 @@ fn handle_daemon_command(
                 .send(local_control::response_ok("pairing rejected"));
         }
     }
+    false
 }
 
 fn start_push(app: &EchoApp, path: &Path, response: std_mpsc::Sender<String>) -> Option<PushState> {

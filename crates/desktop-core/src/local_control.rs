@@ -25,6 +25,7 @@ pub enum ControlCommand {
     Thumbnail { path: String, max_dimension: u32 },
     Push { path: PathBuf },
     SendPacket { packet: Packet },
+    Shutdown,
     PairConfirm,
     PairReject,
 }
@@ -47,6 +48,7 @@ impl ControlCommand {
                 Ok(bytes) => format!("PACKET\t{}\n", bytes_to_hex(&bytes)),
                 Err(e) => response_err(&format!("packet serialization failed: {e}")),
             },
+            ControlCommand::Shutdown => "SHUTDOWN\n".to_string(),
             ControlCommand::PairConfirm => "PAIR_CONFIRM\n".to_string(),
             ControlCommand::PairReject => "PAIR_REJECT\n".to_string(),
         }
@@ -82,6 +84,7 @@ impl ControlCommand {
                     .map_err(|e| format!("bad packet payload: {e}"))?;
                 Ok(ControlCommand::SendPacket { packet })
             }
+            Some("SHUTDOWN") => Ok(ControlCommand::Shutdown),
             Some("PAIR_CONFIRM") => Ok(ControlCommand::PairConfirm),
             Some("PAIR_REJECT") => Ok(ControlCommand::PairReject),
             Some(other) => Err(format!("unknown command {other}")),

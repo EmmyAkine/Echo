@@ -243,6 +243,9 @@ impl EchoGui {
                 ControlCommand::SendPacket { packet } => {
                     self.send_packet_command(packet, "Local control packet");
                 }
+                ControlCommand::Shutdown => {
+                    self.push_log("Local control: shutdown".to_owned());
+                }
             }
         }
     }

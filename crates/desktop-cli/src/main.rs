@@ -27,6 +27,7 @@ enum ShellCommand {
     ConfirmPairing,
     RejectPairing,
     Status,
+    RestartDaemon,
     Help,
     Quit,
 }
@@ -115,6 +116,10 @@ async fn main() {
                     local_control::CONTROL_ADDR
                 );
             }
+            return;
+        }
+        Some("--restart-daemon") => {
+            restart_daemon();
             return;
         }
         Some("--list") => {
@@ -231,6 +236,7 @@ async fn main() {
         Some("--help") | Some("-h") => {
             println!("usage: desktop-cli [--simulate-phone]");
             println!("       desktop-cli --status");
+            println!("       desktop-cli --restart-daemon");
             println!("       desktop-cli --list <remote-path>");
             println!("       desktop-cli --thumbnail <remote-path>");
             println!("       desktop-cli --push <local-file>");
@@ -373,6 +379,37 @@ fn dispatch_control_to_owner(command: ControlCommand) -> bool {
     }
 }
 
+fn restart_daemon() {
+    match local_control::send_command(&ControlCommand::Shutdown) {
+        Ok(response) if response.starts_with("OK") => {
+            println!("{}", format_owner_response(&response));
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        Ok(response) => {
+            println!("{}", format_owner_response(&response));
+            println!("restart aborted: active owner does not support daemon shutdown");
+            return;
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            println!("no active daemon; starting one");
+        }
+        Err(e) => {
+            println!("restart aborted: failed to contact active owner: {e}");
+            return;
+        }
+    }
+
+    ensure_daemon_running();
+    let _ = dispatch_control_to_owner(ControlCommand::Status);
+}
+
 fn format_owner_response(response: &str) -> String {
     if let Some(message) = response.strip_prefix("OK\t") {
         format!("owner ok: {message}")
@@ -478,6 +515,9 @@ async fn run_dispatch_shell(logs: ShellLogBuffer) -> Option<DebugCommand> {
                     );
                 }
             }
+            Ok(ShellCommand::RestartDaemon) => {
+                restart_daemon();
+            }
             Ok(ShellCommand::Help) => print_shell_help(),
             Ok(ShellCommand::Quit) => break,
             Ok(ShellCommand::ConfirmPairing) => {
@@ -518,6 +558,7 @@ fn parse_shell_command(line: &str) -> Result<ShellCommand, String> {
             path: PathBuf::from(rest),
         })),
         "status" | "st" => Ok(ShellCommand::Status),
+        "restart" | "restart-daemon" => Ok(ShellCommand::RestartDaemon),
         "pair" => match rest {
             "yes" | "y" | "confirm" => Ok(ShellCommand::ConfirmPairing),
             "no" | "n" | "reject" => Ok(ShellCommand::RejectPairing),
@@ -536,6 +577,7 @@ fn print_shell_help() {
     println!("  thumbnail <remote-path>");
     println!("  push <local-file>");
     println!("  status");
+    println!("  restart");
     println!("  pair yes|no");
     println!("  help");
     println!("  quit");
@@ -699,6 +741,11 @@ fn run_owner_command(
                 Err(e) => local_control::response_err(&format!("packet failed to send: {e}")),
             };
             let _ = response.send(message);
+        }
+        ControlCommand::Shutdown => {
+            let _ = response.send(local_control::response_err(
+                "desktop-cli owner cannot be restarted remotely",
+            ));
         }
         ControlCommand::PairConfirm => {
             app.confirm_pairing();
