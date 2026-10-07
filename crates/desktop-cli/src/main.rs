@@ -339,9 +339,15 @@ fn dispatch_to_owner(command: &DebugCommand) -> bool {
 }
 
 fn dispatch_control_to_owner(command: ControlCommand) -> bool {
+    let is_status = matches!(command, ControlCommand::Status);
     match local_control::send_command(&command) {
         Ok(response) if response.starts_with("OK") => {
             println!("{}", format_owner_response(&response));
+            if is_status && !response.contains("control=") {
+                println!(
+                    "owner warning: active owner is from an older build; restart desktop-daemon"
+                );
+            }
             tracing::info!(%response, "dispatched command to desktop owner");
             true
         }
@@ -646,7 +652,8 @@ fn run_owner_command(
         }
         ControlCommand::Status => {
             let _ = response.send(local_control::response_ok(&format!(
-                "owner=desktop-cli state={}",
+                "owner=desktop-cli control={} state={}",
+                local_control::CONTROL_PROTOCOL_VERSION,
                 connection_state_text(current_status)
             )));
         }

@@ -248,7 +248,8 @@ fn handle_daemon_command(
         }
         ControlCommand::Status => {
             let _ = command.response.send(local_control::response_ok(&format!(
-                "owner=desktop-daemon state={}",
+                "owner=desktop-daemon control={} state={}",
+                local_control::CONTROL_PROTOCOL_VERSION,
                 connection_state_text(current_status)
             )));
         }

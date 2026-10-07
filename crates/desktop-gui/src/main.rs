@@ -1053,6 +1053,19 @@ fn spawn_runtime_bridge(
                     "Using desktop daemon through local control at {}.",
                     local_control::CONTROL_ADDR
                 ));
+                match local_control::send_command(&ControlCommand::Status) {
+                    Ok(response) => {
+                        let _ = gui_logs.send(format!("Desktop daemon status: {response}"));
+                        if !response.contains("control=") {
+                            let _ = gui_logs.send(
+                                "Desktop daemon is from an older build; restart it.".to_owned(),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        let _ = gui_logs.send(format!("Desktop daemon status failed: {e}"));
+                    }
+                }
                 repaint.request_repaint();
 
                 loop {

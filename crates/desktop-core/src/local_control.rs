@@ -6,6 +6,7 @@ use std::time::Duration;
 use protocol::Packet;
 
 pub const CONTROL_ADDR: &str = "127.0.0.1:7430";
+pub const CONTROL_PROTOCOL_VERSION: u32 = 2;
 const OWNER_FILE: &str = "echo-desktop-owner.tsv";
 
 #[derive(Debug, Clone)]
