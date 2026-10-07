@@ -116,6 +116,30 @@ pub fn decode_event_line(line: &str) -> Option<String> {
     decode_prefixed_payload(line, "EVENT\t")
 }
 
+pub fn response_event_fields(kind: &str, fields: &[String]) -> String {
+    let mut line = String::from("EVENT");
+    line.push('\t');
+    line.push_str(&escape(kind));
+    for field in fields {
+        line.push('\t');
+        line.push_str(&escape(field));
+    }
+    line.push('\n');
+    line
+}
+
+pub fn decode_event_fields(line: &str) -> Option<(String, Vec<String>)> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let rest = line.strip_prefix("EVENT\t")?;
+    let mut parts = rest.split('\t');
+    let kind = unescape(parts.next()?).ok()?;
+    let mut fields = Vec::new();
+    for part in parts {
+        fields.push(unescape(part).ok()?);
+    }
+    Some((kind, fields))
+}
+
 pub fn decode_response_message(line: &str) -> Option<String> {
     decode_prefixed_payload(line, "OK\t").or_else(|| decode_prefixed_payload(line, "ERR\t"))
 }
@@ -189,7 +213,40 @@ pub fn response_err(message: &str) -> String {
 }
 
 pub fn response_event(message: &str) -> String {
-    format!("EVENT\t{}\n", escape(message))
+    response_event_fields("LOG", &[message.to_owned()])
+}
+
+pub fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    let bytes = hex.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return Err("hex string has odd length".to_owned());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let high = hex_value(pair[0])?;
+        let low = hex_value(pair[1])?;
+        out.push((high << 4) | low);
+    }
+    Ok(out)
+}
+
+fn hex_value(byte: u8) -> Result<u8, String> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(format!("bad hex byte {byte}")),
+    }
 }
 
 fn decode_prefixed_payload(line: &str, prefix: &str) -> Option<String> {

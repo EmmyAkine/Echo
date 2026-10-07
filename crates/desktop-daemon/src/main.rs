@@ -11,7 +11,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::thread;
-use transport::Event;
+use transport::{keys, Event};
 use uuid::Uuid;
 
 struct DaemonCommand {
@@ -167,9 +167,9 @@ fn handle_subscription(mut stream: std::net::TcpStream, subscribers: Subscribers
 
     let _ = stream.write_all(local_control::response_ok("subscribed").as_bytes());
     let _ = stream.flush();
-    while let Ok(message) = event_rx.recv() {
+    while let Ok(line) = event_rx.recv() {
         if stream
-            .write_all(local_control::response_event(&message).as_bytes())
+            .write_all(line.as_bytes())
             .and_then(|_| stream.flush())
             .is_err()
         {
@@ -221,11 +221,16 @@ async fn run_daemon(
 }
 
 fn broadcast_event(subscribers: &Subscribers, event: &Event) {
-    let Some(message) = daemon_event_summary(event) else {
+    let lines = daemon_event_lines(event);
+    if lines.is_empty() {
         return;
-    };
+    }
     if let Ok(mut subscribers) = subscribers.lock() {
-        subscribers.retain(|subscriber| subscriber.send(message.clone()).is_ok());
+        subscribers.retain(|subscriber| {
+            lines
+                .iter()
+                .all(|line| subscriber.send(line.clone()).is_ok())
+        });
     }
 }
 
@@ -451,6 +456,58 @@ fn connection_state_text(state: &transport::ConnectionState) -> String {
         transport::ConnectionState::Connected => "connected".to_owned(),
         transport::ConnectionState::Reconnecting => "reconnecting".to_owned(),
         transport::ConnectionState::Disconnected(reason) => format!("disconnected:{reason}"),
+    }
+}
+
+fn daemon_event_lines(event: &Event) -> Vec<String> {
+    match event {
+        Event::StateChanged { from, to } => vec![local_control::response_event_fields(
+            "STATE",
+            &[connection_state_text(from), connection_state_text(to)],
+        )],
+        Event::Connected { device_id } => vec![local_control::response_event_fields(
+            "CONNECTED",
+            &[device_id.to_string()],
+        )],
+        Event::Disconnected { reason } => {
+            vec![local_control::response_event_fields(
+                "DISCONNECTED",
+                &[reason.clone()],
+            )]
+        }
+        Event::PairingRequired {
+            code,
+            peer_fingerprint,
+        } => vec![local_control::response_event_fields(
+            "PAIRING_REQUIRED",
+            &[code.clone(), keys::fingerprint_hex(peer_fingerprint)],
+        )],
+        Event::PairingConfirmed => vec![local_control::response_event_fields(
+            "PAIRING_CONFIRMED",
+            &[],
+        )],
+        Event::PairingRejected => vec![local_control::response_event_fields(
+            "PAIRING_REJECTED",
+            &[],
+        )],
+        Event::DirectoryListingReceived { path, entries } => match bincode::serialize(entries) {
+            Ok(bytes) => vec![local_control::response_event_fields(
+                "DIRECTORY_LISTING",
+                &[path.clone(), local_control::bytes_to_hex(&bytes)],
+            )],
+            Err(e) => vec![local_control::response_event(&format!(
+                "directory listing serialization failed: {e}"
+            ))],
+        },
+        Event::ThumbnailDataReceived { path, jpeg_bytes } => {
+            vec![local_control::response_event_fields(
+                "THUMBNAIL",
+                &[path.clone(), local_control::bytes_to_hex(jpeg_bytes)],
+            )]
+        }
+        _ => daemon_event_summary(event)
+            .map(|message| vec![local_control::response_event(&message)])
+            .unwrap_or_default(),
     }
 }
 

@@ -1000,7 +1000,7 @@ impl eframe::App for EchoGui {
 
 fn spawn_runtime_bridge(
     _core: Arc<EchoApp>,
-    _gui_events: mpsc::Sender<Event>,
+    gui_events: mpsc::Sender<Event>,
     gui_logs: mpsc::Sender<String>,
     _gui_commands: mpsc::Sender<ControlCommand>,
     repaint: egui::Context,
@@ -1039,10 +1039,15 @@ fn spawn_runtime_bridge(
                                 match reader.read_line(&mut line) {
                                     Ok(0) => break,
                                     Ok(_) => {
-                                        if let Some(message) =
-                                            local_control::decode_event_line(&line)
+                                        if let Some((kind, fields)) =
+                                            local_control::decode_event_fields(&line)
                                         {
-                                            let _ = gui_logs.send(format!("Daemon: {message}"));
+                                            handle_daemon_event_fields(
+                                                kind,
+                                                fields,
+                                                &gui_events,
+                                                &gui_logs,
+                                            );
                                             repaint.request_repaint();
                                         }
                                     }
@@ -1067,6 +1072,108 @@ fn spawn_runtime_bridge(
             });
         })
         .expect("desktop-gui tokio runtime thread should spawn");
+}
+
+fn handle_daemon_event_fields(
+    kind: String,
+    fields: Vec<String>,
+    gui_events: &mpsc::Sender<Event>,
+    gui_logs: &mpsc::Sender<String>,
+) {
+    match kind.as_str() {
+        "LOG" => {
+            if let Some(message) = fields.first() {
+                let _ = gui_logs.send(format!("Daemon: {message}"));
+            }
+        }
+        "STATE" if fields.len() == 2 => {
+            if let (Some(from), Some(to)) = (
+                parse_daemon_state(&fields[0]),
+                parse_daemon_state(&fields[1]),
+            ) {
+                let _ = gui_events.send(Event::StateChanged { from, to });
+            }
+        }
+        "CONNECTED" if fields.len() == 1 => match Uuid::parse_str(&fields[0]) {
+            Ok(device_id) => {
+                let _ = gui_events.send(Event::Connected { device_id });
+            }
+            Err(e) => {
+                let _ = gui_logs.send(format!("Daemon connected event had bad device id: {e}"));
+            }
+        },
+        "DISCONNECTED" if fields.len() == 1 => {
+            let _ = gui_events.send(Event::Disconnected {
+                reason: fields[0].clone(),
+            });
+        }
+        "PAIRING_REQUIRED" if fields.len() == 2 => match fingerprint_from_hex(&fields[1]) {
+            Ok(peer_fingerprint) => {
+                let _ = gui_events.send(Event::PairingRequired {
+                    code: fields[0].clone(),
+                    peer_fingerprint,
+                });
+            }
+            Err(e) => {
+                let _ = gui_logs.send(format!("Daemon pairing event had bad fingerprint: {e}"));
+            }
+        },
+        "PAIRING_CONFIRMED" => {
+            let _ = gui_events.send(Event::PairingConfirmed);
+        }
+        "PAIRING_REJECTED" => {
+            let _ = gui_events.send(Event::PairingRejected);
+        }
+        "DIRECTORY_LISTING" if fields.len() == 2 => {
+            match local_control::hex_to_bytes(&fields[1]).and_then(|bytes| {
+                bincode::deserialize::<Vec<DirEntry>>(&bytes).map_err(|e| e.to_string())
+            }) {
+                Ok(entries) => {
+                    let _ = gui_events.send(Event::DirectoryListingReceived {
+                        path: fields[0].clone(),
+                        entries,
+                    });
+                }
+                Err(e) => {
+                    let _ = gui_logs.send(format!("Daemon directory listing decode failed: {e}"));
+                }
+            }
+        }
+        "THUMBNAIL" if fields.len() == 2 => match local_control::hex_to_bytes(&fields[1]) {
+            Ok(jpeg_bytes) => {
+                let _ = gui_events.send(Event::ThumbnailDataReceived {
+                    path: fields[0].clone(),
+                    jpeg_bytes,
+                });
+            }
+            Err(e) => {
+                let _ = gui_logs.send(format!("Daemon thumbnail decode failed: {e}"));
+            }
+        },
+        _ => {
+            let _ = gui_logs.send(format!("Daemon sent unsupported event {kind}."));
+        }
+    }
+}
+
+fn parse_daemon_state(state: &str) -> Option<ConnectionState> {
+    match state {
+        "idle" => Some(ConnectionState::Idle),
+        "discovering" => Some(ConnectionState::Discovering),
+        "connecting" => Some(ConnectionState::Connecting),
+        "connected" => Some(ConnectionState::Connected),
+        "reconnecting" => Some(ConnectionState::Reconnecting),
+        other => other
+            .strip_prefix("disconnected:")
+            .map(|reason| ConnectionState::Disconnected(reason.to_owned())),
+    }
+}
+
+fn fingerprint_from_hex(hex: &str) -> Result<[u8; 32], String> {
+    let bytes = local_control::hex_to_bytes(hex)?;
+    bytes
+        .try_into()
+        .map_err(|bytes: Vec<u8>| format!("expected 32 bytes, got {}", bytes.len()))
 }
 
 fn ensure_daemon_running() {

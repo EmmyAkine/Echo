@@ -870,6 +870,7 @@ dependencies = [
 name = "desktop-daemon"
 version = "0.1.0"
 dependencies = [
+ "bincode",
  "desktop-core",
  "protocol",
  "tokio",
@@ -883,6 +884,7 @@ dependencies = [
 name = "desktop-gui"
 version = "0.1.0"
 dependencies = [
+ "bincode",
  "desktop-core",
  "eframe",
  "egui",
