@@ -281,6 +281,13 @@ fn handle_daemon_command(
             Some(state) => *push_state = Some(state),
             None => {}
         },
+        ControlCommand::SendPacket { packet } => {
+            let response = match app.send_packet(packet) {
+                Ok(()) => local_control::response_ok("packet sent"),
+                Err(e) => local_control::response_err(&format!("packet failed to send: {e}")),
+            };
+            let _ = command.response.send(response);
+        }
         ControlCommand::PairConfirm => {
             app.confirm_pairing();
             let _ = command
@@ -505,6 +512,103 @@ fn daemon_event_lines(event: &Event) -> Vec<String> {
                 &[path.clone(), local_control::bytes_to_hex(jpeg_bytes)],
             )]
         }
+        Event::NotificationPosted {
+            id,
+            app_name,
+            title,
+            body,
+            timestamp_unix,
+        } => vec![local_control::response_event_fields(
+            "NOTIFICATION_POSTED",
+            &[
+                id.clone(),
+                app_name.clone(),
+                title.clone(),
+                body.clone(),
+                timestamp_unix.to_string(),
+            ],
+        )],
+        Event::NotificationDismissed { id } => vec![local_control::response_event_fields(
+            "NOTIFICATION_DISMISSED",
+            &[id.clone()],
+        )],
+        Event::SmsThreadListReceived { threads } => match bincode::serialize(threads) {
+            Ok(bytes) => vec![local_control::response_event_fields(
+                "SMS_THREADS",
+                &[local_control::bytes_to_hex(&bytes)],
+            )],
+            Err(e) => vec![local_control::response_event(&format!(
+                "SMS thread serialization failed: {e}"
+            ))],
+        },
+        Event::SmsMessagesReceived {
+            thread_id,
+            messages,
+        } => match bincode::serialize(messages) {
+            Ok(bytes) => vec![local_control::response_event_fields(
+                "SMS_MESSAGES",
+                &[thread_id.clone(), local_control::bytes_to_hex(&bytes)],
+            )],
+            Err(e) => vec![local_control::response_event(&format!(
+                "SMS message serialization failed: {e}"
+            ))],
+        },
+        Event::SmsReceived { thread_id, message } => match bincode::serialize(message) {
+            Ok(bytes) => vec![local_control::response_event_fields(
+                "SMS_RECEIVED",
+                &[thread_id.clone(), local_control::bytes_to_hex(&bytes)],
+            )],
+            Err(e) => vec![local_control::response_event(&format!(
+                "SMS receive serialization failed: {e}"
+            ))],
+        },
+        Event::CallLogEntriesReceived { entries } => match bincode::serialize(entries) {
+            Ok(bytes) => vec![local_control::response_event_fields(
+                "CALL_LOG",
+                &[local_control::bytes_to_hex(&bytes)],
+            )],
+            Err(e) => vec![local_control::response_event(&format!(
+                "call log serialization failed: {e}"
+            ))],
+        },
+        Event::CallLogEntryAdded { entry } => match bincode::serialize(entry) {
+            Ok(bytes) => vec![local_control::response_event_fields(
+                "CALL_LOG_ENTRY",
+                &[local_control::bytes_to_hex(&bytes)],
+            )],
+            Err(e) => vec![local_control::response_event(&format!(
+                "call log entry serialization failed: {e}"
+            ))],
+        },
+        Event::ClipboardUpdateReceived {
+            content_type,
+            text,
+            image_jpeg,
+        } => vec![local_control::response_event_fields(
+            "CLIPBOARD",
+            &[
+                format!("{content_type:?}"),
+                text.clone().unwrap_or_default(),
+                image_jpeg
+                    .as_ref()
+                    .map(|bytes| local_control::bytes_to_hex(bytes))
+                    .unwrap_or_default(),
+            ],
+        )],
+        Event::MediaStateChanged {
+            app_name,
+            title,
+            artist,
+            is_playing,
+        } => vec![local_control::response_event_fields(
+            "MEDIA_STATE",
+            &[
+                app_name.clone(),
+                title.clone(),
+                artist.clone(),
+                is_playing.to_string(),
+            ],
+        )],
         _ => daemon_event_summary(event)
             .map(|message| vec![local_control::response_event(&message)])
             .unwrap_or_default(),

@@ -686,6 +686,13 @@ fn run_owner_command(
                 }
             }
         }
+        ControlCommand::SendPacket { packet } => {
+            let message = match app.send_packet(packet) {
+                Ok(()) => local_control::response_ok("packet sent"),
+                Err(e) => local_control::response_err(&format!("packet failed to send: {e}")),
+            };
+            let _ = response.send(message);
+        }
         ControlCommand::PairConfirm => {
             app.confirm_pairing();
             let _ = response.send(local_control::response_ok("pairing confirmed"));

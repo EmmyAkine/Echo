@@ -240,6 +240,9 @@ impl EchoGui {
                     self.local_push_path = path.to_string_lossy().into_owned();
                     self.start_push();
                 }
+                ControlCommand::SendPacket { packet } => {
+                    self.send_packet_command(packet, "Local control packet");
+                }
             }
         }
     }
@@ -810,9 +813,10 @@ impl EchoGui {
                             ui.small(format!("timestamp: {timestamp_unix}"));
                         });
                         if ui.button("Dismiss").clicked() {
-                            let _ = self
-                                .core
-                                .send_packet(Packet::NotificationDismissed { id: id.clone() });
+                            self.send_packet_command(
+                                Packet::NotificationDismissed { id: id.clone() },
+                                "Notifications: dismiss",
+                            );
                             self.notifications.retain(|row| row.id != id);
                         }
                     });
@@ -824,7 +828,7 @@ impl EchoGui {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("Refresh threads").clicked() {
-                        let _ = self.core.send_packet(Packet::RequestSmsThreads);
+                        self.send_packet_command(Packet::RequestSmsThreads, "SMS: refresh threads");
                     }
                     ui.label("To");
                     ui.text_edit_singleline(&mut self.sms_to);
@@ -834,10 +838,13 @@ impl EchoGui {
                     && !self.sms_to.trim().is_empty()
                     && !self.sms_body.trim().is_empty()
                 {
-                    let _ = self.core.send_packet(Packet::SendSms {
-                        to: self.sms_to.trim().to_owned(),
-                        body: self.sms_body.clone(),
-                    });
+                    self.send_packet_command(
+                        Packet::SendSms {
+                            to: self.sms_to.trim().to_owned(),
+                            body: self.sms_body.clone(),
+                        },
+                        "SMS: send",
+                    );
                     self.sms_body.clear();
                 }
                 ui.separator();
@@ -853,9 +860,12 @@ impl EchoGui {
                         )
                         .clicked()
                     {
-                        let _ = self.core.send_packet(Packet::RequestSmsMessages {
-                            thread_id: thread.thread_id.clone(),
-                        });
+                        self.send_packet_command(
+                            Packet::RequestSmsMessages {
+                                thread_id: thread.thread_id.clone(),
+                            },
+                            "SMS: request messages",
+                        );
                     }
                 }
                 for message in &self.sms_messages {
@@ -875,7 +885,7 @@ impl EchoGui {
             .id_salt("echo-productivity-call-log")
             .show(ui, |ui| {
                 if ui.button("Refresh call log").clicked() {
-                    let _ = self.core.send_packet(Packet::RequestCallLog);
+                    self.send_packet_command(Packet::RequestCallLog, "Call Log: refresh");
                 }
                 for entry in &self.call_log {
                     ui.label(format!(
@@ -897,11 +907,14 @@ impl EchoGui {
             .show(ui, |ui| {
                 ui.text_edit_multiline(&mut self.clipboard_text);
                 if ui.button("Send text clipboard").clicked() {
-                    let _ = self.core.send_packet(Packet::ClipboardUpdate {
-                        content_type: protocol::ClipboardType::Text,
-                        text: Some(self.clipboard_text.clone()),
-                        image_jpeg: None,
-                    });
+                    self.send_packet_command(
+                        Packet::ClipboardUpdate {
+                            content_type: protocol::ClipboardType::Text,
+                            text: Some(self.clipboard_text.clone()),
+                            image_jpeg: None,
+                        },
+                        "Clipboard: send text",
+                    );
                 }
             });
 
@@ -936,8 +949,20 @@ impl EchoGui {
             });
     }
 
-    fn send_media_command(&self, action: MediaAction) {
-        let _ = self.core.send_packet(Packet::MediaCommand { action });
+    fn send_media_command(&mut self, action: MediaAction) {
+        self.send_packet_command(Packet::MediaCommand { action }, "Media: command");
+    }
+
+    fn send_packet_command(&mut self, packet: Packet, label: &str) {
+        if self.send_to_remote_owner(ControlCommand::SendPacket {
+            packet: packet.clone(),
+        }) {
+            return;
+        }
+        match self.core.send_packet(packet) {
+            Ok(()) => self.push_log(format!("{label} sent.")),
+            Err(e) => self.push_log(format!("{label} failed to send: {e}")),
+        }
     }
 
     fn send_to_remote_owner(&mut self, command: ControlCommand) -> bool {
@@ -1150,6 +1175,125 @@ fn handle_daemon_event_fields(
                 let _ = gui_logs.send(format!("Daemon thumbnail decode failed: {e}"));
             }
         },
+        "NOTIFICATION_POSTED" if fields.len() == 5 => match fields[4].parse::<u64>() {
+            Ok(timestamp_unix) => {
+                let _ = gui_events.send(Event::NotificationPosted {
+                    id: fields[0].clone(),
+                    app_name: fields[1].clone(),
+                    title: fields[2].clone(),
+                    body: fields[3].clone(),
+                    timestamp_unix,
+                });
+            }
+            Err(e) => {
+                let _ = gui_logs.send(format!("Daemon notification event had bad timestamp: {e}"));
+            }
+        },
+        "NOTIFICATION_DISMISSED" if fields.len() == 1 => {
+            let _ = gui_events.send(Event::NotificationDismissed {
+                id: fields[0].clone(),
+            });
+        }
+        "SMS_THREADS" if fields.len() == 1 => {
+            match local_control::hex_to_bytes(&fields[0]).and_then(|bytes| {
+                bincode::deserialize::<Vec<SmsThreadSummary>>(&bytes).map_err(|e| e.to_string())
+            }) {
+                Ok(threads) => {
+                    let _ = gui_events.send(Event::SmsThreadListReceived { threads });
+                }
+                Err(e) => {
+                    let _ = gui_logs.send(format!("Daemon SMS thread decode failed: {e}"));
+                }
+            }
+        }
+        "SMS_MESSAGES" if fields.len() == 2 => {
+            match local_control::hex_to_bytes(&fields[1]).and_then(|bytes| {
+                bincode::deserialize::<Vec<SmsMessage>>(&bytes).map_err(|e| e.to_string())
+            }) {
+                Ok(messages) => {
+                    let _ = gui_events.send(Event::SmsMessagesReceived {
+                        thread_id: fields[0].clone(),
+                        messages,
+                    });
+                }
+                Err(e) => {
+                    let _ = gui_logs.send(format!("Daemon SMS message decode failed: {e}"));
+                }
+            }
+        }
+        "SMS_RECEIVED" if fields.len() == 2 => {
+            match local_control::hex_to_bytes(&fields[1]).and_then(|bytes| {
+                bincode::deserialize::<SmsMessage>(&bytes).map_err(|e| e.to_string())
+            }) {
+                Ok(message) => {
+                    let _ = gui_events.send(Event::SmsReceived {
+                        thread_id: fields[0].clone(),
+                        message,
+                    });
+                }
+                Err(e) => {
+                    let _ = gui_logs.send(format!("Daemon SMS receive decode failed: {e}"));
+                }
+            }
+        }
+        "CALL_LOG" if fields.len() == 1 => {
+            match local_control::hex_to_bytes(&fields[0]).and_then(|bytes| {
+                bincode::deserialize::<Vec<CallLogEntry>>(&bytes).map_err(|e| e.to_string())
+            }) {
+                Ok(entries) => {
+                    let _ = gui_events.send(Event::CallLogEntriesReceived { entries });
+                }
+                Err(e) => {
+                    let _ = gui_logs.send(format!("Daemon call log decode failed: {e}"));
+                }
+            }
+        }
+        "CALL_LOG_ENTRY" if fields.len() == 1 => {
+            match local_control::hex_to_bytes(&fields[0]).and_then(|bytes| {
+                bincode::deserialize::<CallLogEntry>(&bytes).map_err(|e| e.to_string())
+            }) {
+                Ok(entry) => {
+                    let _ = gui_events.send(Event::CallLogEntryAdded { entry });
+                }
+                Err(e) => {
+                    let _ = gui_logs.send(format!("Daemon call log entry decode failed: {e}"));
+                }
+            }
+        }
+        "CLIPBOARD" if fields.len() == 3 => {
+            let image_jpeg = if fields[2].is_empty() {
+                None
+            } else {
+                match local_control::hex_to_bytes(&fields[2]) {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) => {
+                        let _ = gui_logs.send(format!("Daemon clipboard image decode failed: {e}"));
+                        None
+                    }
+                }
+            };
+            let _ = gui_events.send(Event::ClipboardUpdateReceived {
+                content_type: if fields[0] == "Image" {
+                    protocol::ClipboardType::Image
+                } else {
+                    protocol::ClipboardType::Text
+                },
+                text: if fields[1].is_empty() {
+                    None
+                } else {
+                    Some(fields[1].clone())
+                },
+                image_jpeg,
+            });
+        }
+        "MEDIA_STATE" if fields.len() == 4 => {
+            let _ = gui_events.send(Event::MediaStateChanged {
+                app_name: fields[0].clone(),
+                title: fields[1].clone(),
+                artist: fields[2].clone(),
+                is_playing: fields[3] == "true",
+            });
+        }
         _ => {
             let _ = gui_logs.send(format!("Daemon sent unsupported event {kind}."));
         }

@@ -3,6 +3,8 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use protocol::Packet;
+
 pub const CONTROL_ADDR: &str = "127.0.0.1:7430";
 const OWNER_FILE: &str = "echo-desktop-owner.tsv";
 
@@ -21,6 +23,7 @@ pub enum ControlCommand {
     List { path: String },
     Thumbnail { path: String, max_dimension: u32 },
     Push { path: PathBuf },
+    SendPacket { packet: Packet },
     PairConfirm,
     PairReject,
 }
@@ -39,6 +42,10 @@ impl ControlCommand {
             ControlCommand::Push { path } => {
                 format!("PUSH\t{}\n", escape(&path.to_string_lossy()))
             }
+            ControlCommand::SendPacket { packet } => match bincode::serialize(packet) {
+                Ok(bytes) => format!("PACKET\t{}\n", bytes_to_hex(&bytes)),
+                Err(e) => response_err(&format!("packet serialization failed: {e}")),
+            },
             ControlCommand::PairConfirm => "PAIR_CONFIRM\n".to_string(),
             ControlCommand::PairReject => "PAIR_REJECT\n".to_string(),
         }
@@ -68,6 +75,12 @@ impl ControlCommand {
             Some("PUSH") => Ok(ControlCommand::Push {
                 path: PathBuf::from(unescape(parts.next().ok_or("PUSH missing path")?)?),
             }),
+            Some("PACKET") => {
+                let bytes = hex_to_bytes(parts.next().ok_or("PACKET missing payload")?)?;
+                let packet = bincode::deserialize::<Packet>(&bytes)
+                    .map_err(|e| format!("bad packet payload: {e}"))?;
+                Ok(ControlCommand::SendPacket { packet })
+            }
             Some("PAIR_CONFIRM") => Ok(ControlCommand::PairConfirm),
             Some("PAIR_REJECT") => Ok(ControlCommand::PairReject),
             Some(other) => Err(format!("unknown command {other}")),
