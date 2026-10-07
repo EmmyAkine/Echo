@@ -9,7 +9,7 @@ use desktop_core::EchoApp;
 use protocol::{Packet, MAX_CHUNK_SIZE};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc as std_mpsc;
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::thread;
 use transport::Event;
 use uuid::Uuid;
@@ -18,6 +18,8 @@ struct DaemonCommand {
     command: ControlCommand,
     response: std_mpsc::Sender<String>,
 }
+
+type Subscribers = Arc<Mutex<Vec<std_mpsc::Sender<String>>>>;
 
 struct PushState {
     transfer_id: Uuid,
@@ -60,15 +62,17 @@ async fn main() {
     };
 
     let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
-    let Some(_server) = start_control_server(command_tx) else {
+    let subscribers = Subscribers::default();
+    let Some(_server) = start_control_server(command_tx, subscribers.clone()) else {
         return;
     };
 
-    run_daemon(&app, command_rx).await;
+    run_daemon(&app, command_rx, subscribers).await;
 }
 
 fn start_control_server(
     command_tx: tokio::sync::mpsc::UnboundedSender<DaemonCommand>,
+    subscribers: Subscribers,
 ) -> Option<thread::JoinHandle<()>> {
     let listener = match std::net::TcpListener::bind(local_control::CONTROL_ADDR) {
         Ok(listener) => listener,
@@ -91,12 +95,14 @@ fn start_control_server(
             .name("echo-desktop-daemon-control".to_owned())
             .spawn(move || {
                 for stream in listener.incoming() {
-                    let Ok(mut stream) = stream else {
+                    let Ok(stream) = stream else {
                         continue;
                     };
-                    let response = handle_control_stream(&stream, &command_tx);
-                    let _ = stream.write_all(response.as_bytes());
-                    let _ = stream.flush();
+                    let command_tx = command_tx.clone();
+                    let subscribers = subscribers.clone();
+                    let _ = thread::Builder::new()
+                        .name("echo-desktop-daemon-control-client".to_owned())
+                        .spawn(move || handle_control_stream(stream, command_tx, subscribers));
                 }
             })
             .expect("desktop daemon control thread should spawn"),
@@ -104,15 +110,20 @@ fn start_control_server(
 }
 
 fn handle_control_stream(
-    stream: &std::net::TcpStream,
-    command_tx: &tokio::sync::mpsc::UnboundedSender<DaemonCommand>,
-) -> String {
+    mut stream: std::net::TcpStream,
+    command_tx: tokio::sync::mpsc::UnboundedSender<DaemonCommand>,
+    subscribers: Subscribers,
+) {
     let mut line = String::new();
-    match stream.try_clone() {
+    let response = match stream.try_clone() {
         Ok(clone) => match std::io::BufReader::new(clone).read_line(&mut line) {
             Ok(0) => local_control::response_err("empty command"),
             Ok(_) => match ControlCommand::parse(&line) {
                 Ok(ControlCommand::Ping) => local_control::response_ok("desktop daemon"),
+                Ok(ControlCommand::Subscribe) => {
+                    handle_subscription(stream, subscribers);
+                    return;
+                }
                 Ok(command) => {
                     let (response_tx, response_rx) = std_mpsc::channel();
                     if command_tx
@@ -137,12 +148,40 @@ fn handle_control_stream(
             Err(e) => local_control::response_err(&format!("read failed: {e}")),
         },
         Err(e) => local_control::response_err(&format!("clone failed: {e}")),
+    };
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn handle_subscription(mut stream: std::net::TcpStream, subscribers: Subscribers) {
+    let (event_tx, event_rx) = std_mpsc::channel();
+    match subscribers.lock() {
+        Ok(mut subscribers) => subscribers.push(event_tx),
+        Err(_) => {
+            let _ = stream
+                .write_all(local_control::response_err("subscriber lock poisoned").as_bytes());
+            let _ = stream.flush();
+            return;
+        }
+    }
+
+    let _ = stream.write_all(local_control::response_ok("subscribed").as_bytes());
+    let _ = stream.flush();
+    while let Ok(message) = event_rx.recv() {
+        if stream
+            .write_all(local_control::response_event(&message).as_bytes())
+            .and_then(|_| stream.flush())
+            .is_err()
+        {
+            break;
+        }
     }
 }
 
 async fn run_daemon(
     app: &EchoApp,
     mut command_rx: tokio::sync::mpsc::UnboundedReceiver<DaemonCommand>,
+    subscribers: Subscribers,
 ) {
     let mut events = app.subscribe();
     let mut run_task = app.start_connection();
@@ -169,6 +208,7 @@ async fn run_daemon(
                         current_status = transport::ConnectionState::Disconnected(reason.clone());
                     }
                     apply_push_event(app, &event, &mut push_state);
+                    broadcast_event(&subscribers, &event);
                     log_event(&event);
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -177,6 +217,15 @@ async fn run_daemon(
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
+    }
+}
+
+fn broadcast_event(subscribers: &Subscribers, event: &Event) {
+    let Some(message) = daemon_event_summary(event) else {
+        return;
+    };
+    if let Ok(mut subscribers) = subscribers.lock() {
+        subscribers.retain(|subscriber| subscriber.send(message.clone()).is_ok());
     }
 }
 
@@ -197,6 +246,11 @@ fn handle_daemon_command(
                 "owner=desktop-daemon state={}",
                 connection_state_text(current_status)
             )));
+        }
+        ControlCommand::Subscribe => {
+            let _ = command.response.send(local_control::response_err(
+                "subscribe is a streaming command",
+            ));
         }
         ControlCommand::List { path } => {
             let response = match app.send_packet(Packet::ListDirectory { path }) {
@@ -397,6 +451,145 @@ fn connection_state_text(state: &transport::ConnectionState) -> String {
         transport::ConnectionState::Connected => "connected".to_owned(),
         transport::ConnectionState::Reconnecting => "reconnecting".to_owned(),
         transport::ConnectionState::Disconnected(reason) => format!("disconnected:{reason}"),
+    }
+}
+
+fn daemon_event_summary(event: &Event) -> Option<String> {
+    match event {
+        Event::StateChanged { from, to } => Some(format!(
+            "state: {} -> {}",
+            connection_state_text(from),
+            connection_state_text(to)
+        )),
+        Event::Connected { device_id } => Some(format!("connected: {device_id}")),
+        Event::Disconnected { reason } => Some(format!("disconnected: {reason}")),
+        Event::DeviceInfoReceived {
+            device_id,
+            name,
+            platform,
+            capabilities,
+        } => Some(format!(
+            "device info: {device_id} {name} {platform:?} capabilities={capabilities:?}"
+        )),
+        Event::ErrorReceived { message } => Some(format!("error: {message}")),
+        Event::ReconnectAttempt {
+            attempt,
+            next_delay,
+        } => Some(format!(
+            "reconnect attempt {attempt}; next in {next_delay:?}"
+        )),
+        Event::PairingRequired { code, .. } => Some(format!("pairing required: code={code}")),
+        Event::PairingConfirmed => Some("pairing confirmed".to_owned()),
+        Event::PairingRejected => Some("pairing rejected".to_owned()),
+        Event::TrustedPeerKeyChanged { device_id, .. } => {
+            Some(format!("trusted peer key changed: {device_id}"))
+        }
+        Event::UntrustedPeerRejected { .. } => Some("untrusted peer rejected".to_owned()),
+        Event::PairingModeOpened { seconds_remaining } => {
+            Some(format!("pairing mode opened: {seconds_remaining}s"))
+        }
+        Event::PairingModeClosed => Some("pairing mode closed".to_owned()),
+        Event::DirectoryListingReceived { path, entries } => Some(format!(
+            "directory listing: {path} ({} entries)",
+            entries.len()
+        )),
+        Event::ListDirectoryRequested { path } => Some(format!("directory requested: {path}")),
+        Event::FileOfferReceived {
+            transfer_id,
+            path,
+            size_bytes,
+        } => Some(format!(
+            "file offer: {transfer_id} {path} ({size_bytes} bytes)"
+        )),
+        Event::FileAcceptReceived { transfer_id } => Some(format!("file accepted: {transfer_id}")),
+        Event::FileRejectReceived {
+            transfer_id,
+            reason,
+        } => Some(format!("file rejected: {transfer_id} {reason}")),
+        Event::FileChunkAckReceived {
+            transfer_id,
+            sequence,
+        } => Some(format!("file chunk ack: {transfer_id} seq={sequence}")),
+        Event::FileCompleteReceived { transfer_id } => {
+            Some(format!("file complete: {transfer_id}"))
+        }
+        Event::FileCancelReceived {
+            transfer_id,
+            reason,
+        } => Some(format!("file canceled: {transfer_id} {reason}")),
+        Event::ThumbnailDataReceived { path, jpeg_bytes } => {
+            Some(format!("thumbnail: {path} ({} bytes)", jpeg_bytes.len()))
+        }
+        Event::ThumbnailRequested {
+            path,
+            max_dimension,
+        } => Some(format!("thumbnail requested: {path} max={max_dimension}")),
+        Event::TransferProgress {
+            transfer_id,
+            bytes_done,
+            bytes_total,
+        } => Some(format!(
+            "transfer progress: {transfer_id} {bytes_done}/{bytes_total}"
+        )),
+        Event::TransferComplete { transfer_id } => {
+            Some(format!("transfer complete: {transfer_id}"))
+        }
+        Event::TransferFailed {
+            transfer_id,
+            reason,
+        } => Some(format!("transfer failed: {transfer_id} {reason}")),
+        Event::NotificationPosted {
+            app_name,
+            title,
+            body,
+            ..
+        } => Some(format!("notification: {app_name}: {title} - {body}")),
+        Event::NotificationDismissed { id } => Some(format!("notification dismissed: {id}")),
+        Event::SmsThreadListReceived { threads } => {
+            Some(format!("SMS thread list: {} threads", threads.len()))
+        }
+        Event::SmsMessagesReceived {
+            thread_id,
+            messages,
+        } => Some(format!(
+            "SMS messages: {thread_id} ({} messages)",
+            messages.len()
+        )),
+        Event::SmsReceived { thread_id, message } => {
+            Some(format!("SMS received: {thread_id} {}", message.body))
+        }
+        Event::CallLogEntriesReceived { entries } => {
+            Some(format!("call log entries: {}", entries.len()))
+        }
+        Event::CallLogEntryAdded { entry } => Some(format!(
+            "call log entry: {} missed={}",
+            entry.number, entry.missed
+        )),
+        Event::ClipboardUpdateReceived {
+            content_type,
+            text,
+            image_jpeg,
+        } => Some(format!(
+            "clipboard update: {content_type:?} text={} image_bytes={}",
+            text.as_ref().map(|s| s.len()).unwrap_or(0),
+            image_jpeg.as_ref().map(|b| b.len()).unwrap_or(0)
+        )),
+        Event::MediaStateChanged {
+            app_name,
+            title,
+            artist,
+            is_playing,
+        } => Some(format!(
+            "media: {app_name}: {title} - {artist} playing={is_playing}"
+        )),
+        Event::MediaCommandReceived { action } => Some(format!("media command: {action:?}")),
+        Event::PingReceived
+        | Event::PongReceived
+        | Event::FileChunkReceived { .. }
+        | Event::SmsThreadsRequested
+        | Event::SmsMessagesRequested { .. }
+        | Event::SendSmsRequested { .. }
+        | Event::CallLogRequested => None,
     }
 }
 

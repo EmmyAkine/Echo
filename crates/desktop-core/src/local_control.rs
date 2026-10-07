@@ -17,6 +17,7 @@ pub struct OwnerRecord {
 pub enum ControlCommand {
     Ping,
     Status,
+    Subscribe,
     List { path: String },
     Thumbnail { path: String, max_dimension: u32 },
     Push { path: PathBuf },
@@ -29,6 +30,7 @@ impl ControlCommand {
         match self {
             ControlCommand::Ping => "PING\n".to_string(),
             ControlCommand::Status => "STATUS\n".to_string(),
+            ControlCommand::Subscribe => "SUBSCRIBE\n".to_string(),
             ControlCommand::List { path } => format!("LIST\t{}\n", escape(path)),
             ControlCommand::Thumbnail {
                 path,
@@ -48,6 +50,7 @@ impl ControlCommand {
         match parts.next() {
             Some("PING") => Ok(ControlCommand::Ping),
             Some("STATUS") => Ok(ControlCommand::Status),
+            Some("SUBSCRIBE") => Ok(ControlCommand::Subscribe),
             Some("LIST") => Ok(ControlCommand::List {
                 path: unescape(parts.next().ok_or("LIST missing path")?)?,
             }),
@@ -78,6 +81,43 @@ pub fn send_command(command: &ControlCommand) -> std::io::Result<String> {
         .map(|owner| owner.addr)
         .unwrap_or_else(|| CONTROL_ADDR.to_owned());
     send_command_to_addr(&addr, command)
+}
+
+pub fn subscribe_events() -> std::io::Result<BufReader<TcpStream>> {
+    let addr = active_owner_record()
+        .map(|owner| owner.addr)
+        .unwrap_or_else(|| CONTROL_ADDR.to_owned());
+    let addr: SocketAddr = addr.parse().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("bad control address {addr}: {e}"),
+        )
+    })?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    stream.set_read_timeout(None)?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream.write_all(ControlCommand::Subscribe.to_line().as_bytes())?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream);
+    let mut response = String::new();
+    reader.read_line(&mut response)?;
+    if !response.starts_with("OK\t") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            decode_response_message(&response)
+                .unwrap_or_else(|| response.trim_end_matches(['\r', '\n']).to_owned()),
+        ));
+    }
+    Ok(reader)
+}
+
+pub fn decode_event_line(line: &str) -> Option<String> {
+    decode_prefixed_payload(line, "EVENT\t")
+}
+
+pub fn decode_response_message(line: &str) -> Option<String> {
+    decode_prefixed_payload(line, "OK\t").or_else(|| decode_prefixed_payload(line, "ERR\t"))
 }
 
 fn send_command_to_addr(addr: &str, command: &ControlCommand) -> std::io::Result<String> {
@@ -146,6 +186,16 @@ pub fn response_ok(message: &str) -> String {
 
 pub fn response_err(message: &str) -> String {
     format!("ERR\t{}\n", escape(message))
+}
+
+pub fn response_event(message: &str) -> String {
+    format!("EVENT\t{}\n", escape(message))
+}
+
+fn decode_prefixed_payload(line: &str, prefix: &str) -> Option<String> {
+    line.trim_end_matches(['\r', '\n'])
+        .strip_prefix(prefix)
+        .and_then(|payload| unescape(payload).ok())
 }
 
 fn escape(s: &str) -> String {

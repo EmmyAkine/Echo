@@ -6,6 +6,7 @@
 //! forwarded event so the window updates without waiting for mouse input.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -98,6 +99,7 @@ struct EchoGui {
     remote_owner: Arc<AtomicBool>,
     control_status: Arc<Mutex<ConnectionState>>,
     events: mpsc::Receiver<Event>,
+    runtime_logs: mpsc::Receiver<String>,
     commands: mpsc::Receiver<ControlCommand>,
     status: ConnectionState,
     pending_pairing: Option<PendingPairing>,
@@ -142,6 +144,7 @@ struct MediaRow {
 impl EchoGui {
     fn new(cc: &eframe::CreationContext<'_>, core: Arc<EchoApp>) -> Self {
         let (event_tx, event_rx) = mpsc::channel();
+        let (runtime_log_tx, runtime_log_rx) = mpsc::channel();
         let (command_tx, command_rx) = mpsc::channel();
         let repaint = cc.egui_ctx.clone();
         let remote_owner = Arc::new(AtomicBool::new(false));
@@ -149,6 +152,7 @@ impl EchoGui {
         spawn_runtime_bridge(
             core.clone(),
             event_tx,
+            runtime_log_tx,
             command_tx,
             repaint,
             remote_owner.clone(),
@@ -161,6 +165,7 @@ impl EchoGui {
             remote_owner,
             control_status,
             events: event_rx,
+            runtime_logs: runtime_log_rx,
             commands: command_rx,
             status: ConnectionState::Idle,
             pending_pairing: None,
@@ -200,6 +205,12 @@ impl EchoGui {
         }
     }
 
+    fn drain_runtime_logs(&mut self) {
+        while let Ok(line) = self.runtime_logs.try_recv() {
+            self.push_log(line);
+        }
+    }
+
     fn drain_commands(&mut self) {
         while let Ok(command) = self.commands.try_recv() {
             match command {
@@ -208,6 +219,9 @@ impl EchoGui {
                 }
                 ControlCommand::Status => {
                     self.push_log("Local control: status".to_owned());
+                }
+                ControlCommand::Subscribe => {
+                    self.push_log("Local control: subscribe".to_owned());
                 }
                 ControlCommand::PairConfirm | ControlCommand::PairReject => {
                     self.push_log("Local control: pairing command".to_owned());
@@ -940,6 +954,7 @@ impl EchoGui {
 
 impl eframe::App for EchoGui {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.drain_runtime_logs();
         self.drain_events();
         self.drain_commands();
         self.pump_push_window();
@@ -985,7 +1000,8 @@ impl eframe::App for EchoGui {
 
 fn spawn_runtime_bridge(
     _core: Arc<EchoApp>,
-    gui_events: mpsc::Sender<Event>,
+    _gui_events: mpsc::Sender<Event>,
+    gui_logs: mpsc::Sender<String>,
     _gui_commands: mpsc::Sender<ControlCommand>,
     repaint: egui::Context,
     remote_owner: Arc<AtomicBool>,
@@ -1005,16 +1021,48 @@ fn spawn_runtime_bridge(
             runtime.block_on(async move {
                 ensure_daemon_running();
                 remote_owner.store(true, Ordering::Relaxed);
-                let _ = gui_events.send(Event::ErrorReceived {
-                    message: format!(
-                        "using desktop daemon through local control at {}",
-                        local_control::CONTROL_ADDR
-                    ),
-                });
+                let _ = gui_logs.send(format!(
+                    "Using desktop daemon through local control at {}.",
+                    local_control::CONTROL_ADDR
+                ));
                 repaint.request_repaint();
 
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    match local_control::subscribe_events() {
+                        Ok(mut reader) => {
+                            let _ =
+                                gui_logs.send("Desktop daemon event stream connected.".to_owned());
+                            repaint.request_repaint();
+
+                            loop {
+                                let mut line = String::new();
+                                match reader.read_line(&mut line) {
+                                    Ok(0) => break,
+                                    Ok(_) => {
+                                        if let Some(message) =
+                                            local_control::decode_event_line(&line)
+                                        {
+                                            let _ = gui_logs.send(format!("Daemon: {message}"));
+                                            repaint.request_repaint();
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = gui_logs.send(format!(
+                                            "Desktop daemon event stream failed: {e}"
+                                        ));
+                                        repaint.request_repaint();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = gui_logs
+                                .send(format!("Desktop daemon event stream unavailable: {e}"));
+                            repaint.request_repaint();
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
             });
         })

@@ -650,6 +650,11 @@ fn run_owner_command(
                 connection_state_text(current_status)
             )));
         }
+        ControlCommand::Subscribe => {
+            let _ = response.send(local_control::response_err(
+                "desktop-cli owner does not expose event subscriptions",
+            ));
+        }
         ControlCommand::List { path } => {
             let command = DebugCommand::List { path };
             start_debug_command(app, &command, output);
