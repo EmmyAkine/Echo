@@ -512,6 +512,59 @@ fn daemon_event_lines(event: &Event) -> Vec<String> {
                 &[path.clone(), local_control::bytes_to_hex(jpeg_bytes)],
             )]
         }
+        Event::FileOfferReceived {
+            transfer_id,
+            path,
+            size_bytes,
+        } => vec![local_control::response_event_fields(
+            "FILE_OFFER",
+            &[
+                transfer_id.to_string(),
+                path.clone(),
+                size_bytes.to_string(),
+            ],
+        )],
+        Event::FileAcceptReceived { transfer_id } => vec![local_control::response_event_fields(
+            "FILE_ACCEPT",
+            &[transfer_id.to_string()],
+        )],
+        Event::FileRejectReceived {
+            transfer_id,
+            reason,
+        } => vec![local_control::response_event_fields(
+            "FILE_REJECT",
+            &[transfer_id.to_string(), reason.clone()],
+        )],
+        Event::FileCancelReceived {
+            transfer_id,
+            reason,
+        } => vec![local_control::response_event_fields(
+            "FILE_CANCEL",
+            &[transfer_id.to_string(), reason.clone()],
+        )],
+        Event::TransferProgress {
+            transfer_id,
+            bytes_done,
+            bytes_total,
+        } => vec![local_control::response_event_fields(
+            "TRANSFER_PROGRESS",
+            &[
+                transfer_id.to_string(),
+                bytes_done.to_string(),
+                bytes_total.to_string(),
+            ],
+        )],
+        Event::TransferComplete { transfer_id } => vec![local_control::response_event_fields(
+            "TRANSFER_COMPLETE",
+            &[transfer_id.to_string()],
+        )],
+        Event::TransferFailed {
+            transfer_id,
+            reason,
+        } => vec![local_control::response_event_fields(
+            "TRANSFER_FAILED",
+            &[transfer_id.to_string(), reason.clone()],
+        )],
         Event::NotificationPosted {
             id,
             app_name,

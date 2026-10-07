@@ -629,14 +629,17 @@ impl EchoGui {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui.button("Accept").clicked() {
-                        let _ = self.core.send_packet(Packet::FileAccept { transfer_id });
+                        self.send_packet_command(Packet::FileAccept { transfer_id }, "File accept");
                         self.incoming_offer = None;
                     }
                     if ui.button("Reject").clicked() {
-                        let _ = self.core.send_packet(Packet::FileReject {
-                            transfer_id,
-                            reason: "rejected in desktop GUI".to_owned(),
-                        });
+                        self.send_packet_command(
+                            Packet::FileReject {
+                                transfer_id,
+                                reason: "rejected in desktop GUI".to_owned(),
+                            },
+                            "File reject",
+                        );
                         self.incoming_offer = None;
                     }
                 });
@@ -1173,6 +1176,90 @@ fn handle_daemon_event_fields(
             }
             Err(e) => {
                 let _ = gui_logs.send(format!("Daemon thumbnail decode failed: {e}"));
+            }
+        },
+        "FILE_OFFER" if fields.len() == 3 => {
+            match (Uuid::parse_str(&fields[0]), fields[2].parse::<u64>()) {
+                (Ok(transfer_id), Ok(size_bytes)) => {
+                    let _ = gui_events.send(Event::FileOfferReceived {
+                        transfer_id,
+                        path: fields[1].clone(),
+                        size_bytes,
+                    });
+                }
+                (Err(e), _) => {
+                    let _ = gui_logs.send(format!("Daemon file offer had bad transfer id: {e}"));
+                }
+                (_, Err(e)) => {
+                    let _ = gui_logs.send(format!("Daemon file offer had bad size: {e}"));
+                }
+            }
+        }
+        "FILE_ACCEPT" if fields.len() == 1 => match Uuid::parse_str(&fields[0]) {
+            Ok(transfer_id) => {
+                let _ = gui_events.send(Event::FileAcceptReceived { transfer_id });
+            }
+            Err(e) => {
+                let _ = gui_logs.send(format!("Daemon file accept had bad transfer id: {e}"));
+            }
+        },
+        "FILE_REJECT" if fields.len() == 2 => match Uuid::parse_str(&fields[0]) {
+            Ok(transfer_id) => {
+                let _ = gui_events.send(Event::FileRejectReceived {
+                    transfer_id,
+                    reason: fields[1].clone(),
+                });
+            }
+            Err(e) => {
+                let _ = gui_logs.send(format!("Daemon file reject had bad transfer id: {e}"));
+            }
+        },
+        "FILE_CANCEL" if fields.len() == 2 => match Uuid::parse_str(&fields[0]) {
+            Ok(transfer_id) => {
+                let _ = gui_events.send(Event::FileCancelReceived {
+                    transfer_id,
+                    reason: fields[1].clone(),
+                });
+            }
+            Err(e) => {
+                let _ = gui_logs.send(format!("Daemon file cancel had bad transfer id: {e}"));
+            }
+        },
+        "TRANSFER_PROGRESS" if fields.len() == 3 => {
+            match (
+                Uuid::parse_str(&fields[0]),
+                fields[1].parse::<u64>(),
+                fields[2].parse::<u64>(),
+            ) {
+                (Ok(transfer_id), Ok(bytes_done), Ok(bytes_total)) => {
+                    let _ = gui_events.send(Event::TransferProgress {
+                        transfer_id,
+                        bytes_done,
+                        bytes_total,
+                    });
+                }
+                _ => {
+                    let _ = gui_logs.send("Daemon transfer progress decode failed.".to_owned());
+                }
+            }
+        }
+        "TRANSFER_COMPLETE" if fields.len() == 1 => match Uuid::parse_str(&fields[0]) {
+            Ok(transfer_id) => {
+                let _ = gui_events.send(Event::TransferComplete { transfer_id });
+            }
+            Err(e) => {
+                let _ = gui_logs.send(format!("Daemon transfer complete had bad transfer id: {e}"));
+            }
+        },
+        "TRANSFER_FAILED" if fields.len() == 2 => match Uuid::parse_str(&fields[0]) {
+            Ok(transfer_id) => {
+                let _ = gui_events.send(Event::TransferFailed {
+                    transfer_id,
+                    reason: fields[1].clone(),
+                });
+            }
+            Err(e) => {
+                let _ = gui_logs.send(format!("Daemon transfer failed had bad transfer id: {e}"));
             }
         },
         "NOTIFICATION_POSTED" if fields.len() == 5 => match fields[4].parse::<u64>() {
