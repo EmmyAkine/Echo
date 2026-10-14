@@ -202,10 +202,22 @@ pub fn register_owner(kind: &str) -> std::io::Result<()> {
 
 pub fn active_owner_record() -> Option<OwnerRecord> {
     let record = read_owner_record()?;
+    if record.kind != "desktop-daemon" {
+        return None;
+    }
     match send_command_to_addr(&record.addr, &ControlCommand::Status) {
-        Ok(response) if response.starts_with("OK") => Some(record),
+        Ok(response) if is_current_daemon_status(&response) => Some(record),
         _ => None,
     }
+}
+
+fn is_current_daemon_status(response: &str) -> bool {
+    let Some(message) = response.strip_prefix("OK\t") else {
+        return false;
+    };
+    let fields: Vec<&str> = message.split_whitespace().collect();
+    fields.contains(&"owner=desktop-daemon")
+        && fields.contains(&format!("control={CONTROL_PROTOCOL_VERSION}").as_str())
 }
 
 fn read_owner_record() -> Option<OwnerRecord> {

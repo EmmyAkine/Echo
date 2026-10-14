@@ -156,8 +156,22 @@ async fn main() {
             run_dispatch_shell(shell_logs.expect("shell logs initialized")).await;
             return;
         }
-        Some("--simulate-phone") | Some("--help") | Some("-h") => {}
-        Some(_) => {}
+        Some("--simulate-phone") => {}
+        Some("--help") | Some("-h") => {
+            println!("usage: desktop-cli [--simulate-phone]");
+            println!("       desktop-cli --status");
+            println!("       desktop-cli --restart-daemon");
+            println!("       desktop-cli --list <remote-path>");
+            println!("       desktop-cli --thumbnail <remote-path>");
+            println!("       desktop-cli --push <local-file>");
+            println!("       desktop-cli --send-to-phone <local-file>");
+            println!("       desktop-cli --shell");
+            return;
+        }
+        Some(_) => {
+            eprintln!("unknown command; use --help");
+            return;
+        }
         None => {
             ensure_daemon_running();
             let _ = dispatch_control_to_owner(ControlCommand::Status);
@@ -189,14 +203,8 @@ async fn main() {
         Some("--list") => match args.next() {
             Some(path) => {
                 let command = DebugCommand::List { path };
-                if dispatch_to_owner(&command) {
-                    return;
-                }
-                let (owner_tx, owner_rx) = tokio::sync::mpsc::unbounded_channel();
-                let Some(_guard) = start_cli_owner_guard(owner_tx) else {
-                    return;
-                };
-                run_manager(&app, Some(command), Some(owner_rx)).await
+                ensure_daemon_running();
+                let _ = dispatch_to_owner(&command);
             }
             None => eprintln!("usage: desktop-cli --list <remote-path>"),
         },
@@ -206,14 +214,8 @@ async fn main() {
                     path,
                     max_dimension: 256,
                 };
-                if dispatch_to_owner(&command) {
-                    return;
-                }
-                let (owner_tx, owner_rx) = tokio::sync::mpsc::unbounded_channel();
-                let Some(_guard) = start_cli_owner_guard(owner_tx) else {
-                    return;
-                };
-                run_manager(&app, Some(command), Some(owner_rx)).await
+                ensure_daemon_running();
+                let _ = dispatch_to_owner(&command);
             }
             None => eprintln!("usage: desktop-cli --thumbnail <remote-path>"),
         },
@@ -222,14 +224,8 @@ async fn main() {
                 let command = DebugCommand::Push {
                     path: PathBuf::from(path),
                 };
-                if dispatch_to_owner(&command) {
-                    return;
-                }
-                let (owner_tx, owner_rx) = tokio::sync::mpsc::unbounded_channel();
-                let Some(_guard) = start_cli_owner_guard(owner_tx) else {
-                    return;
-                };
-                run_manager(&app, Some(command), Some(owner_rx)).await
+                ensure_daemon_running();
+                let _ = dispatch_to_owner(&command);
             }
             None => eprintln!("usage: desktop-cli --push <local-file>"),
         },
@@ -244,21 +240,9 @@ async fn main() {
             println!("       desktop-cli --shell");
             println!("  default: unified lifecycle mode (discover -> connect -> heartbeat)");
         }
-        // Unified lifecycle mode (Milestone 6): drive the ConnectionManager
-        // through discovery, connect, heartbeat, and reconnection.
         _ => {
-            if desktop_owner_running() {
-                tracing::warn!(
-                    addr = local_control::CONTROL_ADDR,
-                    "desktop owner already running; not starting a second connection manager"
-                );
-                return;
-            }
-            let (owner_tx, owner_rx) = tokio::sync::mpsc::unbounded_channel();
-            let Some(_guard) = start_cli_owner_guard(owner_tx) else {
-                return;
-            };
-            run_manager(&app, None, Some(owner_rx)).await
+            ensure_daemon_running();
+            let _ = dispatch_control_to_owner(ControlCommand::Status);
         }
     }
 }

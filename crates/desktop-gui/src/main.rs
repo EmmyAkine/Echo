@@ -507,19 +507,7 @@ impl EchoGui {
             self.push_log("File Explorer: remote path is empty.".to_owned());
             return;
         }
-        if self.send_to_remote_owner(ControlCommand::List { path: path.clone() }) {
-            self.push_log(format!(
-                "File Explorer: sent list to active owner for {path}"
-            ));
-            return;
-        }
-        match self
-            .core
-            .send_packet(Packet::ListDirectory { path: path.clone() })
-        {
-            Ok(()) => self.push_log(format!("File Explorer: requested {path}")),
-            Err(e) => self.push_log(format!("File Explorer: list failed to send: {e}")),
-        }
+        self.send_to_remote_owner(ControlCommand::List { path: path.clone() });
     }
 
     fn request_thumbnail(&mut self, path: String) {
@@ -527,57 +515,17 @@ impl EchoGui {
         {
             return;
         }
-        if self.send_to_remote_owner(ControlCommand::Thumbnail {
+        self.send_to_remote_owner(ControlCommand::Thumbnail {
             path: path.clone(),
             max_dimension: THUMBNAIL_DIMENSION,
-        }) {
-            self.requested_thumbnails.insert(path, true);
-            return;
-        }
-        match self.core.send_packet(Packet::RequestThumbnail {
-            path: path.clone(),
-            max_dimension: THUMBNAIL_DIMENSION,
-        }) {
-            Ok(()) => {
-                self.requested_thumbnails.insert(path, true);
-            }
-            Err(e) => self.push_log(format!("File Explorer: thumbnail request failed: {e}")),
-        }
+        });
+        self.requested_thumbnails.insert(path, true);
     }
 
     fn start_push(&mut self) {
-        if self.send_to_remote_owner(ControlCommand::Push {
+        self.send_to_remote_owner(ControlCommand::Push {
             path: PathBuf::from(self.local_push_path.trim()),
-        }) {
-            return;
-        }
-        match build_push_state(Path::new(self.local_push_path.trim())) {
-            Ok(state) => {
-                let transfer_id = state.transfer_id;
-                let name = state.display_path.clone();
-                let bytes_total = state.bytes.len() as u64;
-                match self.core.send_packet(Packet::FileOffer {
-                    transfer_id,
-                    path: name.clone(),
-                    size_bytes: bytes_total,
-                }) {
-                    Ok(()) => {
-                        self.transfers.insert(
-                            transfer_id,
-                            TransferStatus {
-                                name,
-                                bytes_done: 0,
-                                bytes_total,
-                                state: "offered".to_owned(),
-                            },
-                        );
-                        self.push_state = Some(state);
-                    }
-                    Err(e) => self.push_log(format!("File Explorer: push offer failed: {e}")),
-                }
-            }
-            Err(e) => self.push_log(format!("File Explorer: could not read local file: {e}")),
-        }
+        });
     }
 
     fn pump_push_window(&mut self) {
@@ -588,6 +536,7 @@ impl EchoGui {
             return;
         }
         let total_chunks = total_chunks(state.bytes.len());
+        let mut packets = Vec::new();
         while state.next_sequence < total_chunks
             && state.next_sequence.saturating_sub(state.acked_sequence) < 8
         {
@@ -595,24 +544,21 @@ impl EchoGui {
             let end = (start + MAX_CHUNK_SIZE).min(state.bytes.len());
             let data = state.bytes[start..end].to_vec();
             let sequence = state.next_sequence;
-            if let Err(e) = self.core.send_packet(Packet::FileChunk {
+            packets.push(Packet::FileChunk {
                 transfer_id: state.transfer_id,
                 sequence,
                 data,
-            }) {
-                self.push_log(format!("File Explorer: chunk send failed: {e}"));
-                return;
-            }
+            });
             state.next_sequence += 1;
         }
         if state.acked_sequence == total_chunks && !state.complete_sent {
-            if let Err(e) = self.core.send_packet(Packet::FileComplete {
+            packets.push(Packet::FileComplete {
                 transfer_id: state.transfer_id,
-            }) {
-                self.push_log(format!("File Explorer: completion send failed: {e}"));
-            } else {
-                state.complete_sent = true;
-            }
+            });
+            state.complete_sent = true;
+        }
+        for packet in packets {
+            self.send_packet_command(packet, "File transfer");
         }
     }
 
@@ -959,21 +905,16 @@ impl EchoGui {
         self.send_packet_command(Packet::MediaCommand { action }, "Media: command");
     }
 
-    fn send_packet_command(&mut self, packet: Packet, label: &str) {
-        if self.send_to_remote_owner(ControlCommand::SendPacket {
+    fn send_packet_command(&mut self, packet: Packet, _label: &str) {
+        self.send_to_remote_owner(ControlCommand::SendPacket {
             packet: packet.clone(),
-        }) {
-            return;
-        }
-        match self.core.send_packet(packet) {
-            Ok(()) => self.push_log(format!("{label} sent.")),
-            Err(e) => self.push_log(format!("{label} failed to send: {e}")),
-        }
+        });
     }
 
     fn send_to_remote_owner(&mut self, command: ControlCommand) -> bool {
         if !self.remote_owner.load(Ordering::Relaxed) {
-            return false;
+            self.push_log("Desktop daemon is not available; command was not sent.".to_owned());
+            return true;
         }
         match local_control::send_command(&command) {
             Ok(response) => self.push_log(format!("Active owner: {response}")),
@@ -1059,6 +1000,13 @@ fn spawn_runtime_bridge(
                 match local_control::send_command(&ControlCommand::Status) {
                     Ok(response) => {
                         let _ = gui_logs.send(format!("Desktop daemon status: {response}"));
+                        if let Some(state) = parse_status_state(&response) {
+                            let _ = gui_events.send(Event::StateChanged {
+                                from: ConnectionState::Idle,
+                                to: state,
+                            });
+                            repaint.request_repaint();
+                        }
                         if !response.contains("control=") {
                             let _ = gui_logs.send(
                                 "Desktop daemon is from an older build; restart it.".to_owned(),
@@ -1414,6 +1362,15 @@ fn parse_daemon_state(state: &str) -> Option<ConnectionState> {
             .strip_prefix("disconnected:")
             .map(|reason| ConnectionState::Disconnected(reason.to_owned())),
     }
+}
+
+fn parse_status_state(response: &str) -> Option<ConnectionState> {
+    let message = local_control::decode_response_message(response)?;
+    message.split_whitespace().find_map(|field| {
+        field
+            .strip_prefix("state=")
+            .and_then(parse_daemon_state)
+    })
 }
 
 fn fingerprint_from_hex(hex: &str) -> Result<[u8; 32], String> {
