@@ -17,12 +17,35 @@ use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HeartbeatLogMode {
+    Full = 0,
+    Temporary = 1,
+    None = 2,
+}
+
+static HEARTBEAT_LOG_MODE: AtomicU8 = AtomicU8::new(HeartbeatLogMode::Full as u8);
+
+pub fn set_heartbeat_log_mode(mode: HeartbeatLogMode) {
+    HEARTBEAT_LOG_MODE.store(mode as u8, Ordering::Relaxed);
+}
+
+fn heartbeat_log_mode() -> HeartbeatLogMode {
+    match HEARTBEAT_LOG_MODE.load(Ordering::Relaxed) {
+        1 => HeartbeatLogMode::Temporary,
+        2 => HeartbeatLogMode::None,
+        _ => HeartbeatLogMode::Full,
+    }
+}
 
 /// Data learned about a peer from its `DeviceInfo` discovery reply.
 struct PeerInfo {
@@ -645,14 +668,34 @@ impl ConnectionManager {
             }
         }
         let heartbeat_sender = sender.clone();
+        let heartbeat_log_pending = Arc::new(AtomicBool::new(false));
+        let heartbeat_log_pending_for_ping = heartbeat_log_pending.clone();
         let heartbeat = tokio::spawn(async move {
+            let mut last_temporary_log = None;
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 if heartbeat_sender.send(Packet::Ping).is_err() {
                     tracing::info!("heartbeat stopped (connection closed)");
                     break;
                 }
-                tracing::info!("heartbeat: sent Ping");
+                let should_log = match heartbeat_log_mode() {
+                    HeartbeatLogMode::Full => true,
+                    HeartbeatLogMode::Temporary => {
+                        let now = Instant::now();
+                        let allowed = last_temporary_log
+                            .map(|last| now.duration_since(last) >= Duration::from_secs(30))
+                            .unwrap_or(true);
+                        if allowed {
+                            last_temporary_log = Some(now);
+                        }
+                        allowed
+                    }
+                    HeartbeatLogMode::None => false,
+                };
+                if should_log {
+                    heartbeat_log_pending_for_ping.store(true, Ordering::Relaxed);
+                    tracing::info!("heartbeat: sent Ping");
+                }
             }
         });
 
@@ -675,12 +718,26 @@ impl ConnectionManager {
                 }
                 Ok(Ok(event)) => match event {
                     Event::PingReceived => {
-                        tracing::info!("received Ping; replying Pong");
+                        if heartbeat_log_mode() == HeartbeatLogMode::Full {
+                            tracing::info!("received Ping; replying Pong");
+                        }
                         let _ = conn.send(Packet::Pong);
                         last_alive = Instant::now();
                     }
                     Event::PongReceived => {
-                        tracing::info!("heartbeat pong received");
+                        match heartbeat_log_mode() {
+                            HeartbeatLogMode::Full => {
+                                tracing::info!("heartbeat pong received");
+                            }
+                            HeartbeatLogMode::Temporary => {
+                                if heartbeat_log_pending.swap(false, Ordering::Relaxed) {
+                                    tracing::info!("heartbeat pong received");
+                                }
+                            }
+                            HeartbeatLogMode::None => {
+                                heartbeat_log_pending.store(false, Ordering::Relaxed);
+                            }
+                        }
                         last_alive = Instant::now();
                     }
                     Event::ListDirectoryRequested { path } => {
@@ -911,6 +968,7 @@ impl ConnectionManager {
                     }
                     Event::ErrorReceived { message } => {
                         tracing::warn!(%message, "received Error event");
+                        let _ = event_tx.send(Event::ErrorReceived { message });
                     }
                     Event::Connected { device_id } => {
                         tracing::info!(%device_id, "peer (re)connected");

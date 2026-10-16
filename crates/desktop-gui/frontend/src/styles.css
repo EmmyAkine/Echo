@@ -35,7 +35,8 @@ button { font: inherit; }
 .file-name:hover { color: #3ecf6e; }
 .file-name svg { flex-shrink: 0; color: #3ecf6e; }
 .file-empty { padding: 32px 14px; color: #737373; text-align: center; }
-.thumbnail-preview { display: flex; justify-content: center; margin: 18px 0; padding: 16px; background: #171717; border: 1px solid #2e2e2e; border-radius: 6px; }
+.thumbnail-preview { position: relative; display: flex; justify-content: center; margin: 18px 0; padding: 16px; background: #171717; border: 1px solid #2e2e2e; border-radius: 6px; }
+.preview-close { position: absolute; top: 6px; right: 6px; min-width: 28px; width: 28px; height: 28px; padding: 0; }
 .thumbnail-preview img { max-width: 256px; max-height: 256px; object-fit: contain; }
 .transfer-status { margin-top: 18px; padding: 12px 14px; color: #3ecf6e; background: #202a22; border: 1px solid #315538; border-radius: 4px; }
 .pairing-overlay { position: fixed; inset: 0; display: grid; place-items: center; background: rgb(0 0 0 / 55%); z-index: 10; }

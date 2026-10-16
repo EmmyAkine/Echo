@@ -80,6 +80,15 @@ struct DeviceInfo {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let heartbeat_mode = if args.iter().any(|arg| arg == "--no-heartbeat-logs") {
+        transport::manager::HeartbeatLogMode::None
+    } else if args.iter().any(|arg| arg == "--temp-heartbeat-logs") {
+        transport::manager::HeartbeatLogMode::Temporary
+    } else {
+        transport::manager::HeartbeatLogMode::Full
+    };
+    transport::manager::set_heartbeat_log_mode(heartbeat_mode);
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -677,9 +686,13 @@ fn emit_event(
         Event::Disconnected { reason } => Some(format!("Disconnected: {reason}")),
         _ => None,
     };
+    let message = match event {
+        Event::ErrorReceived { message } => message.clone(),
+        _ => format!("{event:?}"),
+    };
     let payload = UiEvent {
         kind,
-        message: format!("{event:?}"),
+        message,
         state,
         pairing_code,
         fingerprint,
@@ -688,6 +701,7 @@ fn emit_event(
             | Event::ThumbnailDataReceived { path, .. }
             | Event::ListDirectoryRequested { path }
             | Event::ThumbnailRequested { path, .. } => Some(path.clone()),
+            Event::ErrorReceived { message } => error_path(message),
             _ => None,
         },
         entries: match event {
@@ -762,4 +776,14 @@ fn state_text(state: &ConnectionState) -> String {
 
 fn fingerprint_text(fingerprint: &[u8; 32]) -> String {
     transport::keys::fingerprint_hex(fingerprint)
+}
+
+fn error_path(message: &str) -> Option<String> {
+    ["list directory failed for ", "thumbnail failed for "]
+        .iter()
+        .find_map(|prefix| {
+            message
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.split_once(": ").map(|(path, _)| path.to_owned()))
+        })
 }

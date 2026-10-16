@@ -7,6 +7,7 @@ import {
   ArrowLeft24Regular,
   Chat24Regular,
   ChartMultiple24Regular,
+  Dismiss24Regular,
   DismissCircle24Regular,
   DocumentFolder24Regular,
   Folder24Regular,
@@ -186,8 +187,34 @@ function OverviewView({ styles, events, connected, deviceId, onOpenFiles }: { st
   return <><section className={styles.hero}><div className="connection-illustration" aria-hidden="true"><div className="monitor"><div /></div><div className="connection-dots"><i /><i /><i /></div><div className="phone"><span /><b /></div></div><h2 className={styles.heroTitle}>{connected ? "Echo Phone is connected" : "Waiting for Echo Phone"}</h2><Text className={styles.heroText}>{connected ? "Your phone is ready. Open files, check messages, or see recent activity from your device." : "Keep Echo open while the connection is being established."}</Text><Button icon={<FolderOpen24Regular />} className={styles.primaryAction} onClick={onOpenFiles}>Open files</Button></section><section className={styles.section}><h3 className={styles.sectionTitle}>Recent activity</h3><ActivityList styles={styles} events={events} /><div className="device-footer"><span>Device {deviceId}</span><span>Wi-Fi</span></div></section><section className={styles.section}><h3 className={styles.sectionTitle}>Now playing</h3><Text className={styles.muted}>No media playing on Echo Phone.</Text></section></>;
 }
 
+type RemotePath = string & { readonly __remotePath: unique symbol };
+const REMOTE_STORAGE_ROOT = "/storage/emulated/0" as RemotePath;
+
+function normalizeRemotePath(input: string): RemotePath | null {
+  const segments = input.replaceAll("\\", "/").split("/").filter(Boolean);
+  const rootSegments = REMOTE_STORAGE_ROOT.split("/").filter(Boolean);
+  if (rootSegments.some((segment, index) => segments[index] !== segment)) return null;
+  const childSegments = segments.slice(rootSegments.length);
+  if (childSegments.some((segment) => segment === "." || segment === "..")) return null;
+  return `${REMOTE_STORAGE_ROOT}${childSegments.length ? `/${childSegments.join("/")}` : ""}` as RemotePath;
+}
+
+function parentRemotePath(path: RemotePath): RemotePath {
+  if (path === REMOTE_STORAGE_ROOT) return REMOTE_STORAGE_ROOT;
+  const parent = path.split("/").slice(0, -1).join("/");
+  return normalizeRemotePath(parent) ?? REMOTE_STORAGE_ROOT;
+}
+
+function childRemotePath(parent: RemotePath, name: string): RemotePath | null {
+  if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\\")) return null;
+  return normalizeRemotePath(`${parent}/${name}`);
+}
+
 function FilesView({ styles, connected, events }: { styles: ReturnType<typeof useStyles>; connected: boolean; events: EchoEvent[] }) {
-  const [path, setPath] = useState("/storage/emulated/0/Download");
+  const [currentPath, setCurrentPath] = useState<RemotePath>(REMOTE_STORAGE_ROOT);
+  const [pathInput, setPathInput] = useState<string>(REMOTE_STORAGE_ROOT);
+  const [pendingPath, setPendingPath] = useState<RemotePath | null>(null);
+  const [pendingThumbnail, setPendingThumbnail] = useState<RemotePath | null>(null);
   const [entries, setEntries] = useState<DirectoryEntry[]>([]);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -195,7 +222,7 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
   const [transfer, setTransfer] = useState<{ done: number; total: number } | null>(null);
   const [pushBusy, setPushBusy] = useState(false);
 
-  async function list(target: string) {
+  async function list(target: RemotePath) {
     if (!connected) {
       setMessage("Connect Echo Phone to browse files.");
       return;
@@ -203,14 +230,27 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
     setBusy(true);
     setMessage(null);
     setThumbnail(null);
+    setPendingThumbnail(null);
+    setPendingPath(target);
     try {
       await invoke("request_directory", { path: target });
-      setPath(target);
     } catch (reason) {
       setMessage(String(reason));
-    } finally {
+      setPendingPath(null);
       setBusy(false);
+    } finally {
+      // The visible path and loading state are committed by the matching listing event.
     }
+  }
+
+  function submitPath() {
+    const target = normalizeRemotePath(pathInput);
+    if (!target) {
+      setMessage(`Path must stay inside ${REMOTE_STORAGE_ROOT}.`);
+      setPathInput(currentPath);
+      return;
+    }
+    void list(target);
   }
 
   async function pushFile(file: File) {
@@ -232,13 +272,33 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
   }
 
   useEffect(() => {
-    const directory = events.find((event) => event.kind === "directory-listing" && event.path === path);
-    if (directory?.entries) {
+    const directory = pendingPath && events.find((event) => event.kind === "directory-listing" && event.path === pendingPath);
+    if (directory?.entries && pendingPath) {
+      setCurrentPath(pendingPath);
+      setPathInput(pendingPath);
       setEntries(directory.entries);
       setMessage(null);
+      setPendingPath(null);
+      setBusy(false);
     }
-    const failure = events.find((event) => event.kind === "error");
-    if (failure) setMessage(failure.message.replace(/^ErrorReceived \{ message: "?/, "").replace(/"? \}$/, ""));
+    const failure = pendingPath && events.find((event) => event.kind === "error" && (!event.path || event.path === pendingPath));
+    if (failure && pendingPath) {
+      setMessage(failure.message.replace(/^ErrorReceived \{ message: "?/, "").replace(/"? \}$/, ""));
+      setPathInput(currentPath);
+      setPendingPath(null);
+      setBusy(false);
+    }
+    const thumbnailEvent = pendingThumbnail && events.find((event) => event.kind === "thumbnail-data" && event.path === pendingThumbnail);
+    if (thumbnailEvent?.thumbnail_bytes && pendingThumbnail) {
+      setThumbnail(bytesToDataUrl(thumbnailEvent.thumbnail_bytes));
+      setPendingThumbnail(null);
+      setMessage(null);
+    }
+    const thumbnailFailure = pendingThumbnail && events.find((event) => event.kind === "error" && event.path === pendingThumbnail);
+    if (thumbnailFailure && pendingThumbnail) {
+      setMessage(thumbnailFailure.message);
+      setPendingThumbnail(null);
+    }
     const progress = events.find((event) => event.kind === "transfer-progress");
     if (progress?.bytes_done !== undefined && progress.bytes_total !== undefined) {
       setTransfer({ done: progress.bytes_done, total: progress.bytes_total });
@@ -250,32 +310,40 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
       setTransfer(null);
       setMessage(failed.message);
     }
-    const image = events.find((event) => event.kind === "thumbnail-data" && event.thumbnail_bytes);
-    if (image?.thumbnail_bytes) setThumbnail(bytesToDataUrl(image.thumbnail_bytes));
-  }, [events, path]);
+  }, [events, pendingPath, pendingThumbnail, currentPath]);
 
   useEffect(() => {
-    if (connected) void list(path);
+    if (connected) void list(currentPath);
   }, [connected]);
 
-  const parent = path.replace(/\/$/, "").split("/").slice(0, -1).join("/") || "/";
+  const parent = parentRemotePath(currentPath);
+  const navigateToEntry = (entry: DirectoryEntry) => {
+    const target = childRemotePath(currentPath, entry.name);
+    if (!target) {
+      setMessage("That remote filename is not a valid storage path.");
+      return;
+    }
+    if (entry.is_dir) void list(target);
+    else void requestThumbnail(target);
+  };
   return <section className={styles.panel}>
-    <div className="files-header"><div><h2 className={styles.panelTitle}>Files</h2><Text className={styles.muted}>Browse the storage available on Echo Phone.</Text></div><Button icon={<ArrowLeft24Regular />} onClick={() => void list(parent)} disabled={!connected || busy}>Up</Button></div>
-    <div className="remote-path"><input value={path} onChange={(event) => setPath(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void list(path); }} aria-label="Remote path" /><Button appearance="primary" onClick={() => void list(path)} disabled={!connected || busy}>{busy ? "Loading" : "List"}</Button><label className="upload-button">{pushBusy ? "Sending" : "Upload"}<input type="file" disabled={!connected || pushBusy} onChange={(event) => { const file = event.target.files?.[0]; if (file) void pushFile(file); event.currentTarget.value = ""; }} /></label></div>
+    <div className="files-header"><div><h2 className={styles.panelTitle}>Files</h2><Text className={styles.muted}>Browse the storage available on Echo Phone.</Text></div><Button icon={<ArrowLeft24Regular />} onClick={() => void list(parent)} disabled={!connected || busy || currentPath === REMOTE_STORAGE_ROOT}>Up</Button></div>
+    <div className="remote-path"><input value={pathInput} onChange={(event) => setPathInput(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") submitPath(); }} aria-label="Remote path" /><Button appearance="primary" onClick={submitPath} disabled={!connected || busy}>{busy ? "Loading" : "List"}</Button><label className="upload-button">{pushBusy ? "Sending" : "Upload"}<input type="file" disabled={!connected || pushBusy} onChange={(event) => { const file = event.target.files?.[0]; if (file) void pushFile(file); event.currentTarget.value = ""; }} /></label></div>
     {message && <MessageBar intent={message.startsWith("File uploaded successfully") ? "success" : "error"} className="message"><MessageBarBody>{message}</MessageBarBody></MessageBar>}
-    {thumbnail && <div className="thumbnail-preview"><img src={thumbnail} alt="Remote file preview" /></div>}
+    {thumbnail && <div className="thumbnail-preview"><Button className="preview-close" appearance="subtle" icon={<Dismiss24Regular />} aria-label="Close preview" title="Close preview" onClick={() => setThumbnail(null)} /><img src={thumbnail} alt="Remote file preview" /></div>}
     <div className="file-table" role="table" aria-label="Remote files">
       <div className="file-row file-heading" role="row"><span>Name</span><span>Size</span><span>Modified</span><span /></div>
-      {entries.map((entry) => <div className="file-row" role="row" key={entry.name}><button className="file-name" onClick={() => entry.is_dir ? void list(`${path.replace(/\/$/, "")}/${entry.name}`) : void requestThumbnail(`${path.replace(/\/$/, "")}/${entry.name}`)}>{entry.is_dir ? <Folder24Regular /> : <DocumentFolder24Regular />}{entry.name}</button><span>{entry.is_dir ? "Folder" : formatBytes(entry.size_bytes)}</span><span>{formatDate(entry.modified_unix)}</span><span>{!entry.is_dir && <Button appearance="subtle" onClick={() => void requestThumbnail(`${path.replace(/\/$/, "")}/${entry.name}`)}>Preview</Button>}</span></div>)}
+      {entries.map((entry) => <div className="file-row" role="row" key={entry.name}><button className="file-name" onClick={() => navigateToEntry(entry)}>{entry.is_dir ? <Folder24Regular /> : <DocumentFolder24Regular />}{entry.name}</button><span>{entry.is_dir ? "Folder" : formatBytes(entry.size_bytes)}</span><span>{formatDate(entry.modified_unix)}</span><span>{!entry.is_dir && <Button appearance="subtle" onClick={() => navigateToEntry(entry)}>Preview</Button>}</span></div>)}
       {!busy && entries.length === 0 && <div className="file-empty">This folder is empty or has not been loaded yet.</div>}
     </div>
     {transfer && <div className="transfer-status">Transfer in progress: {formatBytes(transfer.done)} / {formatBytes(transfer.total)}</div>}
   </section>;
 
-  async function requestThumbnail(target: string) {
+  async function requestThumbnail(target: RemotePath) {
     setMessage(null);
+    setPendingThumbnail(target);
     try { await invoke("request_thumbnail", { path: target, maxDimension: 256 }); }
-    catch (reason) { setMessage(String(reason)); }
+    catch (reason) { setPendingThumbnail(null); setMessage(String(reason)); }
   }
 }
 
@@ -306,6 +374,7 @@ function activityItem(event: EchoEvent) {
   if (event.kind === "pairing-required") return { icon: DismissCircle24Regular, title: "New device pairing request", detail: "Confirmation is required on both devices." };
   if (event.kind === "pairing-confirmed") return { icon: Chat24Regular, title: "Device paired", detail: "Echo Phone is now trusted." };
   if (event.kind === "state-changed") return { icon: ChartMultiple24Regular, title: "Connection updated", detail: event.state ?? "Connection state changed." };
+  if (event.kind === "error") return { icon: DismissCircle24Regular, title: "Remote operation failed", detail: event.message };
   if (event.kind.includes("directory") || event.kind.includes("file")) return { icon: DocumentFolder24Regular, title: "File activity", detail: "A file operation was received." };
   if (event.kind.includes("download")) return { icon: ArrowDownload24Regular, title: "File downloaded", detail: "Saved from Echo Phone." };
   return { icon: Chat24Regular, title: "Echo activity", detail: event.message.replace(/^.*?\}\s*/, "") || "An event was received." };
