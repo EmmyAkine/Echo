@@ -265,6 +265,8 @@ async fn run_transfer_channel(conn: Connection, event_tx: broadcast::Sender<Even
             | Event::FileAcceptReceived { .. }
             | Event::FileRejectReceived { .. }
             | Event::FileChunkAckReceived { .. }
+            | Event::FilePauseReceived { .. }
+            | Event::FileResumeReceived { .. }
             | Event::FileCancelReceived { .. })) => {
                 let _ = event_tx.send(event);
             }
@@ -751,6 +753,8 @@ impl ConnectionManager {
                 | Ok(Ok(Event::FileChunkAckReceived { .. }))
                 | Ok(Ok(Event::FileCompleteReceived { .. }))
                 | Ok(Ok(Event::FileCancelReceived { .. }))
+                | Ok(Ok(Event::FilePauseReceived { .. }))
+                | Ok(Ok(Event::FileResumeReceived { .. }))
                 | Ok(Ok(Event::ThumbnailDataReceived { .. }))
                 | Ok(Ok(Event::ThumbnailRequested { .. }))
                 | Ok(Ok(Event::TransferProgress { .. }))
@@ -1140,6 +1144,8 @@ impl ConnectionManager {
                     event @ (Event::FileAcceptReceived { .. }
                     | Event::FileRejectReceived { .. }
                     | Event::FileChunkAckReceived { .. }
+                    | Event::FilePauseReceived { .. }
+                    | Event::FileResumeReceived { .. }
                     | Event::FileRequestReceived { .. }
                     | Event::DirectoryListingReceived { .. }
                     | Event::ThumbnailDataReceived { .. }

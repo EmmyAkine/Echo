@@ -154,6 +154,12 @@ pub enum Event {
         transfer_id: Uuid,
         reason: String,
     },
+    FilePauseReceived {
+        transfer_id: Uuid,
+    },
+    FileResumeReceived {
+        transfer_id: Uuid,
+    },
     ThumbnailDataReceived {
         path: String,
         jpeg_bytes: Vec<u8>,
@@ -513,6 +519,8 @@ fn translate(packet: Packet, peer_device_id: Option<Uuid>) -> Option<Event> {
             transfer_id,
             reason,
         }),
+        Packet::FilePause { transfer_id } => Some(Event::FilePauseReceived { transfer_id }),
+        Packet::FileResume { transfer_id } => Some(Event::FileResumeReceived { transfer_id }),
         Packet::ThumbnailData { path, jpeg_bytes } => {
             Some(Event::ThumbnailDataReceived { path, jpeg_bytes })
         }

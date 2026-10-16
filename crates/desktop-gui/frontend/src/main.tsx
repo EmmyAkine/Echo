@@ -1,10 +1,12 @@
-import { StrictMode, useEffect, useState, type ReactNode } from "react";
+import { StrictMode, useEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowDownload24Regular,
   ArrowLeft24Regular,
+  Call24Regular,
   Chat24Regular,
   ChartMultiple24Regular,
   Dismiss24Regular,
@@ -14,6 +16,7 @@ import {
   FolderOpen24Regular,
   Home24Regular,
   MoreHorizontal24Regular,
+  Pause24Regular,
   Play24Regular,
   QuestionCircle24Regular,
   Settings24Regular,
@@ -27,6 +30,7 @@ import {
   makeStyles,
   MessageBar,
   MessageBarBody,
+  ProgressBar,
   Spinner,
   Text,
   Title1,
@@ -34,7 +38,7 @@ import {
 } from "@fluentui/react-components";
 import "./styles.css";
 
-type View = "overview" | "files" | "productivity" | "activity" | "settings" | "help";
+type View = "overview" | "files" | "messages" | "calls" | "activity" | "settings" | "help";
 type Status = { owner: string; control: number; state: string; device_id: string; fingerprint: string };
 type DirectoryEntry = { name: string; is_dir: boolean; size_bytes: number; modified_unix: number };
 type EchoEvent = {
@@ -54,7 +58,8 @@ type EchoEvent = {
 const tabs: { id: View; label: string; icon: typeof Home24Regular }[] = [
   { id: "overview", label: "Overview", icon: Home24Regular },
   { id: "files", label: "Files", icon: Folder24Regular },
-  { id: "productivity", label: "Messages", icon: Chat24Regular },
+  { id: "messages", label: "Messages", icon: Chat24Regular },
+  { id: "calls", label: "Calls", icon: Call24Regular },
   { id: "activity", label: "Activity", icon: ChartMultiple24Regular },
 ];
 
@@ -151,7 +156,7 @@ function App() {
         </div>
         <div className={styles.sidebarActions}>
           <Button icon={<FolderOpen24Regular />} className={styles.sidebarButton} onClick={() => setView("files")}>Files</Button>
-          <Button icon={<Play24Regular />} className={styles.sidebarButton} onClick={() => setView("productivity")}>Media</Button>
+          <Button icon={<Play24Regular />} className={styles.sidebarButton} onClick={() => setView("messages")}>Media</Button>
         </div>
         <section className={styles.notifications}><span className={styles.sectionLabel}>Recent notifications</span><p className={styles.empty}>Nothing new</p></section>
         <div className={styles.sidebarFooter}>
@@ -176,7 +181,8 @@ function App() {
 
 function renderView(view: View, styles: ReturnType<typeof useStyles>, status: Status | null, events: EchoEvent[], connected: boolean, deviceId: string, setView: (view: View) => void) {
   if (view === "files") return <FilesView styles={styles} connected={connected} events={events} />;
-  if (view === "productivity") return <SimplePanel styles={styles} title="Messages">Notifications, messages, calls, clipboard, and media will live here.</SimplePanel>;
+  if (view === "messages") return <SimplePanel styles={styles} title="Messages">SMS messages from Echo Phone will appear here.</SimplePanel>;
+  if (view === "calls") return <SimplePanel styles={styles} title="Calls">Call history from Echo Phone will appear here.</SimplePanel>;
   if (view === "activity") return <ActivityView styles={styles} events={events} />;
   if (view === "settings") return <SimplePanel styles={styles} title="Settings"><div className="setting-row"><Text>Desktop device ID</Text><Caption1>{status?.device_id ?? "Unavailable"}</Caption1></div><div className="setting-row"><Text>Certificate fingerprint</Text><Caption1 className="fingerprint">{status?.fingerprint ?? "Unavailable"}</Caption1></div></SimplePanel>;
   if (view === "help") return <SimplePanel styles={styles} title="Help & Support">Echo connects to your phone over the local Wi-Fi network. Pairing always requires confirmation on both devices.</SimplePanel>;
@@ -219,7 +225,9 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [thumbnail, setThumbnail] = useState<string | null>(null);
-  const [transfer, setTransfer] = useState<{ done: number; total: number } | null>(null);
+  const [transfer, setTransfer] = useState<{ id?: string; name?: string; done: number; total: number; paused: boolean } | null>(null);
+  const activeTransferId = useRef<string | null>(null);
+  const canceledTransferIds = useRef<Set<string>>(new Set());
   const [pushBusy, setPushBusy] = useState(false);
   const [dropActive, setDropActive] = useState(false);
 
@@ -254,9 +262,40 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
     void list(target);
   }
 
-  async function pushFile(file: File) {
+  function fileNameFromPath(path: string) {
+    return path.split(/[\\/]/).pop() || "upload.bin";
+  }
+
+  async function pushPath(localPath: string) {
     if (!connected) {
       setMessage("Connect Echo Phone before sending a file.");
+      return;
+    }
+    const fileName = fileNameFromPath(localPath);
+    const target = childRemotePath(currentPath, fileName);
+    if (!target) {
+      setMessage("That filename cannot be uploaded to the current remote folder.");
+      return;
+    }
+    setPushBusy(true);
+    activeTransferId.current = null;
+    setTransfer({ name: fileName, done: 0, total: 0, paused: false });
+    setMessage(null);
+    try {
+      await invoke("push_file", { path: localPath, remotePath: target });
+      setMessage(`File uploaded successfully: ${fileName}`);
+    } catch (reason) {
+      setTransfer(null);
+      setMessage(String(reason));
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function pushFile(file: File) {
+    const maxUploadBytes = 32 * 1024 * 1024;
+    if (file.size > maxUploadBytes) {
+      setMessage("Files larger than 32 MB cannot use the browser upload picker. Drag and drop the file instead.");
       return;
     }
     const target = childRemotePath(currentPath, file.name);
@@ -265,12 +304,15 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
       return;
     }
     setPushBusy(true);
+    activeTransferId.current = null;
+    setTransfer({ name: file.name, done: 0, total: file.size, paused: false });
     setMessage(null);
     try {
       const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
       await invoke("push_file_bytes", { name: file.name, bytes, remotePath: target });
       setMessage(`File uploaded successfully: ${file.name}`);
     } catch (reason) {
+      setTransfer(null);
       setMessage(String(reason));
     } finally {
       setPushBusy(false);
@@ -287,11 +329,27 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
     }
   }
 
-  function uploadDropped(files: File[]) {
+  function uploadDropped(paths: string[]) {
     void (async () => {
-      for (const file of files) await pushFile(file);
+      for (const path of paths) await pushPath(path);
     })();
   }
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    getCurrentWindow().onDragDropEvent((event) => {
+      if (event.payload.type === "enter" || event.payload.type === "over") setDropActive(true);
+      if (event.payload.type === "leave") setDropActive(false);
+      if (event.payload.type === "drop") {
+        setDropActive(false);
+        if (event.payload.paths.length > 0) uploadDropped(event.payload.paths);
+      }
+    }).then((cleanup) => {
+      if (cancelled) cleanup(); else unlisten = cleanup;
+    }).catch((reason) => setMessage(String(reason)));
+    return () => { cancelled = true; unlisten?.(); };
+  }, [connected, currentPath]);
 
   useEffect(() => {
     const directory = pendingPath && events.find((event) => event.kind === "directory-listing" && event.path === pendingPath);
@@ -321,14 +379,26 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
       setMessage(thumbnailFailure.message);
       setPendingThumbnail(null);
     }
-    const progress = events.find((event) => event.kind === "transfer-progress");
-    if (progress?.bytes_done !== undefined && progress.bytes_total !== undefined) {
-      setTransfer({ done: progress.bytes_done, total: progress.bytes_total });
+    const latestEvent = events[0];
+    const progress = latestEvent?.kind === "transfer-progress" ? latestEvent : undefined;
+    if (progress?.bytes_done !== undefined && progress.bytes_total !== undefined && (!progress.transfer_id || !canceledTransferIds.current.has(progress.transfer_id))) {
+      activeTransferId.current = progress.transfer_id ?? null;
+      setTransfer((current) => ({ id: progress.transfer_id, name: current?.name, done: progress.bytes_done!, total: progress.bytes_total!, paused: current?.paused ?? false }));
     }
-    const complete = events.find((event) => event.kind === "transfer-complete");
-    if (complete) setTransfer(null);
-    const failed = events.find((event) => event.kind === "transfer-failed");
-    if (failed) {
+    const started = latestEvent?.kind === "transfer-started" ? latestEvent : undefined;
+    if (started?.transfer_id) {
+      activeTransferId.current = started.transfer_id;
+      setTransfer((current) => ({ id: started.transfer_id, name: started.path ?? current?.name, done: 0, total: started.bytes_total ?? current?.total ?? 0, paused: current?.paused ?? false }));
+    }
+    const complete = latestEvent?.kind === "transfer-complete" ? latestEvent : undefined;
+    if (complete && complete.transfer_id && !canceledTransferIds.current.has(complete.transfer_id) && activeTransferId.current === complete.transfer_id) {
+      activeTransferId.current = null;
+      setTransfer(null);
+      setMessage("Transfer complete.");
+    }
+    const failed = latestEvent?.kind === "transfer-failed" ? latestEvent : undefined;
+    if (failed && failed.transfer_id && !canceledTransferIds.current.has(failed.transfer_id) && activeTransferId.current === failed.transfer_id) {
+      activeTransferId.current = null;
       setTransfer(null);
       setMessage(failed.message);
     }
@@ -351,15 +421,28 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
   return <section className={styles.panel}>
     <div className="files-header"><div><h2 className={styles.panelTitle}>Files</h2><Text className={styles.muted}>Browse the storage available on Echo Phone.</Text></div><Button icon={<ArrowLeft24Regular />} onClick={() => void list(parent)} disabled={!connected || busy || currentPath === REMOTE_STORAGE_ROOT}>Up</Button></div>
     <div className="remote-path"><input value={pathInput} onChange={(event) => setPathInput(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") submitPath(); }} aria-label="Remote path" /><Button appearance="primary" onClick={submitPath} disabled={!connected || busy}>{busy ? "Loading" : "List"}</Button><label className="upload-button">{pushBusy ? "Sending" : "Upload"}<input type="file" disabled={!connected || pushBusy} onChange={(event) => { const file = event.target.files?.[0]; if (file) void pushFile(file); event.currentTarget.value = ""; }} /></label></div>
-    {message && <MessageBar intent={message.startsWith("File uploaded successfully") ? "success" : "error"} className="message"><MessageBarBody>{message}</MessageBarBody></MessageBar>}
+    {message && <MessageBar intent={message.startsWith("File uploaded successfully") || message.startsWith("pull started") || message.startsWith("Transfer complete") ? "success" : "error"} className="message"><MessageBarBody>{message}</MessageBarBody><Button className="message-dismiss" appearance="subtle" icon={<Dismiss24Regular />} aria-label="Dismiss message" title="Dismiss message" onClick={() => setMessage(null)} /></MessageBar>}
     {thumbnail && <div className="thumbnail-preview"><Button className="preview-close" appearance="subtle" icon={<Dismiss24Regular />} aria-label="Close preview" title="Close preview" onClick={() => setThumbnail(null)} /><img src={thumbnail} alt="Remote file preview" /></div>}
-    <div className={`file-table${dropActive ? " drop-active" : ""}`} role="table" aria-label="Remote files" onDragOver={(event) => { event.preventDefault(); setDropActive(true); }} onDragLeave={() => setDropActive(false)} onDrop={(event) => { event.preventDefault(); setDropActive(false); uploadDropped(Array.from(event.dataTransfer.files)); }}>
+    <div className={`file-table${dropActive ? " drop-active" : ""}`} role="table" aria-label="Remote files">
       <div className="file-row file-heading" role="row"><span>Name</span><span>Size</span><span>Modified</span><span>Actions</span></div>
       {entries.map((entry) => { const target = childRemotePath(currentPath, entry.name); return <div className="file-row" role="row" key={entry.name}><button className="file-name" onClick={() => navigateToEntry(entry)} onDoubleClick={() => { if (target && !entry.is_dir) void downloadRemote(target); }}>{entry.is_dir ? <Folder24Regular /> : <DocumentFolder24Regular />}{entry.name}</button><span>{entry.is_dir ? "Folder" : formatBytes(entry.size_bytes)}</span><span>{formatDate(entry.modified_unix)}</span><span className="file-actions">{target && !entry.is_dir && <><Button appearance="primary" icon={<ArrowDownload24Regular />} onClick={() => void downloadRemote(target)}>Download</Button><Button appearance="subtle" onClick={() => void requestThumbnail(target)}>Preview</Button></>}</span></div>; })}
       {!busy && entries.length === 0 && <div className="file-empty">This folder is empty or has not been loaded yet.</div>}
     </div>
-    {transfer && <div className="transfer-status">Transfer in progress: {formatBytes(transfer.done)} / {formatBytes(transfer.total)}</div>}
+    {transfer && <div className="transfer-status"><div className="transfer-copy"><span>{transfer.name ? `${transfer.name} - ` : ""}{transfer.total ? `Transfer ${transfer.paused ? "paused" : "in progress"}: ${formatBytes(transfer.done)} / ${formatBytes(transfer.total)}` : "Negotiating transfer..."}</span>{transfer.total ? <ProgressBar value={Math.min(transfer.done / transfer.total, 1)} /> : <ProgressBar />}</div><span className="transfer-controls"><Button appearance="subtle" icon={transfer.paused ? <Play24Regular /> : <Pause24Regular />} aria-label={transfer.paused ? "Continue transfer" : "Pause transfer"} title={transfer.paused ? "Continue transfer" : "Pause transfer"} onClick={() => void controlTransfer(transfer.paused ? "resume_transfer" : "pause_transfer")} /><Button appearance="subtle" icon={<Dismiss24Regular />} aria-label="Cancel transfer" title="Cancel transfer" onClick={() => void controlTransfer("cancel_transfer")} /></span></div>}
   </section>;
+
+  async function controlTransfer(command: "pause_transfer" | "resume_transfer" | "cancel_transfer") {
+    const transferId = activeTransferId.current;
+    if (command === "cancel_transfer") {
+      if (transferId) canceledTransferIds.current.add(transferId);
+      activeTransferId.current = null;
+      setTransfer(null);
+    }
+    try {
+      await invoke(command);
+      if (command !== "cancel_transfer") setTransfer((current) => current ? { ...current, paused: command === "pause_transfer" } : current);
+    } catch (reason) { setMessage(String(reason)); }
+  }
 
   async function requestThumbnail(target: RemotePath) {
     setMessage(null);

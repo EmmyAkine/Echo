@@ -56,6 +56,7 @@ struct OutgoingTransfer {
     acked_sequence: u32,
     accepted: bool,
     complete_sent: bool,
+    paused: bool,
 }
 
 fn report(status: &Option<StatusSink>, msg: &str) {
@@ -117,7 +118,7 @@ fn incoming_transfer_paths(path: &str) -> std::io::Result<(PathBuf, PathBuf)> {
 }
 
 fn pump_outgoing(conn: &Connection, transfer: &mut OutgoingTransfer) -> Result<(), String> {
-    if !transfer.accepted || transfer.complete_sent {
+    if !transfer.accepted || transfer.complete_sent || transfer.paused {
         return Ok(());
     }
     let total = transfer.bytes_total.div_ceil(MAX_CHUNK_SIZE as u64) as u32;
@@ -584,6 +585,7 @@ async fn handle_phone_connection(
                                     acked_sequence: 0,
                                     accepted: false,
                                     complete_sent: false,
+                                    paused: false,
                                 },
                             );
                             if conn
@@ -621,6 +623,20 @@ async fn handle_phone_connection(
                             let _ = conn.send(Packet::FileCancel { transfer_id, reason: reason.to_string() });
                             outgoing.remove(&transfer_id);
                         } else if transfer.complete_sent {
+                            outgoing.remove(&transfer_id);
+                        }
+                    }
+                }
+                Ok(Event::FilePauseReceived { transfer_id }) => {
+                    if let Some(transfer) = outgoing.get_mut(&transfer_id) {
+                        transfer.paused = true;
+                    }
+                }
+                Ok(Event::FileResumeReceived { transfer_id }) => {
+                    if let Some(transfer) = outgoing.get_mut(&transfer_id) {
+                        transfer.paused = false;
+                        if let Err(reason) = pump_outgoing(&conn, transfer) {
+                            let _ = conn.send(Packet::FileCancel { transfer_id, reason });
                             outgoing.remove(&transfer_id);
                         }
                     }

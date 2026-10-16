@@ -158,6 +158,12 @@ pub enum Packet {
         transfer_id: Uuid,
         reason: String,
     },
+    FilePause {
+        transfer_id: Uuid,
+    },
+    FileResume {
+        transfer_id: Uuid,
+    },
     RequestThumbnail {
         path: String,
         max_dimension: u32,
@@ -322,6 +328,8 @@ impl Packet {
     pub const TYPE_MEDIA_STATE_CHANGED: u8 = 0x1E;
     pub const TYPE_MEDIA_COMMAND: u8 = 0x1F;
     pub const TYPE_FILE_REQUEST: u8 = 0x20;
+    pub const TYPE_FILE_PAUSE: u8 = 0x21;
+    pub const TYPE_FILE_RESUME: u8 = 0x22;
 
     /// The stable [`u8`] discriminant this variant is serialized with.
     pub fn packet_type_id(&self) -> u8 {
@@ -358,6 +366,8 @@ impl Packet {
             Packet::MediaStateChanged { .. } => Self::TYPE_MEDIA_STATE_CHANGED,
             Packet::MediaCommand { .. } => Self::TYPE_MEDIA_COMMAND,
             Packet::FileRequest { .. } => Self::TYPE_FILE_REQUEST,
+            Packet::FilePause { .. } => Self::TYPE_FILE_PAUSE,
+            Packet::FileResume { .. } => Self::TYPE_FILE_RESUME,
         }
     }
 
@@ -396,6 +406,8 @@ impl Packet {
                 | Self::TYPE_MEDIA_STATE_CHANGED
                 | Self::TYPE_MEDIA_COMMAND
                 | Self::TYPE_FILE_REQUEST
+                | Self::TYPE_FILE_PAUSE
+                | Self::TYPE_FILE_RESUME
         )
     }
 }
@@ -611,6 +623,12 @@ mod tests {
             Packet::FileCancel {
                 transfer_id: sample_transfer_id(),
                 reason: "connection closed".to_string(),
+            },
+            Packet::FilePause {
+                transfer_id: sample_transfer_id(),
+            },
+            Packet::FileResume {
+                transfer_id: sample_transfer_id(),
             },
             Packet::RequestThumbnail {
                 path: "/DCIM/Camera/photo.jpg".to_string(),

@@ -35,6 +35,22 @@ enum GuiCommand {
         remote_path: String,
         response: std_mpsc::Sender<String>,
     },
+    StartPull {
+        remote_path: String,
+        local_path: Option<PathBuf>,
+        response: std_mpsc::Sender<String>,
+    },
+    TransferControl {
+        action: TransferAction,
+        response: std_mpsc::Sender<String>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum TransferAction {
+    Pause,
+    Resume,
+    Cancel,
 }
 
 type Subscribers = Arc<Mutex<Vec<std_mpsc::Sender<String>>>>;
@@ -49,6 +65,7 @@ struct PushState {
     acked_sequence: u32,
     accepted: bool,
     complete_sent: bool,
+    paused: bool,
     owner_response: Option<std_mpsc::Sender<String>>,
 }
 
@@ -56,6 +73,8 @@ struct PullState {
     transfer_id: Uuid,
     local_dir: PathBuf,
     source_path: Option<PathBuf>,
+    expected_size: Option<u64>,
+    paused: bool,
     owner_response: Option<std_mpsc::Sender<String>>,
 }
 
@@ -139,6 +158,9 @@ fn main() {
             push_file,
             push_file_bytes,
             pull_file,
+            pause_transfer,
+            resume_transfer,
+            cancel_transfer,
             confirm_pairing,
             reject_pairing
         ])
@@ -217,12 +239,16 @@ fn request_thumbnail(
 }
 
 #[tauri::command]
-fn push_file(path: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
+fn push_file(
+    path: String,
+    remote_path: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
     dispatch_control(
         &state.command_tx,
         ControlCommand::Push {
             path: PathBuf::from(path),
-            remote_path: String::new(),
+            remote_path: remote_path.unwrap_or_default(),
         },
     )
 }
@@ -261,15 +287,62 @@ fn pull_file(
     local_path: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
-    dispatch_control(
-        &state.command_tx,
-        ControlCommand::Pull {
+    let (response_tx, response_rx) = std_mpsc::channel();
+    state
+        .command_tx
+        .send(GuiCommand::StartPull {
             remote_path,
             local_path: local_path
                 .filter(|path| !path.trim().is_empty())
                 .map(PathBuf::from),
-        },
-    )
+            response: response_tx,
+        })
+        .map_err(|_| "desktop GUI command loop is unavailable".to_owned())?;
+    response_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .map_err(|_| "desktop GUI command timed out while starting transfer".to_owned())
+        .and_then(|response| {
+            if response.starts_with("OK\t") {
+                Ok(response)
+            } else {
+                Err(local_control::decode_response_message(&response).unwrap_or(response))
+            }
+        })
+}
+
+#[tauri::command]
+fn pause_transfer(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    dispatch_transfer_control(&state.command_tx, TransferAction::Pause)
+}
+
+#[tauri::command]
+fn resume_transfer(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    dispatch_transfer_control(&state.command_tx, TransferAction::Resume)
+}
+
+#[tauri::command]
+fn cancel_transfer(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    dispatch_transfer_control(&state.command_tx, TransferAction::Cancel)
+}
+
+fn dispatch_transfer_control(
+    command_tx: &tokio::sync::mpsc::UnboundedSender<GuiCommand>,
+    action: TransferAction,
+) -> Result<String, String> {
+    let (response_tx, response_rx) = std_mpsc::channel();
+    command_tx
+        .send(GuiCommand::TransferControl { action, response: response_tx })
+        .map_err(|_| "desktop GUI command loop is unavailable".to_owned())?;
+    response_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .map_err(|_| "desktop GUI transfer command timed out".to_owned())
+        .and_then(|response| {
+            if response.starts_with("OK\t") {
+                Ok(response)
+            } else {
+                Err(local_control::decode_response_message(&response).unwrap_or(response))
+            }
+        })
 }
 
 #[tauri::command]
@@ -332,7 +405,18 @@ async fn run_runtime(
             _ = &mut run_task => break,
             command = command_rx.recv() => {
                 let Some(command) = command else { break; };
+                let previous_push_id = push_state.as_ref().map(|state| state.transfer_id);
+                let previous_pull_id = pull_state.as_ref().map(|state| state.transfer_id);
                 handle_command(&core, command, &mut push_state, &mut pull_state, &current_status);
+                if let Some(state) = &push_state {
+                    if Some(state.transfer_id) != previous_push_id {
+                        emit_transfer_started(&app_handle, state.transfer_id, &state.display_path, state.bytes_total);
+                    }
+                } else if let Some(state) = &pull_state {
+                    if Some(state.transfer_id) != previous_pull_id {
+                        emit_transfer_started(&app_handle, state.transfer_id, "remote file", state.expected_size.unwrap_or(0));
+                    }
+                }
             }
             event = events.recv() => match event {
                 Ok(event) => {
@@ -344,6 +428,16 @@ async fn run_runtime(
                         if let Ok(mut value) = status.lock() { *value = current_status.clone(); }
                     }
                     apply_push_event(&core, &event, &mut push_state);
+                    if let Some(state) = &push_state {
+                        if matches!(event, Event::FileAcceptReceived { .. } | Event::FileChunkAckReceived { .. }) {
+                            let progress = Event::TransferProgress {
+                                transfer_id: state.transfer_id,
+                                bytes_done: (state.acked_sequence as u64 * MAX_CHUNK_SIZE as u64).min(state.bytes_total),
+                                bytes_total: state.bytes_total,
+                            };
+                            emit_event(&app_handle, &progress, &pending_pairing);
+                        }
+                    }
                     apply_pull_event(&event, &mut pull_state);
                     emit_event(&app_handle, &event, &pending_pairing);
                     broadcast_event(&subscribers, &event);
@@ -453,10 +547,15 @@ fn handle_command(
                 | ControlCommand::SendPacket { .. }
         ),
         GuiCommand::PushBytes { .. } => true,
+        GuiCommand::StartPull { .. } => true,
+        GuiCommand::TransferControl { .. } => true,
     };
     if requires_phone && !matches!(status, ConnectionState::Connected) {
         let response = match command {
-            GuiCommand::Control { response, .. } | GuiCommand::PushBytes { response, .. } => response,
+            GuiCommand::Control { response, .. }
+            | GuiCommand::PushBytes { response, .. }
+            | GuiCommand::StartPull { response, .. }
+            | GuiCommand::TransferControl { response, .. } => response,
         };
         let _ = response.send(local_control::response_err(&format!(
             "phone is not actively connected; state={}", state_text(status)
@@ -466,6 +565,12 @@ fn handle_command(
     match command {
         GuiCommand::PushBytes { bytes, remote_path, response } => {
             start_push_bytes(core, remote_path, bytes, response, push_state)
+        }
+        GuiCommand::StartPull { remote_path, local_path, response } => {
+            start_pull(core, remote_path, local_path, response, pull_state, false)
+        }
+        GuiCommand::TransferControl { action, response } => {
+            control_transfer(core, action, push_state, pull_state, response)
         }
         GuiCommand::Control { command, response } => match command {
             ControlCommand::Status => {
@@ -491,7 +596,7 @@ fn handle_command(
                 start_push(core, &path, remote_path, response, push_state)
             }
             ControlCommand::Pull { remote_path, local_path } => {
-                start_pull(core, remote_path, local_path, response, pull_state)
+                start_pull(core, remote_path, local_path, response, pull_state, true)
             }
             ControlCommand::PairConfirm => {
                 core.confirm_pairing();
@@ -617,6 +722,7 @@ fn start_push_source(
         acked_sequence: 0,
         accepted: false,
         complete_sent: false,
+        paused: false,
         owner_response: Some(response),
     };
     match core.send_transfer_packet(Packet::FileOffer {
@@ -660,6 +766,7 @@ fn start_pull(
     local_path: Option<PathBuf>,
     response: std_mpsc::Sender<String>,
     pull_state: &mut Option<PullState>,
+    wait_for_completion: bool,
 ) {
     if remote_path.trim().is_empty() {
         let _ = response.send(local_control::response_err("pull requires a remote path"));
@@ -688,13 +795,90 @@ fn start_pull(
                 transfer_id,
                 local_dir,
                 source_path: None,
-                owner_response: Some(response),
+                expected_size: None,
+                paused: false,
+                owner_response: if wait_for_completion {
+                    Some(response)
+                } else {
+                    let _ = response.send(local_control::response_ok("pull started"));
+                    None
+                },
             });
         }
         Err(error) => {
             let _ = response.send(local_control::response_err(&format!(
                 "pull request failed: {error}"
             )));
+        }
+    }
+}
+
+fn control_transfer(
+    core: &EchoApp,
+    action: TransferAction,
+    push_state: &mut Option<PushState>,
+    pull_state: &mut Option<PullState>,
+    response: std_mpsc::Sender<String>,
+) {
+    match action {
+        TransferAction::Pause => {
+            if let Some(state) = push_state.as_mut() {
+                state.paused = true;
+                let _ = response.send(local_control::response_ok("transfer paused"));
+            } else if let Some(state) = pull_state.as_mut() {
+                match core.send_transfer_packet(Packet::FilePause { transfer_id: state.transfer_id }) {
+                    Ok(()) => {
+                        state.paused = true;
+                        let _ = response.send(local_control::response_ok("transfer paused"));
+                    }
+                    Err(error) => {
+                        let _ = response.send(local_control::response_err(&format!("pause failed: {error}")));
+                    }
+                }
+            } else {
+                let _ = response.send(local_control::response_err("no transfer is in progress"));
+            }
+        }
+        TransferAction::Resume => {
+            if let Some(state) = push_state.as_mut() {
+                state.paused = false;
+                match pump_push(core, state) {
+                    Ok(()) => { let _ = response.send(local_control::response_ok("transfer resumed")); }
+                    Err(error) => { let _ = response.send(local_control::response_err(&error)); }
+                }
+            } else if let Some(state) = pull_state.as_mut() {
+                match core.send_transfer_packet(Packet::FileResume { transfer_id: state.transfer_id }) {
+                    Ok(()) => {
+                        state.paused = false;
+                        let _ = response.send(local_control::response_ok("transfer resumed"));
+                    }
+                    Err(error) => {
+                        let _ = response.send(local_control::response_err(&format!("resume failed: {error}")));
+                    }
+                }
+            } else {
+                let _ = response.send(local_control::response_err("no transfer is in progress"));
+            }
+        }
+        TransferAction::Cancel => {
+            if let Some(mut state) = push_state.take() {
+                let _ = core.send_transfer_packet(Packet::FileCancel {
+                    transfer_id: state.transfer_id,
+                    reason: "canceled by desktop user".to_owned(),
+                });
+                respond_push(&mut state, local_control::response_err("transfer canceled"));
+                let _ = response.send(local_control::response_ok("transfer canceled"));
+            } else if let Some(mut state) = pull_state.take() {
+                let _ = core.send_transfer_packet(Packet::FileCancel {
+                    transfer_id: state.transfer_id,
+                    reason: "canceled by desktop user".to_owned(),
+                });
+                if let Some(source_path) = &state.source_path { cleanup_pull_source(source_path); }
+                respond_pull(&mut state, local_control::response_err("transfer canceled"));
+                let _ = response.send(local_control::response_ok("transfer canceled"));
+            } else {
+                let _ = response.send(local_control::response_err("no transfer is in progress"));
+            }
         }
     }
 }
@@ -768,7 +952,7 @@ fn apply_pull_event(event: &Event, pull_state: &mut Option<PullState>) {
         Event::FileOfferReceived {
             transfer_id,
             path,
-            ..
+            size_bytes,
         } if *transfer_id == state.transfer_id => {
             let name = Path::new(path)
                 .file_name()
@@ -776,6 +960,7 @@ fn apply_pull_event(event: &Event, pull_state: &mut Option<PullState>) {
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| "download.bin".to_owned());
             state.source_path = Some(incoming_receive_dir().join(name));
+            state.expected_size = Some(*size_bytes);
         }
         Event::TransferComplete { transfer_id } if *transfer_id == state.transfer_id => {
             let Some(source_path) = state.source_path.take() else {
@@ -786,24 +971,65 @@ fn apply_pull_event(event: &Event, pull_state: &mut Option<PullState>) {
                 *pull_state = None;
                 return;
             };
+            if let Some(expected_size) = state.expected_size {
+                match std::fs::metadata(&source_path) {
+                    Ok(metadata) if metadata.len() == expected_size => {}
+                    Ok(metadata) => {
+                        cleanup_pull_source(&source_path);
+                        respond_pull(state, local_control::response_err(&format!(
+                            "pull received {} bytes, expected {}",
+                            metadata.len(), expected_size
+                        )));
+                        *pull_state = None;
+                        return;
+                    }
+                    Err(error) => {
+                        cleanup_pull_source(&source_path);
+                        respond_pull(state, local_control::response_err(&format!(
+                            "pull could not verify received file: {error}"
+                        )));
+                        *pull_state = None;
+                        return;
+                    }
+                }
+            }
             let Some(name) = source_path.file_name().map(|value| value.to_owned()) else {
+                cleanup_pull_source(&source_path);
                 respond_pull(state, local_control::response_err("pull received an invalid filename"));
                 *pull_state = None;
                 return;
             };
             let destination = state.local_dir.join(name);
             match std::fs::rename(&source_path, &destination) {
-                Ok(()) => respond_pull(
-                    state,
-                    local_control::response_ok(&format!("pull complete: {}", destination.display())),
-                ),
-                Err(error) => respond_pull(
-                    state,
-                    local_control::response_err(&format!(
-                        "pull failed to save {}: {error}",
-                        destination.display()
-                    )),
-                ),
+                Ok(()) => match std::fs::metadata(&destination) {
+                    Ok(metadata) if state.expected_size.map_or(true, |size| metadata.len() == size) => {
+                        let _ = std::fs::remove_dir(incoming_receive_dir());
+                        respond_pull(state, local_control::response_ok(&format!(
+                            "pull complete: {}",
+                            destination.display()
+                        )));
+                    }
+                    Ok(metadata) => {
+                        let _ = std::fs::remove_file(&destination);
+                        respond_pull(state, local_control::response_err(&format!(
+                            "pull destination verification failed: {} bytes",
+                            metadata.len()
+                        )));
+                    }
+                    Err(error) => respond_pull(state, local_control::response_err(&format!(
+                        "pull destination verification failed: {error}"
+                    ))),
+                },
+                Err(error) => {
+                    cleanup_pull_source(&source_path);
+                    respond_pull(
+                        state,
+                        local_control::response_err(&format!(
+                            "pull failed to save {}: {error}",
+                            destination.display()
+                        )),
+                    );
+                }
             }
             *pull_state = None;
         }
@@ -811,6 +1037,9 @@ fn apply_pull_event(event: &Event, pull_state: &mut Option<PullState>) {
         | Event::FileCancelReceived { transfer_id, reason }
             if *transfer_id == state.transfer_id =>
         {
+            if let Some(source_path) = &state.source_path {
+                cleanup_pull_source(source_path);
+            }
             respond_pull(
                 state,
                 local_control::response_err(&format!("pull failed: {reason}")),
@@ -818,6 +1047,9 @@ fn apply_pull_event(event: &Event, pull_state: &mut Option<PullState>) {
             *pull_state = None;
         }
         Event::TransferFailed { transfer_id, reason } if *transfer_id == state.transfer_id => {
+            if let Some(source_path) = &state.source_path {
+                cleanup_pull_source(source_path);
+            }
             respond_pull(
                 state,
                 local_control::response_err(&format!("pull failed: {reason}")),
@@ -825,6 +1057,9 @@ fn apply_pull_event(event: &Event, pull_state: &mut Option<PullState>) {
             *pull_state = None;
         }
         Event::Disconnected { reason } => {
+            if let Some(source_path) = &state.source_path {
+                cleanup_pull_source(source_path);
+            }
             respond_pull(
                 state,
                 local_control::response_err(&format!("pull failed: phone disconnected: {reason}")),
@@ -841,8 +1076,16 @@ fn respond_pull(state: &mut PullState, response: String) {
     }
 }
 
+fn cleanup_pull_source(source_path: &Path) {
+    let _ = std::fs::remove_file(source_path);
+    let _ = std::fs::remove_file(source_path.with_extension("echo-part"));
+    if let Some(parent) = source_path.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
 fn pump_push(core: &EchoApp, state: &mut PushState) -> Result<(), String> {
-    if !state.accepted || state.complete_sent {
+    if !state.accepted || state.complete_sent || state.paused {
         return Ok(());
     }
     let total = state.bytes_total.div_ceil(MAX_CHUNK_SIZE as u64) as u32;
@@ -889,6 +1132,30 @@ fn respond_push(state: &mut PushState, response: String) {
     if let Some(sender) = state.owner_response.take() {
         let _ = sender.send(response);
     }
+}
+
+fn emit_transfer_started(
+    app: &tauri::AppHandle,
+    transfer_id: Uuid,
+    path: &str,
+    bytes_total: u64,
+) {
+    let _ = app.emit(
+        "echo://event",
+        UiEvent {
+            kind: "transfer-started".to_owned(),
+            message: "Transfer negotiation started".to_owned(),
+            state: None,
+            pairing_code: None,
+            fingerprint: None,
+            path: Some(path.to_owned()),
+            entries: None,
+            thumbnail_bytes: None,
+            transfer_id: Some(transfer_id),
+            bytes_done: Some(0),
+            bytes_total: Some(bytes_total),
+        },
+    );
 }
 
 fn emit_event(

@@ -5,7 +5,8 @@ body { margin: 0; min-width: 980px; background: #1c1c1c; }
 button { font: inherit; }
 .status-dot { width: 8px; height: 8px; display: inline-block; border-radius: 50%; background: #3ecf6e; }
 .more-button { margin-left: auto; align-self: center; color: #737373; }
-.message { margin: 18px 0 4px; }
+.message { position: relative; margin: 18px 0 4px; padding-right: 40px; }
+.message-dismiss { position: absolute; top: 4px; right: 4px; min-width: 28px; width: 28px; height: 28px; padding: 0; }
 .loading { display: grid; place-items: center; min-height: 420px; }
 .connection-illustration { display: flex; align-items: center; gap: 22px; color: #737373; }
 .monitor { width: 112px; height: 74px; padding: 7px; border: 2px solid #737373; border-radius: 6px; }
@@ -40,7 +41,9 @@ button { font: inherit; }
 .thumbnail-preview { position: relative; display: flex; justify-content: center; margin: 18px 0; padding: 16px; background: #171717; border: 1px solid #2e2e2e; border-radius: 6px; }
 .preview-close { position: absolute; top: 6px; right: 6px; min-width: 28px; width: 28px; height: 28px; padding: 0; }
 .thumbnail-preview img { max-width: 256px; max-height: 256px; object-fit: contain; }
-.transfer-status { margin-top: 18px; padding: 12px 14px; color: #3ecf6e; background: #202a22; border: 1px solid #315538; border-radius: 4px; }
+.transfer-status { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 18px; padding: 8px 10px 8px 14px; color: #3ecf6e; background: #202a22; border: 1px solid #315538; border-radius: 4px; }
+.transfer-copy { flex: 1; min-width: 0; display: grid; gap: 7px; }
+.transfer-controls { display: flex; flex-shrink: 0; gap: 2px; }
 .pairing-overlay { position: fixed; inset: 0; display: grid; place-items: center; background: rgb(0 0 0 / 55%); z-index: 10; }
 .pairing-card { width: 420px; padding: 30px; display: flex; flex-direction: column; gap: 12px; background: #202020; border: 1px solid #4b515b; }
 .pairing-icon { color: #e8b86b; font-size: 28px; }
