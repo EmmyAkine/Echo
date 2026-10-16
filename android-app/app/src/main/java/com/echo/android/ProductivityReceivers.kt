@@ -25,6 +25,7 @@ class EchoNotificationListenerService : NotificationListenerService() {
 class SmsReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
+        ProductivityProvider.invalidateSmsCache()
         val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent)
         for (message in messages) {
             EchoLog.report(
@@ -39,6 +40,9 @@ class CallStateReceiver : BroadcastReceiver() {
         if (intent.action != TelephonyManager.ACTION_PHONE_STATE_CHANGED) return
         val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE).orEmpty()
         val number = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER).orEmpty()
+        if (state == TelephonyManager.EXTRA_STATE_IDLE) {
+            ProductivityProvider.invalidateCallLogCache()
+        }
         EchoLog.report("call state: $state $number")
     }
 }

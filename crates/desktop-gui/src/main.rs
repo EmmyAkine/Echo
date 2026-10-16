@@ -91,6 +91,9 @@ struct UiEvent {
     transfer_id: Option<Uuid>,
     bytes_done: Option<u64>,
     bytes_total: Option<u64>,
+    sms_threads: Option<Vec<protocol::SmsThreadSummary>>,
+    sms_messages: Option<Vec<protocol::SmsMessage>>,
+    call_entries: Option<Vec<protocol::CallLogEntry>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,6 +158,9 @@ fn main() {
             pending_pairing,
             request_directory,
             request_thumbnail,
+            request_sms_threads,
+            request_sms_messages,
+            request_call_log,
             push_file,
             push_file_bytes,
             pull_file,
@@ -236,6 +242,21 @@ fn request_thumbnail(
             max_dimension,
         },
     )
+}
+
+#[tauri::command]
+fn request_sms_threads(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    dispatch_control(&state.command_tx, ControlCommand::SendPacket { packet: Packet::RequestSmsThreads })
+}
+
+#[tauri::command]
+fn request_sms_messages(thread_id: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
+    dispatch_control(&state.command_tx, ControlCommand::SendPacket { packet: Packet::RequestSmsMessages { thread_id } })
+}
+
+#[tauri::command]
+fn request_call_log(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    dispatch_control(&state.command_tx, ControlCommand::SendPacket { packet: Packet::RequestCallLog })
 }
 
 #[tauri::command]
@@ -1154,6 +1175,9 @@ fn emit_transfer_started(
             transfer_id: Some(transfer_id),
             bytes_done: Some(0),
             bytes_total: Some(bytes_total),
+            sms_threads: None,
+            sms_messages: None,
+            call_entries: None,
         },
     );
 }
@@ -1180,9 +1204,15 @@ fn emit_event(
         Event::TransferProgress { .. } => ("transfer-progress".to_owned(), None, None),
         Event::TransferComplete { .. } => ("transfer-complete".to_owned(), None, None),
         Event::TransferFailed { .. } => ("transfer-failed".to_owned(), None, None),
+        Event::SmsThreadListReceived { .. } => ("sms-threads".to_owned(), None, None),
+        Event::SmsMessagesReceived { .. } => ("sms-messages".to_owned(), None, None),
+        Event::SmsReceived { .. } => ("sms-received".to_owned(), None, None),
+        Event::CallLogEntriesReceived { .. } => ("call-log".to_owned(), None, None),
+        Event::CallLogEntryAdded { .. } => ("call-log-entry".to_owned(), None, None),
         Event::ErrorReceived { .. } => ("error".to_owned(), None, None),
         _ => ("event".to_owned(), None, None),
     };
+    tracing::info!(event_kind = %kind, "desktop received transport event");
     let state = match event {
         Event::StateChanged { to, .. } => Some(state_text(to)),
         Event::Disconnected { reason } => Some(format!("Disconnected: {reason}")),
@@ -1228,6 +1258,20 @@ fn emit_event(
             Event::TransferProgress { bytes_total, .. } => Some(*bytes_total),
             _ => None,
         },
+        sms_threads: match event {
+            Event::SmsThreadListReceived { threads } => Some(threads.clone()),
+            _ => None,
+        },
+        sms_messages: match event {
+            Event::SmsMessagesReceived { messages, .. } => Some(messages.clone()),
+            Event::SmsReceived { message, .. } => Some(vec![message.clone()]),
+            _ => None,
+        },
+        call_entries: match event {
+            Event::CallLogEntriesReceived { entries } => Some(entries.clone()),
+            Event::CallLogEntryAdded { entry } => Some(vec![entry.clone()]),
+            _ => None,
+        },
     };
     if let Ok(mut pending) = pending_pairing.lock() {
         match event {
@@ -1254,6 +1298,9 @@ fn emit_log(app: &tauri::AppHandle, message: String) {
             transfer_id: None,
             bytes_done: None,
             bytes_total: None,
+            sms_threads: None,
+            sms_messages: None,
+            call_entries: None,
         },
     );
 }

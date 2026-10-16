@@ -61,13 +61,21 @@ pub struct SmsMessage {
     pub outgoing: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CallDirection {
+    Incoming,
+    Outgoing,
+    Missed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallLogEntry {
     pub number: String,
     pub contact_name: Option<String>,
     pub timestamp_unix: u64,
     pub duration_seconds: u32,
-    pub missed: bool,
+    pub direction: CallDirection,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -571,7 +579,7 @@ mod tests {
             contact_name: Some("Grace".to_string()),
             timestamp_unix: 1_725_000_300,
             duration_seconds: 12,
-            missed: false,
+            direction: CallDirection::Incoming,
         }
     }
 

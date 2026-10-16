@@ -11,7 +11,7 @@
 //! Device identity is persisted into app-private storage. Kotlin supplies the
 //! directory path (Rust cannot call `Context.getFilesDir()` itself).
 
-use jni::objects::{GlobalRef, JByteArray, JObject, JString, JValue};
+use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jobject, jstring};
 use jni::{JNIEnv, JavaVM};
 use std::path::PathBuf;
@@ -133,6 +133,10 @@ fn build_status_sink(env: &mut JNIEnv, listener: jobject) -> Option<StatusSink> 
 /// Attach the current thread and call `listener.onStatus(line)` best-effort.
 fn maybe_emit(vm: &JavaVM, callback: &GlobalRef, line: &str) {
     if let Ok(mut env) = vm.attach_current_thread_as_daemon() {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return;
+        }
         let msg = match env.new_string(line) {
             Ok(m) => m,
             Err(_) => return,
@@ -145,6 +149,7 @@ fn maybe_emit(vm: &JavaVM, callback: &GlobalRef, line: &str) {
                 "(Ljava/lang/String;)V",
                 &args,
             );
+            let _ = env.exception_clear();
             let _ = class;
         }
     }
@@ -254,6 +259,129 @@ fn jni_error(error: jni::errors::Error) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
 }
 
+fn jni_error_text(error: jni::errors::Error) -> String {
+    jni_error(error).to_string()
+}
+
+fn jni_error_text_clear(env: &mut JNIEnv, error: jni::errors::Error) -> String {
+    if env.exception_check().unwrap_or(false) {
+        // Preserve the Java exception details in Logcat before clearing it;
+        // otherwise JNI only reports the unhelpful "Java exception was thrown".
+        let _ = env.exception_describe();
+    }
+    let _ = env.exception_clear();
+    jni_error_text(error)
+}
+
+fn productivity_class<'local>(
+    env: &mut JNIEnv<'local>,
+    context: &JObject,
+) -> Result<JClass<'local>, jni::errors::Error> {
+    let loader = env
+        .call_method(context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+        .l()?;
+    let name = env.new_string("com.echo.android.ProductivityProvider")?;
+    let class = env
+        .call_method(
+            &loader,
+            "loadClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+            &[JValue::Object(&name)],
+        )?
+        .l()?;
+    Ok(JClass::from(class))
+}
+
+fn build_productivity_provider(
+    vm: Option<Arc<JavaVM>>,
+    context: Option<GlobalRef>,
+) -> Option<Arc<transport::phone::ProductivityProvider>> {
+    let (Some(vm), Some(context)) = (vm, context) else {
+        return None;
+    };
+    let sms_threads_vm = vm.clone();
+    let sms_threads_context = context.clone();
+    let sms_messages_vm = vm.clone();
+    let sms_messages_context = context.clone();
+    let call_log_vm = vm;
+    let call_log_context = context;
+    Some(Arc::new(transport::phone::ProductivityProvider {
+        sms_threads: Arc::new(move || {
+            let mut env = sms_threads_vm
+                .attach_current_thread_as_daemon()
+                .map_err(jni_error_text)?;
+            let provider = productivity_class(&mut env, sms_threads_context.as_obj())
+                .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            let json = env
+                .call_static_method(
+                    &provider,
+                    "smsThreads",
+                    "(Landroid/content/Context;)Ljava/lang/String;",
+                    &[JValue::Object(sms_threads_context.as_obj())],
+                )
+                .map_err(|error| jni_error_text_clear(&mut env, error))?
+                .l()
+                .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            let json = env
+                .get_string(&JString::from(json))
+                .map_err(jni_error_text)?
+                .to_string_lossy()
+                .into_owned();
+            serde_json::from_str(&json).map_err(|error| error.to_string())
+        }),
+        sms_messages: Arc::new(move |thread_id| {
+            let mut env = sms_messages_vm
+                .attach_current_thread_as_daemon()
+                .map_err(jni_error_text)?;
+            let provider = productivity_class(&mut env, sms_messages_context.as_obj())
+                .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            let thread_id = env.new_string(thread_id).map_err(jni_error_text)?;
+            let json = env
+                .call_static_method(
+                    &provider,
+                    "smsMessages",
+                    "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
+                    &[
+                        JValue::Object(sms_messages_context.as_obj()),
+                        JValue::Object(&thread_id),
+                    ],
+                )
+                .map_err(|error| jni_error_text_clear(&mut env, error))?
+                .l()
+                .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            let json = env
+                .get_string(&JString::from(json))
+                .map_err(jni_error_text)?
+                .to_string_lossy()
+                .into_owned();
+            serde_json::from_str(&json).map_err(|error| error.to_string())
+        }),
+        call_log: Arc::new(move || {
+            let mut env = call_log_vm
+                .attach_current_thread_as_daemon()
+                .map_err(jni_error_text)?;
+            let provider = productivity_class(&mut env, call_log_context.as_obj())
+                .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            let json = env
+                .call_static_method(
+                    &provider,
+                    "callLog",
+                    "(Landroid/content/Context;)Ljava/lang/String;",
+                    &[JValue::Object(call_log_context.as_obj())],
+                )
+                .map_err(|error| jni_error_text_clear(&mut env, error))?
+                .l()
+                .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            let json = env
+                .get_string(&JString::from(json))
+                .map_err(jni_error_text)?
+                .to_string_lossy()
+                .into_owned();
+            serde_json::from_str(&json).map_err(|error| error.to_string())
+        }),
+    }))
+}
+
 /// Start the phone-side Echo lifecycle on a background thread.
 ///
 /// `storage_path` is the app-private directory (typically
@@ -268,6 +396,7 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_startEchoService<'local>
     _this: JObject<'local>,
     storage_path: jstring,
     listener: jobject,
+    context: jobject,
 ) {
     // Copy the path out of the JNI frame into an owned Rust String before the
     // background thread starts, since the JNIEnv cannot outlive this call.
@@ -277,12 +406,23 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_startEchoService<'local>
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let status = build_status_sink(&mut env, listener);
-    let thumbnail_vm = env.get_java_vm().ok();
-    start_phone_role(path, status, thumbnail_vm);
+    let thumbnail_vm = env.get_java_vm().ok().map(Arc::new);
+    let context = if context.is_null() {
+        None
+    } else {
+        let local = unsafe { JObject::from_raw(context) };
+        env.new_global_ref(local).ok()
+    };
+    start_phone_role(path, status, thumbnail_vm, context);
 }
 
 /// Spawn a thread that runs the shared phone role until shutdown fires.
-fn start_phone_role(storage_path: String, status: Option<StatusSink>, thumbnail_vm: Option<JavaVM>) {
+fn start_phone_role(
+    storage_path: String,
+    status: Option<StatusSink>,
+    thumbnail_vm: Option<Arc<JavaVM>>,
+    productivity_context: Option<GlobalRef>,
+) {
     // Make Rust logs visible in Logcat (idempotent; only the first call does
     // anything). Without this, tracing::info! from transport::phone is dropped.
     logcat::init();
@@ -344,12 +484,16 @@ fn start_phone_role(storage_path: String, status: Option<StatusSink>, thumbnail_
     // so discovery/connect gate on it.
     let mode = Arc::new(transport::pairing_mode::PairingMode::new());
     *pairing_mode().lock().unwrap() = Some(mode.clone());
-    let thumbnail_provider: Option<transport::phone::ThumbnailProvider> = thumbnail_vm.map(|vm| {
+    let thumbnail_provider: Option<transport::phone::ThumbnailProvider> = thumbnail_vm.clone().map(|vm| {
         let provider: transport::phone::ThumbnailProvider = Arc::new(move |path: &str, max_dimension: u32| {
             android_video_thumbnail(&vm, path, max_dimension)
         });
         provider
     });
+    let productivity_provider = build_productivity_provider(
+        thumbnail_vm.clone(),
+        productivity_context,
+    );
 
     std::thread::Builder::new()
         .name("echo-phone-role".to_string())
@@ -364,7 +508,7 @@ fn start_phone_role(storage_path: String, status: Option<StatusSink>, thumbnail_
                     return;
                 }
             };
-            rt.block_on(transport::phone::run_phone_with_thumbnail_provider(
+            rt.block_on(transport::phone::run_phone_with_providers(
                 &identity,
                 "Echo Phone",
                 tls_server,
@@ -373,6 +517,7 @@ fn start_phone_role(storage_path: String, status: Option<StatusSink>, thumbnail_
                 pairing,
                 mode,
                 thumbnail_provider,
+                productivity_provider,
             ));
             *shutdown_tx().lock().unwrap() = None;
             *pairing_control().lock().unwrap() = None;

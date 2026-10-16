@@ -41,6 +41,9 @@ import "./styles.css";
 type View = "overview" | "files" | "messages" | "calls" | "activity" | "settings" | "help";
 type Status = { owner: string; control: number; state: string; device_id: string; fingerprint: string };
 type DirectoryEntry = { name: string; is_dir: boolean; size_bytes: number; modified_unix: number };
+type SmsThreadSummary = { thread_id: string; display_name: string; last_body: string; timestamp_unix: number; unread_count: number };
+type SmsMessage = { id: string; address: string; body: string; timestamp_unix: number; outgoing: boolean };
+type CallLogEntry = { number: string; contact_name?: string | null; timestamp_unix: number; duration_seconds: number; direction: "incoming" | "outgoing" | "missed" };
 type EchoEvent = {
   kind: string;
   message: string;
@@ -53,6 +56,9 @@ type EchoEvent = {
   transfer_id?: string;
   bytes_done?: number;
   bytes_total?: number;
+  sms_threads?: SmsThreadSummary[];
+  sms_messages?: SmsMessage[];
+  call_entries?: CallLogEntry[];
 };
 
 const tabs: { id: View; label: string; icon: typeof Home24Regular }[] = [
@@ -64,8 +70,8 @@ const tabs: { id: View; label: string; icon: typeof Home24Regular }[] = [
 ];
 
 const useStyles = makeStyles({
-  app: { display: "flex", height: "100vh", minWidth: "980px", backgroundColor: "#1c1c1c", color: "#f0f0f0" },
-  sidebar: { width: "340px", flexShrink: 0, display: "flex", flexDirection: "column", padding: "28px 28px 20px", backgroundColor: "#202020", borderRight: "1px solid #2e2e2e" },
+  app: { display: "flex", height: "100vh", minWidth: "980px", overflow: "hidden", backgroundColor: "#1c1c1c", color: "#f0f0f0" },
+  sidebar: { width: "340px", height: "100vh", minHeight: 0, flexShrink: 0, display: "flex", flexDirection: "column", padding: "28px 28px 20px", overflow: "hidden", backgroundColor: "#202020", borderRight: "1px solid #2e2e2e" },
   brand: { marginBottom: "4px", fontSize: "24px", fontWeight: 600 },
   tagline: { color: "#737373" },
   device: { marginTop: "30px", padding: "20px 18px", backgroundColor: "#252525", border: "1px solid #2e2e2e", borderRadius: "8px" },
@@ -78,16 +84,16 @@ const useStyles = makeStyles({
   deviceValue: { color: "#c0c0c0", fontWeight: 500 },
   sidebarActions: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px", marginTop: "24px" },
   sidebarButton: { justifyContent: "center", height: "38px" },
-  notifications: { marginTop: "34px" },
+  notifications: { display: "flex", flexDirection: "column", minHeight: 0, flex: 1, marginTop: "34px", overflow: "hidden" },
   sectionLabel: { color: "#737373", fontSize: "11px", letterSpacing: "0.04em", textTransform: "uppercase" },
   empty: { marginTop: "18px", color: "#737373", fontSize: "14px" },
   sidebarFooter: { display: "flex", flexDirection: "column", gap: "2px", marginTop: "auto" },
   footerButton: { justifyContent: "flex-start", color: "#c0c0c0" },
-  workspace: { flex: 1, minWidth: 0, overflow: "auto", backgroundColor: "#1c1c1c" },
+  workspace: { flex: 1, minWidth: 0, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden", backgroundColor: "#1c1c1c" },
   tabs: { display: "flex", alignItems: "stretch", height: "62px", padding: "0 34px", borderBottom: "1px solid #2e2e2e" },
   tab: { display: "flex", alignItems: "center", gap: "8px", marginRight: "10px", padding: "0 16px", color: "#737373", border: 0, borderBottom: "2px solid transparent", background: "transparent", cursor: "pointer" },
   tabActive: { color: "#3ecf6e", borderBottomColor: "#3ecf6e" },
-  content: { maxWidth: "1100px", minHeight: "calc(100vh - 62px)", margin: "0 auto", padding: "8px 40px 56px" },
+  content: { width: "100%", height: "100%", maxWidth: "1100px", minHeight: 0, flex: 1, display: "flex", flexDirection: "column", overflow: "hidden", margin: "0 auto", padding: "8px 40px 0" },
   hero: { display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", minHeight: "420px", padding: "42px 20px 20px", textAlign: "center" },
   heroTitle: { marginTop: "30px", marginBottom: "10px", fontSize: "24px", fontWeight: 600 },
   heroText: { maxWidth: "340px", color: "#737373", lineHeight: 1.625 },
@@ -169,7 +175,7 @@ function App() {
           {tabs.map((tab) => { const Icon = tab.icon; return <button key={tab.id} className={`${styles.tab} ${view === tab.id ? styles.tabActive : ""}`} onClick={() => setView(tab.id)} aria-current={view === tab.id ? "page" : undefined}><Icon />{tab.label}</button>; })}
           <Button appearance="subtle" icon={<MoreHorizontal24Regular />} aria-label="More options" className="more-button" />
         </nav>
-        <div className={styles.content}>
+        <div className={`${styles.content} content-shell`}>
           {error && <MessageBar intent="error" className="message"><MessageBarBody>{error}</MessageBarBody></MessageBar>}
           {loading ? <div className="loading"><Spinner label="Starting Echo" /></div> : renderView(view, styles, status, events, connected, deviceId, setView)}
         </div>
@@ -181,8 +187,8 @@ function App() {
 
 function renderView(view: View, styles: ReturnType<typeof useStyles>, status: Status | null, events: EchoEvent[], connected: boolean, deviceId: string, setView: (view: View) => void) {
   if (view === "files") return <FilesView styles={styles} connected={connected} events={events} />;
-  if (view === "messages") return <SimplePanel styles={styles} title="Messages">SMS messages from Echo Phone will appear here.</SimplePanel>;
-  if (view === "calls") return <SimplePanel styles={styles} title="Calls">Call history from Echo Phone will appear here.</SimplePanel>;
+  if (view === "messages") return <MessagesView styles={styles} connected={connected} events={events} />;
+  if (view === "calls") return <CallsView styles={styles} connected={connected} events={events} />;
   if (view === "activity") return <ActivityView styles={styles} events={events} />;
   if (view === "settings") return <SimplePanel styles={styles} title="Settings"><div className="setting-row"><Text>Desktop device ID</Text><Caption1>{status?.device_id ?? "Unavailable"}</Caption1></div><div className="setting-row"><Text>Certificate fingerprint</Text><Caption1 className="fingerprint">{status?.fingerprint ?? "Unavailable"}</Caption1></div></SimplePanel>;
   if (view === "help") return <SimplePanel styles={styles} title="Help & Support">Echo connects to your phone over the local Wi-Fi network. Pairing always requires confirmation on both devices.</SimplePanel>;
@@ -190,7 +196,7 @@ function renderView(view: View, styles: ReturnType<typeof useStyles>, status: St
 }
 
 function OverviewView({ styles, events, connected, deviceId, onOpenFiles }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[]; connected: boolean; deviceId: string; onOpenFiles: () => void }) {
-  return <><section className={styles.hero}><div className="connection-illustration" aria-hidden="true"><div className="monitor"><div /></div><div className="connection-dots"><i /><i /><i /></div><div className="phone"><span /><b /></div></div><h2 className={styles.heroTitle}>{connected ? "Echo Phone is connected" : "Waiting for Echo Phone"}</h2><Text className={styles.heroText}>{connected ? "Your phone is ready. Open files, check messages, or see recent activity from your device." : "Keep Echo open while the connection is being established."}</Text><Button icon={<FolderOpen24Regular />} className={styles.primaryAction} onClick={onOpenFiles}>Open files</Button></section><section className={styles.section}><h3 className={styles.sectionTitle}>Recent activity</h3><ActivityList styles={styles} events={events} /><div className="device-footer"><span>Device {deviceId}</span><span>Wi-Fi</span></div></section><section className={styles.section}><h3 className={styles.sectionTitle}>Now playing</h3><Text className={styles.muted}>No media playing on Echo Phone.</Text></section></>;
+  return <div className="tab-scroll"><section className={styles.hero}><div className="connection-illustration" aria-hidden="true"><div className="monitor"><div /></div><div className="connection-dots"><i /><i /><i /></div><div className="phone"><span /><b /></div></div><h2 className={styles.heroTitle}>{connected ? "Echo Phone is connected" : "Waiting for Echo Phone"}</h2><Text className={styles.heroText}>{connected ? "Your phone is ready. Open files, check messages, or see recent activity from your device." : "Keep Echo open while the connection is being established."}</Text><Button icon={<FolderOpen24Regular />} className={styles.primaryAction} onClick={onOpenFiles}>Open files</Button></section><div className="overview-device"><div className="device-footer"><span>Device {deviceId}</span><span>Wi-Fi</span></div></div><section className={styles.section}><h3 className={styles.sectionTitle}>Recent activity</h3><ActivityList styles={styles} events={events} /></section><section className={styles.section}><h3 className={styles.sectionTitle}>Now playing</h3><Text className={styles.muted}>No media playing on Echo Phone.</Text></section></div>;
 }
 
 type RemotePath = string & { readonly __remotePath: unique symbol };
@@ -418,14 +424,16 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
     if (entry.is_dir) void list(target);
     else void requestThumbnail(target);
   };
-  return <section className={styles.panel}>
+  return <section className={`${styles.panel} file-panel`}>
     <div className="files-header"><div><h2 className={styles.panelTitle}>Files</h2><Text className={styles.muted}>Browse the storage available on Echo Phone.</Text></div><Button icon={<ArrowLeft24Regular />} onClick={() => void list(parent)} disabled={!connected || busy || currentPath === REMOTE_STORAGE_ROOT}>Up</Button></div>
     <div className="remote-path"><input value={pathInput} onChange={(event) => setPathInput(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") submitPath(); }} aria-label="Remote path" /><Button appearance="primary" onClick={submitPath} disabled={!connected || busy}>{busy ? "Loading" : "List"}</Button><label className="upload-button">{pushBusy ? "Sending" : "Upload"}<input type="file" disabled={!connected || pushBusy} onChange={(event) => { const file = event.target.files?.[0]; if (file) void pushFile(file); event.currentTarget.value = ""; }} /></label></div>
     {message && <MessageBar intent={message.startsWith("File uploaded successfully") || message.startsWith("pull started") || message.startsWith("Transfer complete") ? "success" : "error"} className="message"><MessageBarBody>{message}</MessageBarBody><Button className="message-dismiss" appearance="subtle" icon={<Dismiss24Regular />} aria-label="Dismiss message" title="Dismiss message" onClick={() => setMessage(null)} /></MessageBar>}
     {thumbnail && <div className="thumbnail-preview"><Button className="preview-close" appearance="subtle" icon={<Dismiss24Regular />} aria-label="Close preview" title="Close preview" onClick={() => setThumbnail(null)} /><img src={thumbnail} alt="Remote file preview" /></div>}
     <div className={`file-table${dropActive ? " drop-active" : ""}`} role="table" aria-label="Remote files">
       <div className="file-row file-heading" role="row"><span>Name</span><span>Size</span><span>Modified</span><span>Actions</span></div>
-      {entries.map((entry) => { const target = childRemotePath(currentPath, entry.name); return <div className="file-row" role="row" key={entry.name}><button className="file-name" onClick={() => navigateToEntry(entry)} onDoubleClick={() => { if (target && !entry.is_dir) void downloadRemote(target); }}>{entry.is_dir ? <Folder24Regular /> : <DocumentFolder24Regular />}{entry.name}</button><span>{entry.is_dir ? "Folder" : formatBytes(entry.size_bytes)}</span><span>{formatDate(entry.modified_unix)}</span><span className="file-actions">{target && !entry.is_dir && <><Button appearance="primary" icon={<ArrowDownload24Regular />} onClick={() => void downloadRemote(target)}>Download</Button><Button appearance="subtle" onClick={() => void requestThumbnail(target)}>Preview</Button></>}</span></div>; })}
+      <div className="file-table-body">
+        {entries.map((entry) => { const target = childRemotePath(currentPath, entry.name); return <div className="file-row" role="row" key={entry.name}><button className="file-name" onClick={() => navigateToEntry(entry)} onDoubleClick={() => { if (target && !entry.is_dir) void downloadRemote(target); }}>{entry.is_dir ? <Folder24Regular /> : <DocumentFolder24Regular />}{entry.name}</button><span>{entry.is_dir ? "Folder" : formatBytes(entry.size_bytes)}</span><span>{formatDate(entry.modified_unix)}</span><span className="file-actions">{target && !entry.is_dir && <><Button appearance="primary" icon={<ArrowDownload24Regular />} onClick={() => void downloadRemote(target)}>Download</Button><Button appearance="subtle" onClick={() => void requestThumbnail(target)}>Preview</Button></>}</span></div>; })}
+      </div>
       {!busy && entries.length === 0 && <div className="file-empty">This folder is empty or has not been loaded yet.</div>}
     </div>
     {transfer && <div className="transfer-status"><div className="transfer-copy"><span>{transfer.name ? `${transfer.name} - ` : ""}{transfer.total ? `Transfer ${transfer.paused ? "paused" : "in progress"}: ${formatBytes(transfer.done)} / ${formatBytes(transfer.total)}` : "Negotiating transfer..."}</span>{transfer.total ? <ProgressBar value={Math.min(transfer.done / transfer.total, 1)} /> : <ProgressBar />}</div><span className="transfer-controls"><Button appearance="subtle" icon={transfer.paused ? <Play24Regular /> : <Pause24Regular />} aria-label={transfer.paused ? "Continue transfer" : "Pause transfer"} title={transfer.paused ? "Continue transfer" : "Pause transfer"} onClick={() => void controlTransfer(transfer.paused ? "resume_transfer" : "pause_transfer")} /><Button appearance="subtle" icon={<Dismiss24Regular />} aria-label="Cancel transfer" title="Cancel transfer" onClick={() => void controlTransfer("cancel_transfer")} /></span></div>}
@@ -471,11 +479,64 @@ function formatDate(timestamp: number) {
   return new Date(timestamp * 1000).toLocaleDateString();
 }
 
-function ActivityView({ styles, events }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[] }) { return <section><h2 className={styles.panelTitle}>Activity</h2><ActivityList styles={styles} events={events} /></section>; }
+function MessagesView({ styles, connected, events }: { styles: ReturnType<typeof useStyles>; connected: boolean; events: EchoEvent[] }) {
+  const [threads, setThreads] = useState<SmsThreadSummary[]>([]);
+  const [messages, setMessages] = useState<SmsMessage[]>([]);
+  const [selectedThread, setSelectedThread] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!connected) return;
+    if (events.some((event) => event.kind === "sms-threads" && event.sms_threads)) return;
+    invoke("request_sms_threads").catch((reason) => setError(String(reason)));
+  }, [connected, events]);
+  useEffect(() => {
+    const result = events.find((event) => event.kind === "sms-threads" && event.sms_threads);
+    if (result?.sms_threads) setThreads(result.sms_threads);
+    const messageResult = events.find((event) => event.kind === "sms-messages" && event.sms_messages);
+    if (messageResult?.sms_messages) setMessages(messageResult.sms_messages);
+    const received = events.find((event) => event.kind === "sms-received" && event.sms_messages);
+    if (received?.sms_messages) setMessages((current) => [...current, ...received.sms_messages!]);
+  }, [events]);
+  function openThread(threadId: string) {
+    setSelectedThread(threadId);
+    invoke("request_sms_messages", { threadId }).catch((reason) => setError(String(reason)));
+  }
+  return <section className={styles.panel}><div className="productivity-header"><div><h2 className={styles.panelTitle}>Messages</h2><Text className={styles.muted}>SMS from Echo Phone.</Text></div></div>{error && <MessageBar intent="error" className="message"><MessageBarBody>{error}</MessageBarBody></MessageBar>}<div className="productivity-layout"><div className="thread-list">{threads.map((thread) => <button className={`thread-row${selectedThread === thread.thread_id ? " selected" : ""}`} key={thread.thread_id} onClick={() => openThread(thread.thread_id)}><strong>{thread.display_name || thread.thread_id}</strong><span>{thread.last_body}</span><small>{formatDate(thread.timestamp_unix)}</small></button>)}{threads.length === 0 && <div className="file-empty">No SMS conversations.</div>}</div><div className="message-list">{messages.map((message) => <div className={`sms-row${message.outgoing ? " outgoing" : ""}`} key={message.id}><span>{message.body}</span><small>{formatDate(message.timestamp_unix)}</small></div>)}{selectedThread && messages.length === 0 && <div className="file-empty">No messages in this conversation.</div>}</div></div></section>;
+}
+
+function CallsView({ styles, connected, events }: { styles: ReturnType<typeof useStyles>; connected: boolean; events: EchoEvent[] }) {
+  const [calls, setCalls] = useState<CallLogEntry[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [callScrollTop, setCallScrollTop] = useState(0);
+  const callRowHeight = 96;
+  const overscan = 6;
+  const visibleRows = 12;
+  const firstVisibleCall = Math.max(0, Math.floor(callScrollTop / callRowHeight) - overscan);
+  const lastVisibleCall = Math.min(calls.length, firstVisibleCall + visibleRows + overscan * 2);
+  useEffect(() => {
+    if (!connected) return;
+    if (events.some((event) => event.kind === "call-log" && event.call_entries)) return;
+    invoke("request_call_log").catch((reason) => setError(String(reason)));
+  }, [connected, events]);
+  useEffect(() => {
+    const result = events.find((event) => event.kind === "call-log" && event.call_entries);
+    if (result?.call_entries) setCalls(result.call_entries);
+    const added = events.find((event) => event.kind === "call-log-entry" && event.call_entries);
+    if (added?.call_entries) setCalls((current) => [...added.call_entries!, ...current]);
+  }, [events]);
+  return <div className="tab-scroll"><section className={`${styles.panel} calls-panel`}><div className="productivity-header"><div><h2 className={styles.panelTitle}>Calls</h2><Text className={styles.muted}>Call history from Echo Phone.</Text></div></div>{error && <MessageBar intent="error" className="message"><MessageBarBody>{error}</MessageBarBody></MessageBar>}<div className="call-list calls-list-scroll" onScroll={(event) => setCallScrollTop(event.currentTarget.scrollTop)}><div className="call-list-inner" style={{ height: `${Math.max(calls.length * callRowHeight, 1)}px` }}>{calls.slice(firstVisibleCall, lastVisibleCall).map((call, offset) => { const index = firstVisibleCall + offset; return <div className={`call-row${call.direction === "missed" ? " missed" : ""}`} style={{ top: `${index * callRowHeight}px` }} key={`${call.number}-${call.timestamp_unix}-${index}`}><div><strong>{call.contact_name || call.number || "Unknown number"}</strong>{call.contact_name && <span className="call-number">{call.number}</span>}<span>{call.direction === "missed" ? "Missed call" : call.direction === "outgoing" ? `Outgoing call · ${call.duration_seconds}s` : `Incoming call · ${call.duration_seconds}s`}</span></div><small>{formatDate(call.timestamp_unix)}</small></div>; })}</div>{calls.length === 0 && <div className="file-empty">No call history.</div>}</div></section></div>;
+}
+
+function ActivityView({ styles, events }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[] }) { return <div className="tab-scroll"><section><h2 className={styles.panelTitle}>Activity</h2><ActivityList styles={styles} events={events} /></section></div>; }
 function ActivityList({ styles, events }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[] }) { return <div className={styles.activity}>{events.slice(0, 8).map((event, index) => { const item = activityItem(event); const Icon = item.icon; return <div className={styles.activityRow} key={`${event.message}-${index}`}><div className={styles.activityIcon}><Icon /></div><div className={styles.activityCopy}><span className={styles.activityTitle}>{item.title}</span><span className={styles.activityDetail}>{item.detail}</span></div><span className={styles.activityTime}>{index === 0 ? "Just now" : `${index} min ago`}</span></div>; })}{events.length === 0 && <Caption1 className={styles.muted}>Nothing new</Caption1>}</div>; }
 function SimplePanel({ styles, title, children }: { styles: ReturnType<typeof useStyles>; title: string; children: ReactNode }) { return <section className={styles.panel}><h2 className={styles.panelTitle}>{title}</h2><Text className={styles.muted}>{children}</Text></section>; }
 
 function activityItem(event: EchoEvent) {
+  if (event.kind === "sms-threads") return { icon: Chat24Regular, title: "Messages updated", detail: `${event.sms_threads?.length ?? 0} conversations available.` };
+  if (event.kind === "sms-messages") return { icon: Chat24Regular, title: "Conversation loaded", detail: `${event.sms_messages?.length ?? 0} messages available.` };
+  if (event.kind === "sms-received") return { icon: Chat24Regular, title: "New SMS received", detail: "A new message arrived on Echo Phone." };
+  if (event.kind === "call-log") return { icon: Call24Regular, title: "Call history updated", detail: `${event.call_entries?.length ?? 0} calls available.` };
+  if (event.kind === "call-log-entry") return { icon: Call24Regular, title: "New call recorded", detail: "A new call entry arrived from Echo Phone." };
   if (event.kind === "pairing-required") return { icon: DismissCircle24Regular, title: "New device pairing request", detail: "Confirmation is required on both devices." };
   if (event.kind === "pairing-confirmed") return { icon: Chat24Regular, title: "Device paired", detail: "Echo Phone is now trusted." };
   if (event.kind === "state-changed") return { icon: ChartMultiple24Regular, title: "Connection updated", detail: event.state ?? "Connection state changed." };

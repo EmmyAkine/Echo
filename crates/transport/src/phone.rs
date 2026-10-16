@@ -39,6 +39,12 @@ pub fn set_heartbeat_visible(on: bool) {
 pub type StatusSink = Arc<dyn Fn(&str) + Send + Sync>;
 pub type ThumbnailProvider = Arc<dyn Fn(&str, u32) -> std::io::Result<Vec<u8>> + Send + Sync>;
 
+pub struct ProductivityProvider {
+    pub sms_threads: Arc<dyn Fn() -> Result<Vec<protocol::SmsThreadSummary>, String> + Send + Sync>,
+    pub sms_messages: Arc<dyn Fn(String) -> Result<Vec<protocol::SmsMessage>, String> + Send + Sync>,
+    pub call_log: Arc<dyn Fn() -> Result<Vec<protocol::CallLogEntry>, String> + Send + Sync>,
+}
+
 struct IncomingTransfer {
     final_path: PathBuf,
     temp_path: PathBuf,
@@ -245,11 +251,36 @@ pub async fn run_phone_with_thumbnail_provider(
     identity: &dyn IdentityStore,
     name: &str,
     tls: Arc<ServerConfig>,
+    shutdown: mpsc::UnboundedReceiver<()>,
+    status: Option<StatusSink>,
+    pairing: PairingContext,
+    pairing_mode: Arc<PairingMode>,
+    thumbnail_provider: Option<ThumbnailProvider>,
+) {
+    run_phone_with_providers(
+        identity,
+        name,
+        tls,
+        shutdown,
+        status,
+        pairing,
+        pairing_mode,
+        thumbnail_provider,
+        None,
+    )
+    .await;
+}
+
+pub async fn run_phone_with_providers(
+    identity: &dyn IdentityStore,
+    name: &str,
+    tls: Arc<ServerConfig>,
     mut shutdown: mpsc::UnboundedReceiver<()>,
     status: Option<StatusSink>,
     pairing: PairingContext,
     pairing_mode: Arc<PairingMode>,
     thumbnail_provider: Option<ThumbnailProvider>,
+    productivity_provider: Option<Arc<ProductivityProvider>>,
 ) {
     let udp = match tokio::net::UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)).await {
         Ok(s) => s,
@@ -341,6 +372,7 @@ pub async fn run_phone_with_thumbnail_provider(
                         pairing.clone(),
                         pairing_mode.clone(),
                         thumbnail_provider.clone(),
+                        productivity_provider.clone(),
                     ));
                 }
             }
@@ -355,6 +387,7 @@ pub async fn run_phone_with_thumbnail_provider(
                         pairing.clone(),
                         pairing_mode.clone(),
                         thumbnail_provider.clone(),
+                        productivity_provider.clone(),
                     ));
                 }
             }
@@ -371,6 +404,7 @@ async fn accept_phone_connection(
     pairing: PairingContext,
     pairing_mode: Arc<PairingMode>,
     thumbnail_provider: Option<ThumbnailProvider>,
+    productivity_provider: Option<Arc<ProductivityProvider>>,
 ) {
     tracing::info!(%peer, "accepted TCP connection");
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
@@ -390,6 +424,7 @@ async fn accept_phone_connection(
         &pairing,
         pairing_mode,
         thumbnail_provider,
+        productivity_provider,
     )
     .await;
 }
@@ -407,6 +442,7 @@ async fn handle_phone_connection(
     pairing: &PairingContext,
     pairing_mode: Arc<PairingMode>,
     thumbnail_provider: Option<ThumbnailProvider>,
+    productivity_provider: Option<Arc<ProductivityProvider>>,
 ) {
     // Milestone 13: before any `Hello`, get the peer's cert fingerprint from
     // the completed TLS session and check the trust store. The phone side
@@ -645,17 +681,53 @@ async fn handle_phone_connection(
                     report(status, &format!("NOTIFICATION_DISMISSED {id}"));
                 }
                 Ok(Event::SmsThreadsRequested) => {
+                    tracing::info!("SMS threads request received on phone");
+                    let threads = match productivity_provider.as_ref() {
+                        Some(provider) => match (provider.sms_threads)() {
+                            Ok(threads) => {
+                                tracing::info!(count = threads.len(), "SMS threads query succeeded");
+                                threads
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "SMS threads query failed");
+                                Vec::new()
+                            }
+                        },
+                        None => {
+                            tracing::warn!("SMS threads provider is unavailable");
+                            Vec::new()
+                        }
+                    };
                     let _ = conn.send(Packet::SmsThreadList {
-                        threads: Vec::new(),
+                        threads: threads.clone(),
                     });
-                    report(status, "SMS_THREADS_REQUESTED empty response");
+                    tracing::info!(count = threads.len(), "SMS threads response sent");
+                    report(status, "SMS_THREADS_REQUESTED");
                 }
                 Ok(Event::SmsMessagesRequested { thread_id }) => {
+                    tracing::info!(%thread_id, "SMS messages request received on phone");
+                    let messages = match productivity_provider.as_ref() {
+                        Some(provider) => match (provider.sms_messages)(thread_id.clone()) {
+                            Ok(messages) => {
+                                tracing::info!(%thread_id, count = messages.len(), "SMS messages query succeeded");
+                                messages
+                            }
+                            Err(error) => {
+                                tracing::warn!(%thread_id, %error, "SMS messages query failed");
+                                Vec::new()
+                            }
+                        },
+                        None => {
+                            tracing::warn!(%thread_id, "SMS messages provider is unavailable");
+                            Vec::new()
+                        }
+                    };
                     let _ = conn.send(Packet::SmsMessages {
                         thread_id: thread_id.clone(),
-                        messages: Vec::new(),
+                        messages: messages.clone(),
                     });
-                    report(status, &format!("SMS_MESSAGES_REQUESTED {thread_id} empty response"));
+                    tracing::info!(%thread_id, count = messages.len(), "SMS messages response sent");
+                    report(status, &format!("SMS_MESSAGES_REQUESTED {thread_id}"));
                 }
                 Ok(Event::SendSmsRequested { to, body }) => {
                     let _ = conn.send(Packet::Error {
@@ -667,10 +739,28 @@ async fn handle_phone_connection(
                     report(status, &format!("SEND_SMS_REQUESTED {to}"));
                 }
                 Ok(Event::CallLogRequested) => {
+                    tracing::info!("Call log request received on phone");
+                    let entries = match productivity_provider.as_ref() {
+                        Some(provider) => match (provider.call_log)() {
+                            Ok(entries) => {
+                                tracing::info!(count = entries.len(), "Call log query succeeded");
+                                entries
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "Call log query failed");
+                                Vec::new()
+                            }
+                        },
+                        None => {
+                            tracing::warn!("Call log provider is unavailable");
+                            Vec::new()
+                        }
+                    };
                     let _ = conn.send(Packet::CallLogEntries {
-                        entries: Vec::new(),
+                        entries: entries.clone(),
                     });
-                    report(status, "CALL_LOG_REQUESTED empty response");
+                    tracing::info!(count = entries.len(), "Call log response sent");
+                    report(status, "CALL_LOG_REQUESTED");
                 }
                 Ok(Event::ClipboardUpdateReceived {
                     content_type,

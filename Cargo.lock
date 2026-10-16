@@ -39,6 +39,7 @@ dependencies = [
  "ed25519-dalek",
  "jni",
  "log",
+ "serde_json",
  "tokio",
  "tracing",
  "transport",
