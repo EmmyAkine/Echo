@@ -37,6 +37,7 @@ pub struct EchoApp {
     event_tx: tokio::sync::broadcast::Sender<Event>,
     control: PairingControl,
     active_outgoing: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Packet>>>>,
+    active_transfer: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Packet>>>>,
 }
 
 impl EchoApp {
@@ -81,6 +82,7 @@ impl EchoApp {
             event_tx,
             control: PairingControl::new(),
             active_outgoing: Arc::new(Mutex::new(None)),
+            active_transfer: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -128,8 +130,18 @@ impl EchoApp {
 
     /// Send a protocol packet on the current connected session.
     pub fn send_packet(&self, packet: Packet) -> std::io::Result<()> {
-        let sender = self
-            .active_outgoing
+        Self::send_from_slot(&self.active_outgoing, packet)
+    }
+
+    pub fn send_transfer_packet(&self, packet: Packet) -> std::io::Result<()> {
+        Self::send_from_slot(&self.active_transfer, packet)
+    }
+
+    fn send_from_slot(
+        slot: &Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Packet>>>>,
+        packet: Packet,
+    ) -> std::io::Result<()> {
+        let sender = slot
             .lock()
             .ok()
             .and_then(|guard| guard.clone())
@@ -151,7 +163,8 @@ impl EchoApp {
             self.tls_client.clone(),
             pairing,
         )
-        .with_active_outgoing(self.active_outgoing.clone());
+        .with_active_outgoing(self.active_outgoing.clone())
+        .with_active_transfer(self.active_transfer.clone());
         let event_tx = self.event_tx.clone();
         tokio::spawn(async move { manager.run(event_tx).await })
     }

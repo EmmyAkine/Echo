@@ -11,7 +11,7 @@
 //! Device identity is persisted into app-private storage. Kotlin supplies the
 //! directory path (Rust cannot call `Context.getFilesDir()` itself).
 
-use jni::objects::{GlobalRef, JObject, JString, JValue};
+use jni::objects::{GlobalRef, JByteArray, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jobject, jstring};
 use jni::{JNIEnv, JavaVM};
 use std::path::PathBuf;
@@ -150,6 +150,110 @@ fn maybe_emit(vm: &JavaVM, callback: &GlobalRef, line: &str) {
     }
 }
 
+fn android_video_thumbnail(
+    vm: &JavaVM,
+    path: &str,
+    max_dimension: u32,
+) -> std::io::Result<Vec<u8>> {
+    let mut env = vm.attach_current_thread_as_daemon().map_err(jni_error)?;
+    let retriever = env
+        .new_object("android/media/MediaMetadataRetriever", "()V", &[])
+        .map_err(jni_error)?;
+    let source = env.new_string(path).map_err(jni_error)?;
+    env.call_method(
+        &retriever,
+        "setDataSource",
+        "(Ljava/lang/String;)V",
+        &[JValue::Object(&source)],
+    )
+    .map_err(jni_error)?;
+    let bitmap = env
+        .call_method(
+            &retriever,
+            "getFrameAtTime",
+            "(JI)Landroid/graphics/Bitmap;",
+            &[JValue::Long(0), JValue::Int(2)],
+        )
+        .map_err(jni_error)?
+        .l()
+        .map_err(jni_error)?;
+    if bitmap.is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "video has no decodable frame",
+        ));
+    }
+    let width = env
+        .call_method(&bitmap, "getWidth", "()I", &[])
+        .map_err(jni_error)?
+        .i()
+        .map_err(jni_error)? as u32;
+    let height = env
+        .call_method(&bitmap, "getHeight", "()I", &[])
+        .map_err(jni_error)?
+        .i()
+        .map_err(jni_error)? as u32;
+    let thumbnail = if max_dimension > 0 && width.max(height) > max_dimension {
+        let scale = max_dimension as f32 / width.max(height) as f32;
+        let scaled_width = ((width as f32 * scale).round() as i32).max(1);
+        let scaled_height = ((height as f32 * scale).round() as i32).max(1);
+        env.call_static_method(
+            "android/graphics/Bitmap",
+            "createScaledBitmap",
+            "(Landroid/graphics/Bitmap;IIZ)Landroid/graphics/Bitmap;",
+            &[
+                JValue::Object(&bitmap),
+                JValue::Int(scaled_width),
+                JValue::Int(scaled_height),
+                JValue::Bool(1),
+            ],
+        )
+        .map_err(jni_error)?
+        .l()
+        .map_err(jni_error)?
+    } else {
+        bitmap
+    };
+    let output = env
+        .new_object("java/io/ByteArrayOutputStream", "()V", &[])
+        .map_err(jni_error)?;
+    let jpeg = env
+        .get_static_field(
+            "android/graphics/Bitmap$CompressFormat",
+            "JPEG",
+            "Landroid/graphics/Bitmap$CompressFormat;",
+        )
+        .map_err(jni_error)?
+        .l()
+        .map_err(jni_error)?;
+    let compressed = env
+        .call_method(
+            &thumbnail,
+            "compress",
+            "(Landroid/graphics/Bitmap$CompressFormat;ILjava/io/OutputStream;)Z",
+            &[JValue::Object(&jpeg), JValue::Int(75), JValue::Object(&output)],
+        )
+        .map_err(jni_error)?
+        .z()
+        .map_err(jni_error)?;
+    if !compressed {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Android could not encode video frame",
+        ));
+    }
+    let bytes = env
+        .call_method(&output, "toByteArray", "()[B", &[])
+        .map_err(jni_error)?
+        .l()
+        .map_err(jni_error)?;
+    env.convert_byte_array(JByteArray::from(bytes)).map_err(jni_error)
+}
+
+fn jni_error(error: jni::errors::Error) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
+}
+
 /// Start the phone-side Echo lifecycle on a background thread.
 ///
 /// `storage_path` is the app-private directory (typically
@@ -173,11 +277,12 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_startEchoService<'local>
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let status = build_status_sink(&mut env, listener);
-    start_phone_role(path, status);
+    let thumbnail_vm = env.get_java_vm().ok();
+    start_phone_role(path, status, thumbnail_vm);
 }
 
 /// Spawn a thread that runs the shared phone role until shutdown fires.
-fn start_phone_role(storage_path: String, status: Option<StatusSink>) {
+fn start_phone_role(storage_path: String, status: Option<StatusSink>, thumbnail_vm: Option<JavaVM>) {
     // Make Rust logs visible in Logcat (idempotent; only the first call does
     // anything). Without this, tracing::info! from transport::phone is dropped.
     logcat::init();
@@ -239,6 +344,12 @@ fn start_phone_role(storage_path: String, status: Option<StatusSink>) {
     // so discovery/connect gate on it.
     let mode = Arc::new(transport::pairing_mode::PairingMode::new());
     *pairing_mode().lock().unwrap() = Some(mode.clone());
+    let thumbnail_provider: Option<transport::phone::ThumbnailProvider> = thumbnail_vm.map(|vm| {
+        let provider: transport::phone::ThumbnailProvider = Arc::new(move |path: &str, max_dimension: u32| {
+            android_video_thumbnail(&vm, path, max_dimension)
+        });
+        provider
+    });
 
     std::thread::Builder::new()
         .name("echo-phone-role".to_string())
@@ -253,8 +364,15 @@ fn start_phone_role(storage_path: String, status: Option<StatusSink>) {
                     return;
                 }
             };
-            rt.block_on(transport::phone::run_phone(
-                &identity, "Echo Phone", tls_server, rx, status, pairing, mode,
+            rt.block_on(transport::phone::run_phone_with_thumbnail_provider(
+                &identity,
+                "Echo Phone",
+                tls_server,
+                rx,
+                status,
+                pairing,
+                mode,
+                thumbnail_provider,
             ));
             *shutdown_tx().lock().unwrap() = None;
             *pairing_control().lock().unwrap() = None;
@@ -332,4 +450,3 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_enablePairingMode<'local
         mode.open(Duration::from_secs(secs));
     }
 }
-

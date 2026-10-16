@@ -216,6 +216,12 @@ pub enum Packet {
     MediaCommand {
         action: MediaAction,
     },
+    /// Request a remote endpoint to stream one file back using the transfer
+    /// packets above.
+    FileRequest {
+        transfer_id: Uuid,
+        path: String,
+    },
 }
 
 /// Error raised while decoding a frame from raw bytes.
@@ -315,6 +321,7 @@ impl Packet {
     pub const TYPE_CLIPBOARD_UPDATE: u8 = 0x1D;
     pub const TYPE_MEDIA_STATE_CHANGED: u8 = 0x1E;
     pub const TYPE_MEDIA_COMMAND: u8 = 0x1F;
+    pub const TYPE_FILE_REQUEST: u8 = 0x20;
 
     /// The stable [`u8`] discriminant this variant is serialized with.
     pub fn packet_type_id(&self) -> u8 {
@@ -350,6 +357,7 @@ impl Packet {
             Packet::ClipboardUpdate { .. } => Self::TYPE_CLIPBOARD_UPDATE,
             Packet::MediaStateChanged { .. } => Self::TYPE_MEDIA_STATE_CHANGED,
             Packet::MediaCommand { .. } => Self::TYPE_MEDIA_COMMAND,
+            Packet::FileRequest { .. } => Self::TYPE_FILE_REQUEST,
         }
     }
 
@@ -387,6 +395,7 @@ impl Packet {
                 | Self::TYPE_CLIPBOARD_UPDATE
                 | Self::TYPE_MEDIA_STATE_CHANGED
                 | Self::TYPE_MEDIA_COMMAND
+                | Self::TYPE_FILE_REQUEST
         )
     }
 }
@@ -575,6 +584,10 @@ mod tests {
                 transfer_id: sample_transfer_id(),
                 path: "/Download/archive.zip".to_string(),
                 size_bytes: 98_765,
+            },
+            Packet::FileRequest {
+                transfer_id: sample_transfer_id(),
+                path: "/Download/archive.zip".to_string(),
             },
             Packet::FileAccept {
                 transfer_id: sample_transfer_id(),

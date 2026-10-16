@@ -23,7 +23,11 @@ pub enum ControlCommand {
     Subscribe,
     List { path: String },
     Thumbnail { path: String, max_dimension: u32 },
-    Push { path: PathBuf },
+    Push { path: PathBuf, remote_path: String },
+    Pull {
+        remote_path: String,
+        local_path: Option<PathBuf>,
+    },
     SendPacket { packet: Packet },
     Shutdown,
     PairConfirm,
@@ -41,9 +45,26 @@ impl ControlCommand {
                 path,
                 max_dimension,
             } => format!("THUMBNAIL\t{max_dimension}\t{}\n", escape(path)),
-            ControlCommand::Push { path } => {
-                format!("PUSH\t{}\n", escape(&path.to_string_lossy()))
+            ControlCommand::Push { path, remote_path } => {
+                format!(
+                    "PUSH\t{}\t{}\n",
+                    escape(&path.to_string_lossy()),
+                    escape(remote_path)
+                )
             }
+            ControlCommand::Pull {
+                remote_path,
+                local_path,
+            } => format!(
+                "PULL\t{}\t{}\n",
+                escape(remote_path),
+                escape(
+                    &local_path
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )
+            ),
             ControlCommand::SendPacket { packet } => match bincode::serialize(packet) {
                 Ok(bytes) => format!("PACKET\t{}\n", bytes_to_hex(&bytes)),
                 Err(e) => response_err(&format!("packet serialization failed: {e}")),
@@ -76,8 +97,17 @@ impl ControlCommand {
                 })
             }
             Some("PUSH") => Ok(ControlCommand::Push {
-                path: PathBuf::from(unescape(parts.next().ok_or("PUSH missing path")?)?),
+                path: PathBuf::from(unescape(parts.next().ok_or("PUSH missing local path")?)?),
+                remote_path: unescape(parts.next().ok_or("PUSH missing remote path")?)?,
             }),
+            Some("PULL") => {
+                let remote_path = unescape(parts.next().ok_or("PULL missing remote path")?)?;
+                let local_path = unescape(parts.next().ok_or("PULL missing local path")?)?;
+                Ok(ControlCommand::Pull {
+                    remote_path,
+                    local_path: (!local_path.is_empty()).then_some(PathBuf::from(local_path)),
+                })
+            }
             Some("PACKET") => {
                 let bytes = hex_to_bytes(parts.next().ok_or("PACKET missing payload")?)?;
                 let packet = bincode::deserialize::<Packet>(&bytes)
@@ -180,7 +210,7 @@ fn send_command_to_addr(addr: &str, command: &ControlCommand) -> std::io::Result
     })?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250))?;
     let read_timeout = match command {
-        ControlCommand::Push { .. } => Duration::from_secs(35),
+        ControlCommand::Push { .. } | ControlCommand::Pull { .. } => Duration::from_secs(35),
         _ => Duration::from_secs(2),
     };
     stream.set_read_timeout(Some(read_timeout))?;

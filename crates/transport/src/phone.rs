@@ -9,17 +9,17 @@
 use crate::keys;
 use crate::pairing_mode::PairingMode;
 use crate::trust::{self, PairingContext, PairingOutcome};
-use crate::{Connection, Event, IdentityStore, DISCOVERY_PORT, TCP_PORT};
-use protocol::{Capabilities, Packet, Platform, MAX_THUMBNAIL_SIZE, PROTOCOL_VERSION};
+use crate::{Connection, Event, IdentityStore, DISCOVERY_PORT, FILE_TRANSFER_PORT, TCP_PORT};
+use protocol::{Capabilities, Packet, Platform, MAX_CHUNK_SIZE, MAX_THUMBNAIL_SIZE, PROTOCOL_VERSION};
 use rustls::ServerConfig;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Cursor;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 /// Controls whether heartbeats are mirrored to the platform UI sink via
 /// `report(...)`. Off by default because heartbeats fire every few seconds and
@@ -37,6 +37,7 @@ pub fn set_heartbeat_visible(on: bool) {
 /// Optional hook to report lifecycle milestones (running/connected/stopped) to
 /// a platform UI (e.g. the Android service's notification). `None` logs only.
 pub type StatusSink = Arc<dyn Fn(&str) + Send + Sync>;
+pub type ThumbnailProvider = Arc<dyn Fn(&str, u32) -> std::io::Result<Vec<u8>> + Send + Sync>;
 
 struct IncomingTransfer {
     final_path: PathBuf,
@@ -45,6 +46,16 @@ struct IncomingTransfer {
     next_sequence: u32,
     bytes_done: u64,
     bytes_total: u64,
+}
+
+struct OutgoingTransfer {
+    transfer_id: uuid::Uuid,
+    file: File,
+    bytes_total: u64,
+    next_sequence: u32,
+    acked_sequence: u32,
+    accepted: bool,
+    complete_sent: bool,
 }
 
 fn report(status: &Option<StatusSink>, msg: &str) {
@@ -76,18 +87,68 @@ fn directory_entries(path: &str) -> std::io::Result<Vec<protocol::DirEntry>> {
 }
 
 fn incoming_transfer_paths(path: &str) -> std::io::Result<(PathBuf, PathBuf)> {
-    let base = std::env::var_os("ECHO_PHONE_RECEIVE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_receive_dir);
-    std::fs::create_dir_all(&base)?;
-    let name = PathBuf::from(path)
+    let configured_base = std::env::var_os("ECHO_PHONE_RECEIVE_DIR").map(PathBuf::from);
+    let base = configured_base.clone().unwrap_or_else(default_receive_dir);
+    let remote = PathBuf::from(path);
+    let name = remote
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "received.bin".to_string());
-    let final_path = base.join(name);
+    let final_dir = if configured_base.is_some() {
+        base
+    } else if path.starts_with("/storage/emulated/0/") {
+        let relative_parent = remote
+            .parent()
+            .and_then(|parent| parent.strip_prefix("/storage/emulated/0").ok())
+            .unwrap_or_else(|| std::path::Path::new(""));
+        if base == PathBuf::from("/storage/emulated/0/Download") {
+            remote.parent().unwrap_or(&base).to_path_buf()
+        } else {
+            base.join(relative_parent)
+        }
+    } else {
+        base
+    };
+    std::fs::create_dir_all(&final_dir)?;
+    let final_path = final_dir.join(name);
     let temp_path = final_path.with_extension("echo-part");
     Ok((final_path, temp_path))
+}
+
+fn pump_outgoing(conn: &Connection, transfer: &mut OutgoingTransfer) -> Result<(), String> {
+    if !transfer.accepted || transfer.complete_sent {
+        return Ok(());
+    }
+    let total = transfer.bytes_total.div_ceil(MAX_CHUNK_SIZE as u64) as u32;
+    while transfer.next_sequence < total
+        && transfer.next_sequence.saturating_sub(transfer.acked_sequence) < 8
+    {
+        let start = transfer.next_sequence as usize * MAX_CHUNK_SIZE;
+        let remaining = transfer.bytes_total.saturating_sub(start as u64) as usize;
+        let chunk_len = remaining.min(MAX_CHUNK_SIZE);
+        let mut data = vec![0u8; chunk_len];
+        transfer
+            .file
+            .seek(SeekFrom::Start(start as u64))
+            .and_then(|_| transfer.file.read_exact(&mut data))
+            .map_err(|error| format!("phone could not read file chunk: {error}"))?;
+        conn.send(Packet::FileChunk {
+            transfer_id: transfer.transfer_id,
+            sequence: transfer.next_sequence,
+            data,
+        })
+        .map_err(|_| "phone could not send file chunk".to_owned())?;
+        transfer.next_sequence += 1;
+    }
+    if transfer.acked_sequence == total && !transfer.complete_sent {
+        conn.send(Packet::FileComplete {
+            transfer_id: transfer.transfer_id,
+        })
+        .map_err(|_| "phone could not complete file transfer".to_owned())?;
+        transfer.complete_sent = true;
+    }
+    Ok(())
 }
 
 fn default_receive_dir() -> PathBuf {
@@ -124,6 +185,17 @@ fn thumbnail_jpeg(path: &str, max_dimension: u32) -> std::io::Result<Vec<u8>> {
     }
 }
 
+fn is_video_path(path: &str) -> bool {
+    matches!(
+        std::path::Path::new(path)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(|extension| extension.to_ascii_lowercase())
+            .as_deref(),
+        Some("3gp" | "avi" | "m4v" | "mkv" | "mov" | "mp4" | "webm")
+    )
+}
+
 /// Build the `DeviceInfo` advertisement a phone replies to discovery with.
 pub fn device_info(identity: &dyn IdentityStore, name: &str) -> Packet {
     Packet::DeviceInfo {
@@ -150,10 +222,33 @@ pub async fn run_phone(
     identity: &dyn IdentityStore,
     name: &str,
     tls: Arc<ServerConfig>,
+    shutdown: mpsc::UnboundedReceiver<()>,
+    status: Option<StatusSink>,
+    pairing: PairingContext,
+    pairing_mode: Arc<PairingMode>,
+) {
+    run_phone_with_thumbnail_provider(
+        identity,
+        name,
+        tls,
+        shutdown,
+        status,
+        pairing,
+        pairing_mode,
+        None,
+    )
+    .await;
+}
+
+pub async fn run_phone_with_thumbnail_provider(
+    identity: &dyn IdentityStore,
+    name: &str,
+    tls: Arc<ServerConfig>,
     mut shutdown: mpsc::UnboundedReceiver<()>,
     status: Option<StatusSink>,
     pairing: PairingContext,
     pairing_mode: Arc<PairingMode>,
+    thumbnail_provider: Option<ThumbnailProvider>,
 ) {
     let udp = match tokio::net::UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)).await {
         Ok(s) => s,
@@ -173,6 +268,19 @@ pub async fn run_phone(
             return;
         }
     };
+    let transfer_listener = match tokio::net::TcpListener::bind(("0.0.0.0", FILE_TRANSFER_PORT)).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::error!(error = %error, "failed to bind file transfer port; phone role cannot start");
+            return;
+        }
+    };
+    let stop = Arc::new(Notify::new());
+    let stop_signal = stop.clone();
+    tokio::spawn(async move {
+        let _ = shutdown.recv().await;
+        stop_signal.notify_waiters();
+    });
     let info = device_info(identity, name);
     report(
         &status,
@@ -185,7 +293,7 @@ pub async fn run_phone(
     let mut buf = vec![0u8; 1024];
     loop {
         tokio::select! {
-            _ = shutdown.recv() => {
+            _ = stop.notified() => {
                 tracing::info!("phone role shutting down");
                 report(&status, "stopped");
                 break;
@@ -222,39 +330,67 @@ pub async fn run_phone(
                 }
             }
             res = tcp_listener.accept() => {
-                let (stream, peer) = match res {
-                    Ok(x) => x,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "tcp accept failed");
-                        continue;
-                    }
-                };
-                tracing::info!(%peer, "accepted TCP connection");
-                let acceptor = tokio_rustls::TlsAcceptor::from(tls.clone());
-                let tls_stream = match acceptor.accept(stream).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::warn!(error = %e, %peer, "TLS accept/handshake failed");
-                        continue;
-                    }
-                };
-                tracing::info!(%peer, "TLS handshake complete");
-                // Unify the server-side TLS stream type so the shared
-                // `handle_phone_connection` (and `Connection`) don't care which
-                // side produced it.
-                let unified: tokio_rustls::TlsStream<tokio::net::TcpStream> =
-                    tokio_rustls::TlsStream::Server(tls_stream);
-                handle_phone_connection(
-                    unified,
-                    &mut shutdown,
-                    &status,
-                    &pairing,
-                    pairing_mode.clone(),
-                )
-                .await;
+                if let Ok((stream, peer)) = res {
+                    tokio::spawn(accept_phone_connection(
+                        stream,
+                        peer,
+                        tls.clone(),
+                        stop.clone(),
+                        status.clone(),
+                        pairing.clone(),
+                        pairing_mode.clone(),
+                        thumbnail_provider.clone(),
+                    ));
+                }
+            }
+            res = transfer_listener.accept() => {
+                if let Ok((stream, peer)) = res {
+                    tokio::spawn(accept_phone_connection(
+                        stream,
+                        peer,
+                        tls.clone(),
+                        stop.clone(),
+                        status.clone(),
+                        pairing.clone(),
+                        pairing_mode.clone(),
+                        thumbnail_provider.clone(),
+                    ));
+                }
             }
         }
     }
+}
+
+async fn accept_phone_connection(
+    stream: tokio::net::TcpStream,
+    peer: std::net::SocketAddr,
+    tls: Arc<ServerConfig>,
+    stop: Arc<Notify>,
+    status: Option<StatusSink>,
+    pairing: PairingContext,
+    pairing_mode: Arc<PairingMode>,
+    thumbnail_provider: Option<ThumbnailProvider>,
+) {
+    tracing::info!(%peer, "accepted TCP connection");
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls);
+    let tls_stream = match acceptor.accept(stream).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            tracing::warn!(error = %error, %peer, "TLS accept/handshake failed");
+            return;
+        }
+    };
+    tracing::info!(%peer, "TLS handshake complete");
+    let unified = tokio_rustls::TlsStream::Server(tls_stream);
+    handle_phone_connection(
+        unified,
+        stop,
+        &status,
+        &pairing,
+        pairing_mode,
+        thumbnail_provider,
+    )
+    .await;
 }
 
 /// Serve one manager-initiated TLS connection from the phone side: run the M13
@@ -265,10 +401,11 @@ pub async fn run_phone(
 /// the framing/message code never sees plaintext.
 async fn handle_phone_connection(
     stream: tokio_rustls::TlsStream<tokio::net::TcpStream>,
-    shutdown_rx: &mut mpsc::UnboundedReceiver<()>,
+    stop: Arc<Notify>,
     status: &Option<StatusSink>,
     pairing: &PairingContext,
     pairing_mode: Arc<PairingMode>,
+    thumbnail_provider: Option<ThumbnailProvider>,
 ) {
     // Milestone 13: before any `Hello`, get the peer's cert fingerprint from
     // the completed TLS session and check the trust store. The phone side
@@ -367,16 +504,15 @@ async fn handle_phone_connection(
     let mut events = conn.subscribe();
     let sender = conn.outgoing_sender();
     let mut incoming: HashMap<uuid::Uuid, IncomingTransfer> = HashMap::new();
+    let mut outgoing: HashMap<uuid::Uuid, OutgoingTransfer> = HashMap::new();
     let _ = conn.send(Packet::Hello);
     tracing::info!("sent Hello; awaiting manager handshake and heartbeats");
 
     loop {
         tokio::select! {
-            shutdown = shutdown_rx.recv() => {
-                if shutdown.is_some() {
-                    tracing::info!("clean shutdown requested; sending Goodbye");
-                    let _ = conn.send(Packet::Goodbye);
-                }
+            _ = stop.notified() => {
+                tracing::info!("clean shutdown requested; sending Goodbye");
+                let _ = conn.send(Packet::Goodbye);
                 return;
             }
             res = events.recv() => match res {
@@ -414,8 +550,16 @@ async fn handle_phone_connection(
                     max_dimension,
                 }) => {
                     let sender = sender.clone();
+                    let thumbnail_provider = thumbnail_provider.clone();
                     tokio::task::spawn_blocking(move || {
-                        let packet = match thumbnail_jpeg(&path, max_dimension) {
+                        let thumbnail = is_video_path(&path)
+                            .then(|| thumbnail_provider.as_ref().map(|provider| provider(&path, max_dimension)))
+                            .flatten();
+                        let result = match thumbnail {
+                            Some(result) => result,
+                            None => thumbnail_jpeg(&path, max_dimension),
+                        };
+                        let packet = match result {
                             Ok(jpeg_bytes) => Packet::ThumbnailData { path, jpeg_bytes },
                             Err(e) => Packet::Error {
                                 message: format!("thumbnail failed for {path}: {e}"),
@@ -423,6 +567,63 @@ async fn handle_phone_connection(
                         };
                         let _ = sender.send(packet);
                     });
+                }
+                Ok(Event::FileRequestReceived { transfer_id, path }) => {
+                    match std::fs::File::open(&path).and_then(|file| {
+                        file.metadata().map(|metadata| (file, metadata.len()))
+                    }) {
+                        Ok((file, size_bytes)) => {
+                            let offer_path = path.clone();
+                            outgoing.insert(
+                                transfer_id,
+                                OutgoingTransfer {
+                                    transfer_id,
+                                    file,
+                                    bytes_total: size_bytes,
+                                    next_sequence: 0,
+                                    acked_sequence: 0,
+                                    accepted: false,
+                                    complete_sent: false,
+                                },
+                            );
+                            if conn
+                                .send(Packet::FileOffer {
+                                    transfer_id,
+                                    path: offer_path,
+                                    size_bytes,
+                                })
+                                .is_err()
+                            {
+                                outgoing.remove(&transfer_id);
+                            }
+                        }
+                        Err(error) => {
+                            let _ = conn.send(Packet::FileReject {
+                                transfer_id,
+                                reason: format!("pull failed for {path}: {error}"),
+                            });
+                        }
+                    }
+                }
+                Ok(Event::FileAcceptReceived { transfer_id }) => {
+                    if let Some(transfer) = outgoing.get_mut(&transfer_id) {
+                        transfer.accepted = true;
+                        if let Err(reason) = pump_outgoing(&conn, transfer) {
+                            let _ = conn.send(Packet::FileCancel { transfer_id, reason: reason.to_string() });
+                            outgoing.remove(&transfer_id);
+                        }
+                    }
+                }
+                Ok(Event::FileChunkAckReceived { transfer_id, sequence }) => {
+                    if let Some(transfer) = outgoing.get_mut(&transfer_id) {
+                        transfer.acked_sequence = transfer.acked_sequence.max(sequence + 1);
+                        if let Err(reason) = pump_outgoing(&conn, transfer) {
+                            let _ = conn.send(Packet::FileCancel { transfer_id, reason: reason.to_string() });
+                            outgoing.remove(&transfer_id);
+                        } else if transfer.complete_sent {
+                            outgoing.remove(&transfer_id);
+                        }
+                    }
                 }
                 Ok(Event::NotificationDismissed { id }) => {
                     report(status, &format!("NOTIFICATION_DISMISSED {id}"));
@@ -572,6 +773,7 @@ async fn handle_phone_connection(
                     match result {
                         Ok(()) => {
                             tracing::info!(%transfer_id, ?transfer.final_path, "incoming file complete");
+                            let _ = conn.send(Packet::FileComplete { transfer_id });
                             report(status, &format!("TRANSFER_COMPLETE {transfer_id}"));
                         }
                         Err(e) => {
@@ -589,6 +791,7 @@ async fn handle_phone_connection(
                         let _ = std::fs::remove_file(transfer.temp_path);
                     }
                     report(status, &format!("TRANSFER_FAILED {transfer_id}: {reason}"));
+                    outgoing.remove(&transfer_id);
                 }
                 // StateChanged/ReconnectAttempt are emitted only by the
                 // manager's own event channel, never by a connection's loop.
@@ -603,9 +806,7 @@ async fn handle_phone_connection(
                 | Ok(Event::UntrustedPeerRejected { .. })
                 | Ok(Event::PairingModeOpened { .. })
                 | Ok(Event::PairingModeClosed)
-                | Ok(Event::FileAcceptReceived { .. })
                 | Ok(Event::FileRejectReceived { .. })
-                | Ok(Event::FileChunkAckReceived { .. })
                 | Ok(Event::DirectoryListingReceived { .. })
                 | Ok(Event::ThumbnailDataReceived { .. })
                 | Ok(Event::TransferProgress { .. })

@@ -221,6 +221,7 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
   const [thumbnail, setThumbnail] = useState<string | null>(null);
   const [transfer, setTransfer] = useState<{ done: number; total: number } | null>(null);
   const [pushBusy, setPushBusy] = useState(false);
+  const [dropActive, setDropActive] = useState(false);
 
   async function list(target: RemotePath) {
     if (!connected) {
@@ -258,17 +259,38 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
       setMessage("Connect Echo Phone before sending a file.");
       return;
     }
+    const target = childRemotePath(currentPath, file.name);
+    if (!target) {
+      setMessage("That filename cannot be uploaded to the current remote folder.");
+      return;
+    }
     setPushBusy(true);
     setMessage(null);
     try {
       const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
-      await invoke("push_file_bytes", { name: file.name, bytes });
+      await invoke("push_file_bytes", { name: file.name, bytes, remotePath: target });
       setMessage(`File uploaded successfully: ${file.name}`);
     } catch (reason) {
       setMessage(String(reason));
     } finally {
       setPushBusy(false);
     }
+  }
+
+  async function downloadRemote(target: RemotePath) {
+    setMessage(null);
+    try {
+      const response = await invoke<string>("pull_file", { remotePath: target });
+      setMessage(response.replace(/^OK\t/, ""));
+    } catch (reason) {
+      setMessage(String(reason));
+    }
+  }
+
+  function uploadDropped(files: File[]) {
+    void (async () => {
+      for (const file of files) await pushFile(file);
+    })();
   }
 
   useEffect(() => {
@@ -331,9 +353,9 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
     <div className="remote-path"><input value={pathInput} onChange={(event) => setPathInput(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") submitPath(); }} aria-label="Remote path" /><Button appearance="primary" onClick={submitPath} disabled={!connected || busy}>{busy ? "Loading" : "List"}</Button><label className="upload-button">{pushBusy ? "Sending" : "Upload"}<input type="file" disabled={!connected || pushBusy} onChange={(event) => { const file = event.target.files?.[0]; if (file) void pushFile(file); event.currentTarget.value = ""; }} /></label></div>
     {message && <MessageBar intent={message.startsWith("File uploaded successfully") ? "success" : "error"} className="message"><MessageBarBody>{message}</MessageBarBody></MessageBar>}
     {thumbnail && <div className="thumbnail-preview"><Button className="preview-close" appearance="subtle" icon={<Dismiss24Regular />} aria-label="Close preview" title="Close preview" onClick={() => setThumbnail(null)} /><img src={thumbnail} alt="Remote file preview" /></div>}
-    <div className="file-table" role="table" aria-label="Remote files">
-      <div className="file-row file-heading" role="row"><span>Name</span><span>Size</span><span>Modified</span><span /></div>
-      {entries.map((entry) => <div className="file-row" role="row" key={entry.name}><button className="file-name" onClick={() => navigateToEntry(entry)}>{entry.is_dir ? <Folder24Regular /> : <DocumentFolder24Regular />}{entry.name}</button><span>{entry.is_dir ? "Folder" : formatBytes(entry.size_bytes)}</span><span>{formatDate(entry.modified_unix)}</span><span>{!entry.is_dir && <Button appearance="subtle" onClick={() => navigateToEntry(entry)}>Preview</Button>}</span></div>)}
+    <div className={`file-table${dropActive ? " drop-active" : ""}`} role="table" aria-label="Remote files" onDragOver={(event) => { event.preventDefault(); setDropActive(true); }} onDragLeave={() => setDropActive(false)} onDrop={(event) => { event.preventDefault(); setDropActive(false); uploadDropped(Array.from(event.dataTransfer.files)); }}>
+      <div className="file-row file-heading" role="row"><span>Name</span><span>Size</span><span>Modified</span><span>Actions</span></div>
+      {entries.map((entry) => { const target = childRemotePath(currentPath, entry.name); return <div className="file-row" role="row" key={entry.name}><button className="file-name" onClick={() => navigateToEntry(entry)} onDoubleClick={() => { if (target && !entry.is_dir) void downloadRemote(target); }}>{entry.is_dir ? <Folder24Regular /> : <DocumentFolder24Regular />}{entry.name}</button><span>{entry.is_dir ? "Folder" : formatBytes(entry.size_bytes)}</span><span>{formatDate(entry.modified_unix)}</span><span className="file-actions">{target && !entry.is_dir && <><Button appearance="primary" icon={<ArrowDownload24Regular />} onClick={() => void downloadRemote(target)}>Download</Button><Button appearance="subtle" onClick={() => void requestThumbnail(target)}>Preview</Button></>}</span></div>; })}
       {!busy && entries.length === 0 && <div className="file-empty">This folder is empty or has not been loaded yet.</div>}
     </div>
     {transfer && <div className="transfer-status">Transfer in progress: {formatBytes(transfer.done)} / {formatBytes(transfer.total)}</div>}

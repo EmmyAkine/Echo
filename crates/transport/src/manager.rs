@@ -7,7 +7,10 @@
 //! exponential backoff and jitter (Milestone 7).
 
 use crate::trust::{self, GateDecision, PairingContext, PairingOutcome};
-use crate::{discovery, Connection, ConnectionState, Event, DISCOVERY_PORT, GOODBYE_REASON};
+use crate::{
+    discovery, Connection, ConnectionState, Event, DISCOVERY_PORT, FILE_TRANSFER_PORT,
+    GOODBYE_REASON,
+};
 use protocol::Packet;
 use rand::Rng;
 use rustls::pki_types::ServerName;
@@ -66,7 +69,10 @@ enum DisconnectCause {
 /// Result of one full connect attempt (TCP + TLS + trust gate).
 enum ConnectOutcome {
     /// The connection is established and the manager may proceed to `run_connected`.
-    Connected(Connection),
+    Connected {
+        control: Connection,
+        transfer: Connection,
+    },
     /// Transport/TLS failure: M7 may retry with backoff.
     Failed,
     /// The human refused the pairing prompt: the attempt is terminal and must
@@ -134,10 +140,10 @@ fn directory_entries(path: &str) -> std::io::Result<Vec<protocol::DirEntry>> {
     Ok(entries)
 }
 
-fn incoming_transfer_paths(path: &str) -> std::io::Result<(PathBuf, PathBuf)> {
-    let base = std::env::var_os("ECHO_RECEIVE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("echo_received"));
+    fn incoming_transfer_paths(path: &str) -> std::io::Result<(PathBuf, PathBuf)> {
+        let base = std::env::var_os("ECHO_RECEIVE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(default_receive_dir);
     std::fs::create_dir_all(&base)?;
     let name = PathBuf::from(path)
         .file_name()
@@ -146,8 +152,15 @@ fn incoming_transfer_paths(path: &str) -> std::io::Result<(PathBuf, PathBuf)> {
         .unwrap_or_else(|| "received.bin".to_string());
     let final_path = base.join(name);
     let temp_path = final_path.with_extension("echo-part");
-    Ok((final_path, temp_path))
-}
+        Ok((final_path, temp_path))
+    }
+
+    fn default_receive_dir() -> PathBuf {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local_app_data).join("Echo").join("received");
+        }
+        std::env::temp_dir().join("Echo").join("received")
+    }
 
 /// Owns the full connect lifecycle and reports transitions as events.
 ///
@@ -163,6 +176,109 @@ pub struct ConnectionManager {
     tls: Arc<ClientConfig>,
     pairing: PairingContext,
     active_outgoing: Option<Arc<Mutex<Option<mpsc::UnboundedSender<Packet>>>>>,
+    active_transfer: Option<Arc<Mutex<Option<mpsc::UnboundedSender<Packet>>>>>,
+}
+
+async fn run_transfer_channel(conn: Connection, event_tx: broadcast::Sender<Event>) {
+    let mut events = conn.subscribe();
+    let mut incoming: HashMap<Uuid, IncomingTransfer> = HashMap::new();
+    loop {
+        match events.recv().await {
+            Ok(Event::FileOfferReceived { transfer_id, path, size_bytes }) => {
+                let _ = event_tx.send(Event::FileOfferReceived {
+                    transfer_id,
+                    path: path.clone(),
+                    size_bytes,
+                });
+                match incoming_transfer_paths(&path).and_then(|(final_path, temp_path)| {
+                    File::create(&temp_path).map(|file| (final_path, temp_path, file))
+                }) {
+                    Ok((final_path, temp_path, file)) => {
+                        tracing::info!(%transfer_id, ?final_path, size_bytes, "accepting incoming file on transfer channel");
+                        incoming.insert(transfer_id, IncomingTransfer {
+                            final_path,
+                            temp_path,
+                            file,
+                            next_sequence: 0,
+                            bytes_done: 0,
+                            bytes_total: size_bytes,
+                        });
+                        let _ = conn.send(Packet::FileAccept { transfer_id });
+                    }
+                    Err(error) => {
+                        let reason = format!("failed to prepare receive path: {error}");
+                        let _ = conn.send(Packet::FileReject { transfer_id, reason: reason.clone() });
+                        let _ = event_tx.send(Event::TransferFailed { transfer_id, reason });
+                    }
+                }
+            }
+            Ok(Event::FileChunkReceived { transfer_id, sequence, data }) => {
+                let Some(transfer) = incoming.get_mut(&transfer_id) else {
+                    let _ = conn.send(Packet::FileCancel { transfer_id, reason: "chunk for unknown transfer".to_owned() });
+                    continue;
+                };
+                if sequence != transfer.next_sequence {
+                    let reason = format!("unexpected sequence {sequence}, expected {}", transfer.next_sequence);
+                    let failed = incoming.remove(&transfer_id).expect("entry exists");
+                    let _ = std::fs::remove_file(failed.temp_path);
+                    let _ = conn.send(Packet::FileCancel { transfer_id, reason: reason.clone() });
+                    let _ = event_tx.send(Event::TransferFailed { transfer_id, reason });
+                    continue;
+                }
+                if let Err(error) = transfer.file.write_all(&data) {
+                    let reason = format!("failed to write chunk: {error}");
+                    let failed = incoming.remove(&transfer_id).expect("entry exists");
+                    let _ = std::fs::remove_file(failed.temp_path);
+                    let _ = conn.send(Packet::FileCancel { transfer_id, reason: reason.clone() });
+                    let _ = event_tx.send(Event::TransferFailed { transfer_id, reason });
+                    continue;
+                }
+                transfer.next_sequence += 1;
+                transfer.bytes_done += data.len() as u64;
+                let _ = conn.send(Packet::FileChunkAck { transfer_id, sequence });
+                let _ = event_tx.send(Event::TransferProgress {
+                    transfer_id,
+                    bytes_done: transfer.bytes_done,
+                    bytes_total: transfer.bytes_total,
+                });
+            }
+            Ok(Event::FileCompleteReceived { transfer_id }) => {
+                let Some(mut transfer) = incoming.remove(&transfer_id) else {
+                    let _ = event_tx.send(Event::TransferComplete { transfer_id });
+                    continue;
+                };
+                let result = transfer.file.flush()
+                    .and_then(|_| transfer.file.seek(SeekFrom::End(0)).map(|_| ()))
+                    .and_then(|_| std::fs::rename(&transfer.temp_path, &transfer.final_path));
+                match result {
+                    Ok(()) => {
+                        tracing::info!(%transfer_id, ?transfer.final_path, "incoming file complete");
+                        let _ = event_tx.send(Event::TransferComplete { transfer_id });
+                    }
+                    Err(error) => {
+                        let _ = std::fs::remove_file(transfer.temp_path);
+                        let _ = event_tx.send(Event::TransferFailed { transfer_id, reason: format!("failed to finalize incoming file: {error}") });
+                    }
+                }
+            }
+            Ok(event @ (Event::FileRequestReceived { .. }
+            | Event::FileAcceptReceived { .. }
+            | Event::FileRejectReceived { .. }
+            | Event::FileChunkAckReceived { .. }
+            | Event::FileCancelReceived { .. })) => {
+                let _ = event_tx.send(event);
+            }
+            Ok(Event::ErrorReceived { message }) => {
+                let _ = event_tx.send(Event::ErrorReceived { message });
+            }
+            Ok(Event::Disconnected { reason }) => {
+                tracing::warn!(%reason, "file transfer channel disconnected");
+                return;
+            }
+            Ok(_) => {}
+            Err(_) => return,
+        }
+    }
 }
 
 impl ConnectionManager {
@@ -173,6 +289,7 @@ impl ConnectionManager {
             tls,
             pairing,
             active_outgoing: None,
+            active_transfer: None,
         }
     }
 
@@ -184,6 +301,14 @@ impl ConnectionManager {
         slot: Arc<Mutex<Option<mpsc::UnboundedSender<Packet>>>>,
     ) -> Self {
         self.active_outgoing = Some(slot);
+        self
+    }
+
+    pub fn with_active_transfer(
+        mut self,
+        slot: Arc<Mutex<Option<mpsc::UnboundedSender<Packet>>>>,
+    ) -> Self {
+        self.active_transfer = Some(slot);
         self
     }
 
@@ -273,10 +398,15 @@ impl ConnectionManager {
             .await;
 
             match self.connect(&event_tx, requester, info).await {
-                ConnectOutcome::Connected(conn) => {
+                ConnectOutcome::Connected { control, transfer } => {
                     if let Some(slot) = &self.active_outgoing {
                         if let Ok(mut guard) = slot.lock() {
-                            *guard = Some(conn.outgoing_sender());
+                            *guard = Some(control.outgoing_sender());
+                        }
+                    }
+                    if let Some(slot) = &self.active_transfer {
+                        if let Ok(mut guard) = slot.lock() {
+                            *guard = Some(transfer.outgoing_sender());
                         }
                     }
                     self.transition(
@@ -286,7 +416,7 @@ impl ConnectionManager {
                     )
                     .await;
 
-                    let cause = self.run_connected(&event_tx, conn).await;
+                    let cause = self.run_connected(&event_tx, control, transfer).await;
                     match cause {
                         // Heartbeat timeout or socket error: reconnect with backoff.
                         DisconnectCause::Unexpected => {
@@ -586,7 +716,13 @@ impl ConnectionManager {
             match tokio::time::timeout_at(handshake_deadline, events.recv()).await {
                 Ok(Ok(Event::Connected { device_id })) => {
                     tracing::info!(%device_id, "peer Hello received; handshake complete");
-                    return ConnectOutcome::Connected(conn);
+                    let Some(transfer) = self.connect_transfer(event_tx, requester, &info).await else {
+                        return ConnectOutcome::Failed;
+                    };
+                    return ConnectOutcome::Connected {
+                        control: conn,
+                        transfer,
+                    };
                 }
                 Ok(Ok(Event::PingReceived)) => {
                     let _ = conn.send(Packet::Pong);
@@ -607,6 +743,7 @@ impl ConnectionManager {
                 | Ok(Ok(Event::PairingModeClosed))
                 | Ok(Ok(Event::DirectoryListingReceived { .. }))
                 | Ok(Ok(Event::ListDirectoryRequested { .. }))
+                | Ok(Ok(Event::FileRequestReceived { .. }))
                 | Ok(Ok(Event::FileOfferReceived { .. }))
                 | Ok(Ok(Event::FileAcceptReceived { .. }))
                 | Ok(Ok(Event::FileRejectReceived { .. }))
@@ -652,6 +789,69 @@ impl ConnectionManager {
         }
     }
 
+    async fn connect_transfer(
+        &self,
+        _event_tx: &broadcast::Sender<Event>,
+        requester: SocketAddr,
+        info: &PeerInfo,
+    ) -> Option<Connection> {
+        let peer_addr = SocketAddr::new(requester.ip(), FILE_TRANSFER_PORT);
+        let stream = match TcpStream::connect(peer_addr).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                tracing::error!(error = %error, %peer_addr, "file transfer TCP connect failed");
+                return None;
+            }
+        };
+        let server_name = ServerName::try_from(requester.ip()).ok()?;
+        let tls_stream = match tokio_rustls::TlsConnector::from(self.tls.clone())
+            .connect(server_name, stream)
+            .await
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                tracing::error!(error = %error, %peer_addr, "file transfer TLS handshake failed");
+                return None;
+            }
+        };
+        let Some(peer_fp) = tls_stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|der| crate::keys::cert_fingerprint(der.as_ref()))
+        else {
+            tracing::error!(%peer_addr, "file transfer peer presented no certificate");
+            return None;
+        };
+        if !self.pairing.is_trusted(&peer_fp) {
+            tracing::error!(peer = %info.name, "file transfer peer is not trusted");
+            return None;
+        }
+        let conn = Connection::from_stream(tls_stream).await.ok()?;
+        let mut events = conn.subscribe();
+        conn.send(Packet::Hello).ok()?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match tokio::time::timeout_at(deadline, events.recv()).await {
+                Ok(Ok(Event::Connected { .. })) => {
+                    tracing::info!(peer = %info.name, %peer_addr, "file transfer channel connected");
+                    return Some(conn);
+                }
+                Ok(Ok(Event::PingReceived)) => {
+                    let _ = conn.send(Packet::Pong);
+                }
+                Ok(Ok(Event::PongReceived)) => {}
+                Ok(Ok(Event::Disconnected { reason })) => {
+                    tracing::warn!(%reason, "file transfer channel disconnected during handshake");
+                    return None;
+                }
+                Ok(Err(_)) | Err(_) => return None,
+                Ok(Ok(_)) => {}
+            }
+        }
+    }
+
     /// Steady-state: heartbeat `Ping` every 5s, answer inbound `Ping`s, and
     /// end when the peer is gone. A clean `Goodbye` returns `Clean` (terminal);
     /// heartbeat timeouts and socket errors return `Unexpected` so the caller
@@ -660,7 +860,9 @@ impl ConnectionManager {
         &mut self,
         event_tx: &broadcast::Sender<Event>,
         conn: Connection,
+        transfer: Connection,
     ) -> DisconnectCause {
+        let transfer_task = tokio::spawn(run_transfer_channel(transfer, event_tx.clone()));
         let sender = conn.outgoing_sender();
         if let Some(slot) = &self.active_outgoing {
             if let Ok(mut guard) = slot.lock() {
@@ -794,9 +996,15 @@ impl ConnectionManager {
                         transfer_id,
                         path,
                         size_bytes,
-                    } => match incoming_transfer_paths(&path).and_then(|(final_path, temp_path)| {
+                    } => {
+                        let _ = event_tx.send(Event::FileOfferReceived {
+                            transfer_id,
+                            path: path.clone(),
+                            size_bytes,
+                        });
+                        match incoming_transfer_paths(&path).and_then(|(final_path, temp_path)| {
                         File::create(&temp_path).map(|file| (final_path, temp_path, file))
-                    }) {
+                        }) {
                         Ok((final_path, temp_path, file)) => {
                             tracing::info!(
                                 %transfer_id,
@@ -828,7 +1036,8 @@ impl ConnectionManager {
                                 reason,
                             });
                         }
-                    },
+                        }
+                    }
                     Event::FileChunkReceived {
                         transfer_id,
                         sequence,
@@ -887,6 +1096,7 @@ impl ConnectionManager {
                     }
                     Event::FileCompleteReceived { transfer_id } => {
                         let Some(mut transfer) = incoming.remove(&transfer_id) else {
+                            let _ = event_tx.send(Event::TransferComplete { transfer_id });
                             continue;
                         };
                         let result = transfer
@@ -930,6 +1140,7 @@ impl ConnectionManager {
                     event @ (Event::FileAcceptReceived { .. }
                     | Event::FileRejectReceived { .. }
                     | Event::FileChunkAckReceived { .. }
+                    | Event::FileRequestReceived { .. }
                     | Event::DirectoryListingReceived { .. }
                     | Event::ThumbnailDataReceived { .. }
                     | Event::NotificationPosted { .. }
@@ -991,7 +1202,13 @@ impl ConnectionManager {
         };
 
         heartbeat.abort();
+        transfer_task.abort();
         if let Some(slot) = &self.active_outgoing {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = None;
+            }
+        }
+        if let Some(slot) = &self.active_transfer {
             if let Ok(mut guard) = slot.lock() {
                 *guard = None;
             }

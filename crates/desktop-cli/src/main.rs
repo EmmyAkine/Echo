@@ -65,13 +65,18 @@ async fn main() {
             Some(path) => { let _ = dispatch(ControlCommand::List { path: path.clone() }); }
             None => eprintln!("usage: desktop-cli --list <remote-path>"),
         },
-        Some("--thumbnail") => match args.get(1) {
-            Some(path) => { let _ = dispatch(ControlCommand::Thumbnail { path: path.clone(), max_dimension: 256 }); }
-            None => eprintln!("usage: desktop-cli --thumbnail <remote-path>"),
-        },
         Some("--push") | Some("--send-to-phone") => match args.get(1) {
-            Some(path) => { let _ = dispatch(ControlCommand::Push { path: PathBuf::from(path) }); }
+            Some(path) => { let _ = dispatch(ControlCommand::Push { path: PathBuf::from(path), remote_path: args.get(2).cloned().unwrap_or_default() }); }
             None => eprintln!("usage: desktop-cli --push <local-file>"),
+        },
+        Some("--pull") => match args.get(1) {
+            Some(remote_path) => {
+                let _ = dispatch(ControlCommand::Pull {
+                    remote_path: remote_path.clone(),
+                    local_path: args.get(2).map(PathBuf::from),
+                });
+            }
+            None => eprintln!("usage: desktop-cli --pull <remote-path> [local-path]"),
         },
         Some("--shell") => run_shell(shell_logs.expect("shell logs initialized")).await,
         Some("--restart-gui") | Some("--restart-daemon") => println!("restart is GUI-owned; close and reopen desktop-gui to restart the connection lifecycle"),
@@ -189,25 +194,27 @@ fn parse_shell_command(line: &str) -> Result<ShellCommand, String> {
         "list" | "ls" if !rest.is_empty() => Ok(ShellCommand::Command(ControlCommand::List {
             path: rest.to_owned(),
         })),
-        "thumbnail" | "thumb" if !rest.is_empty() => {
-            Ok(ShellCommand::Command(ControlCommand::Thumbnail {
-                path: rest.to_owned(),
-                max_dimension: 256,
+        "push" | "send" if !rest.is_empty() => {
+            let (local_path, remote_path) = rest
+                .split_once(char::is_whitespace)
+                .map_or((rest, ""), |(local, remote)| (local, remote.trim()));
+            Ok(ShellCommand::Command(ControlCommand::Push {
+                path: PathBuf::from(local_path),
+                remote_path: remote_path.to_owned(),
             }))
         }
-        "push" | "send" if !rest.is_empty() => Ok(ShellCommand::Command(ControlCommand::Push {
-            path: PathBuf::from(rest),
-        })),
-        "pair" if matches!(rest, "yes" | "y" | "confirm") => {
-            Ok(ShellCommand::Command(ControlCommand::PairConfirm))
-        }
-        "pair" if matches!(rest, "no" | "n" | "reject") => {
-            Ok(ShellCommand::Command(ControlCommand::PairReject))
+        "pull" if !rest.is_empty() => {
+            let (remote_path, local_path) = rest
+                .split_once(char::is_whitespace)
+                .map_or((rest, ""), |(remote, local)| (remote, local.trim()));
+            Ok(ShellCommand::Command(ControlCommand::Pull {
+                remote_path: remote_path.to_owned(),
+                local_path: (!local_path.is_empty()).then_some(PathBuf::from(local_path)),
+            }))
         }
         "list" | "ls" => Err("usage: list <remote-path>".to_owned()),
-        "thumbnail" | "thumb" => Err("usage: thumbnail <remote-path>".to_owned()),
-        "push" | "send" => Err("usage: push <local-file>".to_owned()),
-        "pair" => Err("usage: pair yes|no".to_owned()),
+        "push" | "send" => Err("usage: push <local-path> [remote-path]".to_owned()),
+        "pull" => Err("usage: pull <remote-path> [local-path]".to_owned()),
         other => Err(format!("unknown command `{other}`; type `help`")),
     }
 }
@@ -215,10 +222,9 @@ fn parse_shell_command(line: &str) -> Result<ShellCommand, String> {
 fn print_shell_help() {
     println!("commands:");
     println!("  list <remote-path>");
-    println!("  thumbnail <remote-path>");
-    println!("  push <local-file>");
+    println!("  pull <remote-path> [local-path]");
+    println!("  push <local-path> [remote-path]");
     println!("  status");
-    println!("  pair yes|no");
     println!("  help");
     println!("  quit");
 }
@@ -231,8 +237,8 @@ fn print_prompt() {
 fn print_help() {
     println!("usage: desktop-cli --status");
     println!("       desktop-cli --list <remote-path>");
-    println!("       desktop-cli --thumbnail <remote-path>");
-    println!("       desktop-cli --push <local-file>");
+    println!("       desktop-cli --pull <remote-path> [local-path]");
+    println!("       desktop-cli --push <local-path> [remote-path]");
     println!("       desktop-cli --shell");
     println!("       desktop-cli --simulate-phone");
 }

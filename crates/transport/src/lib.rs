@@ -22,6 +22,9 @@ pub mod trust;
 /// TCP port used for Echo connections (advertised in `DeviceInfo`).
 pub const TCP_PORT: u16 = 7420;
 
+/// TCP port reserved for bulk file transfers.
+pub const FILE_TRANSFER_PORT: u16 = 7422;
+
 /// UDP port used for discovery broadcasts and replies.
 pub const DISCOVERY_PORT: u16 = 7421;
 
@@ -117,6 +120,10 @@ pub enum Event {
         entries: Vec<protocol::DirEntry>,
     },
     ListDirectoryRequested {
+        path: String,
+    },
+    FileRequestReceived {
+        transfer_id: Uuid,
         path: String,
     },
     FileOfferReceived {
@@ -459,6 +466,9 @@ fn translate(packet: Packet, peer_device_id: Option<Uuid>) -> Option<Event> {
         }),
         Packet::Error { message } => Some(Event::ErrorReceived { message }),
         Packet::ListDirectory { path } => Some(Event::ListDirectoryRequested { path }),
+        Packet::FileRequest { transfer_id, path } => {
+            Some(Event::FileRequestReceived { transfer_id, path })
+        }
         Packet::DirectoryListing { path, entries } => {
             Some(Event::DirectoryListingReceived { path, entries })
         }

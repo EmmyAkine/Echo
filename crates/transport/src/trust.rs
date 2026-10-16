@@ -457,6 +457,7 @@ impl PairingControl {
 
 /// Everything the M13 pairing gate needs in one value, injected by the
 /// platform that owns the actual storage (desktop file / Android app storage).
+#[derive(Clone)]
 pub struct PairingContext {
     /// This device's own cert fingerprint (the value its peer will pair with).
     pub local_fp: [u8; 32],
