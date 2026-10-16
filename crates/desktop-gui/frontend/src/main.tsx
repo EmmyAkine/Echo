@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   ArrowDownload24Regular,
+  ArrowLeft24Regular,
   Chat24Regular,
   ChartMultiple24Regular,
   DismissCircle24Regular,
@@ -34,7 +35,20 @@ import "./styles.css";
 
 type View = "overview" | "files" | "productivity" | "activity" | "settings" | "help";
 type Status = { owner: string; control: number; state: string; device_id: string; fingerprint: string };
-type EchoEvent = { kind: string; message: string; state?: string; pairing_code?: string; fingerprint?: string };
+type DirectoryEntry = { name: string; is_dir: boolean; size_bytes: number; modified_unix: number };
+type EchoEvent = {
+  kind: string;
+  message: string;
+  state?: string;
+  pairing_code?: string;
+  fingerprint?: string;
+  path?: string;
+  entries?: DirectoryEntry[];
+  thumbnail_bytes?: number[];
+  transfer_id?: string;
+  bytes_done?: number;
+  bytes_total?: number;
+};
 
 const tabs: { id: View; label: string; icon: typeof Home24Regular }[] = [
   { id: "overview", label: "Overview", icon: Home24Regular },
@@ -160,7 +174,7 @@ function App() {
 }
 
 function renderView(view: View, styles: ReturnType<typeof useStyles>, status: Status | null, events: EchoEvent[], connected: boolean, deviceId: string, setView: (view: View) => void) {
-  if (view === "files") return <SimplePanel styles={styles} title="Files">{connected ? "Browse folders and move files between Echo and your phone." : "Connect Echo Phone to browse files."}</SimplePanel>;
+  if (view === "files") return <FilesView styles={styles} connected={connected} events={events} />;
   if (view === "productivity") return <SimplePanel styles={styles} title="Messages">Notifications, messages, calls, clipboard, and media will live here.</SimplePanel>;
   if (view === "activity") return <ActivityView styles={styles} events={events} />;
   if (view === "settings") return <SimplePanel styles={styles} title="Settings"><div className="setting-row"><Text>Desktop device ID</Text><Caption1>{status?.device_id ?? "Unavailable"}</Caption1></div><div className="setting-row"><Text>Certificate fingerprint</Text><Caption1 className="fingerprint">{status?.fingerprint ?? "Unavailable"}</Caption1></div></SimplePanel>;
@@ -170,6 +184,118 @@ function renderView(view: View, styles: ReturnType<typeof useStyles>, status: St
 
 function OverviewView({ styles, events, connected, deviceId, onOpenFiles }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[]; connected: boolean; deviceId: string; onOpenFiles: () => void }) {
   return <><section className={styles.hero}><div className="connection-illustration" aria-hidden="true"><div className="monitor"><div /></div><div className="connection-dots"><i /><i /><i /></div><div className="phone"><span /><b /></div></div><h2 className={styles.heroTitle}>{connected ? "Echo Phone is connected" : "Waiting for Echo Phone"}</h2><Text className={styles.heroText}>{connected ? "Your phone is ready. Open files, check messages, or see recent activity from your device." : "Keep Echo open while the connection is being established."}</Text><Button icon={<FolderOpen24Regular />} className={styles.primaryAction} onClick={onOpenFiles}>Open files</Button></section><section className={styles.section}><h3 className={styles.sectionTitle}>Recent activity</h3><ActivityList styles={styles} events={events} /><div className="device-footer"><span>Device {deviceId}</span><span>Wi-Fi</span></div></section><section className={styles.section}><h3 className={styles.sectionTitle}>Now playing</h3><Text className={styles.muted}>No media playing on Echo Phone.</Text></section></>;
+}
+
+function FilesView({ styles, connected, events }: { styles: ReturnType<typeof useStyles>; connected: boolean; events: EchoEvent[] }) {
+  const [path, setPath] = useState("/storage/emulated/0/Download");
+  const [entries, setEntries] = useState<DirectoryEntry[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [thumbnail, setThumbnail] = useState<string | null>(null);
+  const [transfer, setTransfer] = useState<{ done: number; total: number } | null>(null);
+  const [pushBusy, setPushBusy] = useState(false);
+
+  async function list(target: string) {
+    if (!connected) {
+      setMessage("Connect Echo Phone to browse files.");
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    setThumbnail(null);
+    try {
+      await invoke("request_directory", { path: target });
+      setPath(target);
+    } catch (reason) {
+      setMessage(String(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function pushFile(file: File) {
+    if (!connected) {
+      setMessage("Connect Echo Phone before sending a file.");
+      return;
+    }
+    setPushBusy(true);
+    setMessage(null);
+    try {
+      const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+      await invoke("push_file_bytes", { name: file.name, bytes });
+      setMessage(`File uploaded successfully: ${file.name}`);
+    } catch (reason) {
+      setMessage(String(reason));
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    const directory = events.find((event) => event.kind === "directory-listing" && event.path === path);
+    if (directory?.entries) {
+      setEntries(directory.entries);
+      setMessage(null);
+    }
+    const failure = events.find((event) => event.kind === "error");
+    if (failure) setMessage(failure.message.replace(/^ErrorReceived \{ message: "?/, "").replace(/"? \}$/, ""));
+    const progress = events.find((event) => event.kind === "transfer-progress");
+    if (progress?.bytes_done !== undefined && progress.bytes_total !== undefined) {
+      setTransfer({ done: progress.bytes_done, total: progress.bytes_total });
+    }
+    const complete = events.find((event) => event.kind === "transfer-complete");
+    if (complete) setTransfer(null);
+    const failed = events.find((event) => event.kind === "transfer-failed");
+    if (failed) {
+      setTransfer(null);
+      setMessage(failed.message);
+    }
+    const image = events.find((event) => event.kind === "thumbnail-data" && event.thumbnail_bytes);
+    if (image?.thumbnail_bytes) setThumbnail(bytesToDataUrl(image.thumbnail_bytes));
+  }, [events, path]);
+
+  useEffect(() => {
+    if (connected) void list(path);
+  }, [connected]);
+
+  const parent = path.replace(/\/$/, "").split("/").slice(0, -1).join("/") || "/";
+  return <section className={styles.panel}>
+    <div className="files-header"><div><h2 className={styles.panelTitle}>Files</h2><Text className={styles.muted}>Browse the storage available on Echo Phone.</Text></div><Button icon={<ArrowLeft24Regular />} onClick={() => void list(parent)} disabled={!connected || busy}>Up</Button></div>
+    <div className="remote-path"><input value={path} onChange={(event) => setPath(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void list(path); }} aria-label="Remote path" /><Button appearance="primary" onClick={() => void list(path)} disabled={!connected || busy}>{busy ? "Loading" : "List"}</Button><label className="upload-button">{pushBusy ? "Sending" : "Upload"}<input type="file" disabled={!connected || pushBusy} onChange={(event) => { const file = event.target.files?.[0]; if (file) void pushFile(file); event.currentTarget.value = ""; }} /></label></div>
+    {message && <MessageBar intent={message.startsWith("File uploaded successfully") ? "success" : "error"} className="message"><MessageBarBody>{message}</MessageBarBody></MessageBar>}
+    {thumbnail && <div className="thumbnail-preview"><img src={thumbnail} alt="Remote file preview" /></div>}
+    <div className="file-table" role="table" aria-label="Remote files">
+      <div className="file-row file-heading" role="row"><span>Name</span><span>Size</span><span>Modified</span><span /></div>
+      {entries.map((entry) => <div className="file-row" role="row" key={entry.name}><button className="file-name" onClick={() => entry.is_dir ? void list(`${path.replace(/\/$/, "")}/${entry.name}`) : void requestThumbnail(`${path.replace(/\/$/, "")}/${entry.name}`)}>{entry.is_dir ? <Folder24Regular /> : <DocumentFolder24Regular />}{entry.name}</button><span>{entry.is_dir ? "Folder" : formatBytes(entry.size_bytes)}</span><span>{formatDate(entry.modified_unix)}</span><span>{!entry.is_dir && <Button appearance="subtle" onClick={() => void requestThumbnail(`${path.replace(/\/$/, "")}/${entry.name}`)}>Preview</Button>}</span></div>)}
+      {!busy && entries.length === 0 && <div className="file-empty">This folder is empty or has not been loaded yet.</div>}
+    </div>
+    {transfer && <div className="transfer-status">Transfer in progress: {formatBytes(transfer.done)} / {formatBytes(transfer.total)}</div>}
+  </section>;
+
+  async function requestThumbnail(target: string) {
+    setMessage(null);
+    try { await invoke("request_thumbnail", { path: target, maxDimension: 256 }); }
+    catch (reason) { setMessage(String(reason)); }
+  }
+}
+
+function bytesToDataUrl(bytes: number[]) {
+  let binary = "";
+  for (let index = 0; index < bytes.length; index += 0x8000) {
+    binary += String.fromCharCode(...bytes.slice(index, index + 0x8000));
+  }
+  return `data:image/jpeg;base64,${btoa(binary)}`;
+}
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatDate(timestamp: number) {
+  if (!timestamp) return "-";
+  return new Date(timestamp * 1000).toLocaleDateString();
 }
 
 function ActivityView({ styles, events }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[] }) { return <section><h2 className={styles.panelTitle}>Activity</h2><ActivityList styles={styles} events={events} /></section>; }

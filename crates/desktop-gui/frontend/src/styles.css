@@ -21,6 +21,23 @@ button { font: inherit; }
 .device-footer { display: flex; justify-content: space-between; padding-top: 16px; color: #737373; font-size: 13px; }
 .setting-row { display: flex; justify-content: space-between; gap: 24px; padding: 18px 0; border-bottom: 1px solid #2e2e2e; }
 .fingerprint { max-width: 560px; overflow-wrap: anywhere; text-align: right; }
+.files-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
+.remote-path { display: flex; gap: 10px; margin: 24px 0 16px; }
+.remote-path input { flex: 1; min-width: 0; height: 36px; padding: 0 12px; color: #f0f0f0; background: #171717; border: 1px solid #454545; border-radius: 4px; font: inherit; }
+.upload-button { display: inline-flex; align-items: center; justify-content: center; height: 36px; padding: 0 14px; color: #f0f0f0; background: #303030; border: 1px solid #454545; border-radius: 4px; cursor: pointer; }
+.upload-button:hover { background: #3a3a3a; }
+.upload-button input { display: none; }
+.file-table { overflow: hidden; margin-top: 18px; border: 1px solid #2e2e2e; border-radius: 6px; }
+.file-row { display: grid; grid-template-columns: minmax(260px, 1fr) 100px 130px 90px; align-items: center; min-height: 52px; padding: 0 14px; gap: 14px; border-bottom: 1px solid #2e2e2e; color: #bdbdbd; font-size: 13px; }
+.file-row:last-child { border-bottom: 0; }
+.file-heading { min-height: 38px; color: #737373; background: #252525; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+.file-name { display: flex; align-items: center; gap: 9px; min-width: 0; overflow: hidden; padding: 0; color: #f0f0f0; border: 0; background: transparent; font: inherit; text-align: left; cursor: pointer; }
+.file-name:hover { color: #3ecf6e; }
+.file-name svg { flex-shrink: 0; color: #3ecf6e; }
+.file-empty { padding: 32px 14px; color: #737373; text-align: center; }
+.thumbnail-preview { display: flex; justify-content: center; margin: 18px 0; padding: 16px; background: #171717; border: 1px solid #2e2e2e; border-radius: 6px; }
+.thumbnail-preview img { max-width: 256px; max-height: 256px; object-fit: contain; }
+.transfer-status { margin-top: 18px; padding: 12px 14px; color: #3ecf6e; background: #202a22; border: 1px solid #315538; border-radius: 4px; }
 .pairing-overlay { position: fixed; inset: 0; display: grid; place-items: center; background: rgb(0 0 0 / 55%); z-index: 10; }
 .pairing-card { width: 420px; padding: 30px; display: flex; flex-direction: column; gap: 12px; background: #202020; border: 1px solid #4b515b; }
 .pairing-icon { color: #e8b86b; font-size: 28px; }
@@ -29,4 +46,5 @@ button { font: inherit; }
 @media (max-width: 1100px) {
   .sidebar { width: 300px !important; padding-inline: 22px !important; }
   .content { padding-inline: 28px !important; }
+  .file-row { grid-template-columns: minmax(180px, 1fr) 80px 100px 76px; padding-inline: 10px; gap: 8px; }
 }

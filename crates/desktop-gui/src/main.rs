@@ -24,9 +24,16 @@ struct AppState {
     pending_pairing: Arc<Mutex<Option<UiEvent>>>,
 }
 
-struct GuiCommand {
-    command: ControlCommand,
-    response: std_mpsc::Sender<String>,
+enum GuiCommand {
+    Control {
+        command: ControlCommand,
+        response: std_mpsc::Sender<String>,
+    },
+    PushBytes {
+        name: String,
+        bytes: Vec<u8>,
+        response: std_mpsc::Sender<String>,
+    },
 }
 
 type Subscribers = Arc<Mutex<Vec<std_mpsc::Sender<String>>>>;
@@ -49,6 +56,12 @@ struct UiEvent {
     state: Option<String>,
     pairing_code: Option<String>,
     fingerprint: Option<String>,
+    path: Option<String>,
+    entries: Option<Vec<protocol::DirEntry>>,
+    thumbnail_bytes: Option<Vec<u8>>,
+    transfer_id: Option<Uuid>,
+    bytes_done: Option<u64>,
+    bytes_total: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -105,6 +118,7 @@ fn main() {
             request_directory,
             request_thumbnail,
             push_file,
+            push_file_bytes,
             confirm_pairing,
             reject_pairing
         ])
@@ -193,6 +207,33 @@ fn push_file(path: String, state: tauri::State<'_, AppState>) -> Result<String, 
 }
 
 #[tauri::command]
+fn push_file_bytes(
+    name: String,
+    bytes: Vec<u8>,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    let (response_tx, response_rx) = std_mpsc::channel();
+    state
+        .command_tx
+        .send(GuiCommand::PushBytes {
+            name,
+            bytes,
+            response: response_tx,
+        })
+        .map_err(|_| "desktop GUI command loop is unavailable".to_owned())?;
+    response_rx
+        .recv_timeout(std::time::Duration::from_secs(35))
+        .map_err(|_| "desktop GUI command timed out".to_owned())
+        .and_then(|response| {
+            if response.starts_with("OK\t") {
+                Ok(response)
+            } else {
+                Err(local_control::decode_response_message(&response).unwrap_or(response))
+            }
+        })
+}
+
+#[tauri::command]
 fn confirm_pairing(state: tauri::State<'_, AppState>) -> Result<String, String> {
     dispatch_control(&state.command_tx, ControlCommand::PairConfirm)
 }
@@ -208,7 +249,7 @@ fn dispatch_control(
 ) -> Result<String, String> {
     let (response_tx, response_rx) = std_mpsc::channel();
     command_tx
-        .send(GuiCommand {
+        .send(GuiCommand::Control {
             command,
             response: response_tx,
         })
@@ -311,7 +352,7 @@ fn handle_control_stream(
                 Ok(command) => {
                     let (response_tx, response_rx) = std_mpsc::channel();
                     if command_tx
-                        .send(GuiCommand {
+                        .send(GuiCommand::Control {
                             command,
                             response: response_tx,
                         })
@@ -360,77 +401,68 @@ fn handle_command(
     push_state: &mut Option<PushState>,
     status: &ConnectionState,
 ) {
-    let requires_phone = matches!(
-        command.command,
-        ControlCommand::List { .. }
-            | ControlCommand::Thumbnail { .. }
-            | ControlCommand::Push { .. }
-            | ControlCommand::SendPacket { .. }
-    );
+    let requires_phone = match &command {
+        GuiCommand::Control { command, .. } => matches!(
+            command,
+            ControlCommand::List { .. }
+                | ControlCommand::Thumbnail { .. }
+                | ControlCommand::Push { .. }
+                | ControlCommand::SendPacket { .. }
+        ),
+        GuiCommand::PushBytes { .. } => true,
+    };
     if requires_phone && !matches!(status, ConnectionState::Connected) {
-        let _ = command.response.send(local_control::response_err(&format!(
-            "phone is not actively connected; state={}",
-            state_text(status)
+        let response = match command {
+            GuiCommand::Control { response, .. } | GuiCommand::PushBytes { response, .. } => response,
+        };
+        let _ = response.send(local_control::response_err(&format!(
+            "phone is not actively connected; state={}", state_text(status)
         )));
         return;
     }
-    match command.command {
-        ControlCommand::Status => {
-            let _ = command.response.send(local_control::response_ok(&format!(
-                "owner=desktop-gui control={} state={}",
-                local_control::CONTROL_PROTOCOL_VERSION,
-                state_text(status)
-            )));
+    match command {
+        GuiCommand::PushBytes { name, bytes, response } => {
+            start_push_bytes(core, name, bytes, response, push_state)
         }
-        ControlCommand::List { path } => send_packet_response(
-            core,
-            Packet::ListDirectory { path },
-            command.response,
-            "list requested",
-        ),
-        ControlCommand::Thumbnail {
-            path,
-            max_dimension,
-        } => send_packet_response(
-            core,
-            Packet::RequestThumbnail {
-                path,
-                max_dimension,
-            },
-            command.response,
-            "thumbnail requested",
-        ),
-        ControlCommand::SendPacket { packet } => {
-            send_packet_response(core, packet, command.response, "packet sent")
-        }
-        ControlCommand::Push { path } => start_push(core, &path, command.response, push_state),
-        ControlCommand::PairConfirm => {
-            core.confirm_pairing();
-            let _ = command
-                .response
-                .send(local_control::response_ok("pairing confirmed"));
-        }
-        ControlCommand::PairReject => {
-            core.reject_pairing();
-            let _ = command
-                .response
-                .send(local_control::response_ok("pairing rejected"));
-        }
-        ControlCommand::Ping => {
-            let _ = command
-                .response
-                .send(local_control::response_ok("desktop-gui"));
-        }
-        ControlCommand::Subscribe => {
-            let _ = command.response.send(local_control::response_err(
-                "subscribe is a streaming command",
-            ));
-        }
-        ControlCommand::Shutdown => {
-            let _ = command
-                .response
-                .send(local_control::response_err("close the GUI to stop Echo"));
-        }
+        GuiCommand::Control { command, response } => match command {
+            ControlCommand::Status => {
+                let _ = response.send(local_control::response_ok(&format!(
+                    "owner=desktop-gui control={} state={}",
+                    local_control::CONTROL_PROTOCOL_VERSION,
+                    state_text(status)
+                )));
+            }
+            ControlCommand::List { path } => send_packet_response(
+                core, Packet::ListDirectory { path }, response, "list requested",
+            ),
+            ControlCommand::Thumbnail { path, max_dimension } => send_packet_response(
+                core,
+                Packet::RequestThumbnail { path, max_dimension },
+                response,
+                "thumbnail requested",
+            ),
+            ControlCommand::SendPacket { packet } => {
+                send_packet_response(core, packet, response, "packet sent")
+            }
+            ControlCommand::Push { path } => start_push(core, &path, response, push_state),
+            ControlCommand::PairConfirm => {
+                core.confirm_pairing();
+                let _ = response.send(local_control::response_ok("pairing confirmed"));
+            }
+            ControlCommand::PairReject => {
+                core.reject_pairing();
+                let _ = response.send(local_control::response_ok("pairing rejected"));
+            }
+            ControlCommand::Ping => {
+                let _ = response.send(local_control::response_ok("desktop-gui"));
+            }
+            ControlCommand::Subscribe => {
+                let _ = response.send(local_control::response_err("subscribe is a streaming command"));
+            }
+            ControlCommand::Shutdown => {
+                let _ = response.send(local_control::response_err("close the GUI to stop Echo"));
+            }
+        },
     }
 }
 
@@ -467,6 +499,22 @@ fn start_push(
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "upload.bin".to_owned());
+    start_push_bytes(core, display_path, bytes, response, push_state);
+}
+
+fn start_push_bytes(
+    core: &EchoApp,
+    display_path: String,
+    bytes: Vec<u8>,
+    response: std_mpsc::Sender<String>,
+    push_state: &mut Option<PushState>,
+) {
+    if push_state.is_some() {
+        let _ = response.send(local_control::response_err(
+            "another file transfer is already in progress",
+        ));
+        return;
+    }
     let mut state = PushState {
         transfer_id: Uuid::new_v4(),
         display_path,
@@ -500,14 +548,20 @@ fn apply_push_event(core: &EchoApp, event: &Event, push_state: &mut Option<PushS
     match event {
         Event::FileAcceptReceived { transfer_id } if *transfer_id == state.transfer_id => {
             state.accepted = true;
-            pump_push(core, state);
+            if let Err(reason) = pump_push(core, state) {
+                respond_push(state, local_control::response_err(&reason));
+                *push_state = None;
+            }
         }
         Event::FileChunkAckReceived {
             transfer_id,
             sequence,
         } if *transfer_id == state.transfer_id => {
             state.acked_sequence = state.acked_sequence.max(sequence + 1);
-            pump_push(core, state);
+            if let Err(reason) = pump_push(core, state) {
+                respond_push(state, local_control::response_err(&reason));
+                *push_state = None;
+            }
         }
         Event::FileRejectReceived {
             transfer_id,
@@ -537,13 +591,20 @@ fn apply_push_event(core: &EchoApp, event: &Event, push_state: &mut Option<PushS
             );
             *push_state = None;
         }
+        Event::Disconnected { reason } => {
+            respond_push(
+                state,
+                local_control::response_err(&format!("push failed: phone disconnected: {reason}")),
+            );
+            *push_state = None;
+        }
         _ => {}
     }
 }
 
-fn pump_push(core: &EchoApp, state: &mut PushState) {
+fn pump_push(core: &EchoApp, state: &mut PushState) -> Result<(), String> {
     if !state.accepted || state.complete_sent {
-        return;
+        return Ok(());
     }
     let total = if state.bytes.is_empty() {
         0
@@ -563,20 +624,21 @@ fn pump_push(core: &EchoApp, state: &mut PushState) {
             })
             .is_err()
         {
-            return;
+            return Err("push failed while sending a file chunk".to_owned());
         }
         state.next_sequence += 1;
     }
     if state.acked_sequence == total
         && !state.complete_sent
-        && core
-            .send_packet(Packet::FileComplete {
-                transfer_id: state.transfer_id,
-            })
-            .is_ok()
+        && !state.complete_sent
     {
+        core.send_packet(Packet::FileComplete {
+            transfer_id: state.transfer_id,
+        })
+        .map_err(|error| format!("push failed while completing transfer: {error}"))?;
         state.complete_sent = true;
     }
+    Ok(())
 }
 
 fn respond_push(state: &mut PushState, response: String) {
@@ -602,6 +664,12 @@ fn emit_event(
         Event::StateChanged { .. } => ("state-changed".to_owned(), None, None),
         Event::Connected { .. } => ("connected".to_owned(), None, None),
         Event::Disconnected { .. } => ("disconnected".to_owned(), None, None),
+        Event::DirectoryListingReceived { .. } => ("directory-listing".to_owned(), None, None),
+        Event::ThumbnailDataReceived { .. } => ("thumbnail-data".to_owned(), None, None),
+        Event::TransferProgress { .. } => ("transfer-progress".to_owned(), None, None),
+        Event::TransferComplete { .. } => ("transfer-complete".to_owned(), None, None),
+        Event::TransferFailed { .. } => ("transfer-failed".to_owned(), None, None),
+        Event::ErrorReceived { .. } => ("error".to_owned(), None, None),
         _ => ("event".to_owned(), None, None),
     };
     let state = match event {
@@ -615,6 +683,35 @@ fn emit_event(
         state,
         pairing_code,
         fingerprint,
+        path: match event {
+            Event::DirectoryListingReceived { path, .. }
+            | Event::ThumbnailDataReceived { path, .. }
+            | Event::ListDirectoryRequested { path }
+            | Event::ThumbnailRequested { path, .. } => Some(path.clone()),
+            _ => None,
+        },
+        entries: match event {
+            Event::DirectoryListingReceived { entries, .. } => Some(entries.clone()),
+            _ => None,
+        },
+        thumbnail_bytes: match event {
+            Event::ThumbnailDataReceived { jpeg_bytes, .. } => Some(jpeg_bytes.clone()),
+            _ => None,
+        },
+        transfer_id: match event {
+            Event::TransferProgress { transfer_id, .. }
+            | Event::TransferComplete { transfer_id }
+            | Event::TransferFailed { transfer_id, .. } => Some(*transfer_id),
+            _ => None,
+        },
+        bytes_done: match event {
+            Event::TransferProgress { bytes_done, .. } => Some(*bytes_done),
+            _ => None,
+        },
+        bytes_total: match event {
+            Event::TransferProgress { bytes_total, .. } => Some(*bytes_total),
+            _ => None,
+        },
     };
     if let Ok(mut pending) = pending_pairing.lock() {
         match event {
@@ -635,6 +732,12 @@ fn emit_log(app: &tauri::AppHandle, message: String) {
             state: None,
             pairing_code: None,
             fingerprint: None,
+            path: None,
+            entries: None,
+            thumbnail_bytes: None,
+            transfer_id: None,
+            bytes_done: None,
+            bytes_total: None,
         },
     );
 }
