@@ -96,14 +96,24 @@ impl ControlCommand {
 pub fn send_command(command: &ControlCommand) -> std::io::Result<String> {
     let addr = active_owner_record()
         .map(|owner| owner.addr)
-        .unwrap_or_else(|| CONTROL_ADDR.to_owned());
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no running desktop GUI is registered",
+            )
+        })?;
     send_command_to_addr(&addr, command)
 }
 
 pub fn subscribe_events() -> std::io::Result<BufReader<TcpStream>> {
     let addr = active_owner_record()
         .map(|owner| owner.addr)
-        .unwrap_or_else(|| CONTROL_ADDR.to_owned());
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no running desktop GUI is registered",
+            )
+        })?;
     let addr: SocketAddr = addr.parse().map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -202,21 +212,21 @@ pub fn register_owner(kind: &str) -> std::io::Result<()> {
 
 pub fn active_owner_record() -> Option<OwnerRecord> {
     let record = read_owner_record()?;
-    if record.kind != "desktop-daemon" {
+    if record.kind != "desktop-gui" {
         return None;
     }
     match send_command_to_addr(&record.addr, &ControlCommand::Status) {
-        Ok(response) if is_current_daemon_status(&response) => Some(record),
+        Ok(response) if is_current_gui_status(&response) => Some(record),
         _ => None,
     }
 }
 
-fn is_current_daemon_status(response: &str) -> bool {
+fn is_current_gui_status(response: &str) -> bool {
     let Some(message) = response.strip_prefix("OK\t") else {
         return false;
     };
     let fields: Vec<&str> = message.split_whitespace().collect();
-    fields.contains(&"owner=desktop-daemon")
+    fields.contains(&"owner=desktop-gui")
         && fields.contains(&format!("control={CONTROL_PROTOCOL_VERSION}").as_str())
 }
 

@@ -1,6 +1,11 @@
 # Rust build artifacts
 /target
 
+# Tauri/Fluent UI frontend build artifacts
+crates/desktop-gui/frontend/node_modules/
+crates/desktop-gui/frontend/dist/
+crates/desktop-gui/gen/
+
 # IDE folders
 .vscode/
 .idea/
@@ -22,3 +27,11 @@ local.properties
 # Local unzipped Gradle distribution (build tooling, not source)
 android-app/gradle-8.7-bin/
 /.freebuff
+
+# Desktop runtime identity and trust state
+crates/desktop-gui/echo_device_id
+crates/desktop-gui/echo_device_key
+crates/desktop-gui/echo_trust.json
+
+# Accidental nested frontend output from npm prefix invocations
+crates/desktop-gui/frontend/crates/

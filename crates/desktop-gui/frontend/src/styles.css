@@ -1,0 +1,21 @@
+:root { font-family: "Segoe UI", system-ui, sans-serif; color: #f3f4f6; background: #111315; font-synthesis: none; }
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 980px; background: #111315; }
+.phone-panel { margin: 10px 12px 20px; padding: 16px 14px; border: 1px solid #30343a; border-radius: 6px; background: #1a1d21; }
+.phone-panel .fui-Persona { margin-bottom: 16px; }
+.phone-panel hr { margin: 16px 0; border-color: #30343a; }
+.phone-meta { display: flex; justify-content: space-between; gap: 12px; color: #a8afb9; font-size: 12px; margin-top: 8px; }
+.phone-meta strong { color: #f3f4f6; font-weight: 500; }
+.rail-spacer { min-height: 22vh; }
+.hero-title { margin-top: 56px; margin-bottom: 10px; max-width: 540px; }
+.card-footer { display: flex; justify-content: space-between; padding: 14px 24px; border-top: 1px solid #30343a; color: #a8afb9; }
+.section { margin-top: 32px; padding-top: 28px; border-top: 1px solid #30343a; display: flex; flex-direction: column; gap: 8px; }
+.message { margin-bottom: 18px; }
+.loading { display: grid; place-items: center; min-height: 320px; }
+.pairing-overlay { position: fixed; inset: 0; display: grid; place-items: center; background: rgb(0 0 0 / 55%); z-index: 10; }
+.pairing-card { width: 420px; padding: 30px; display: flex; flex-direction: column; gap: 12px; background: #1a1d21; border: 1px solid #4b515b; }
+.pairing-icon { color: #e8b86b; font-size: 28px; }
+.pairing-code { margin: 12px 0; padding: 16px; text-align: center; color: #6ed7b4; background: #111315; border: 1px solid #30343a; font: 600 28px ui-monospace, monospace; letter-spacing: .12em; }
+.pairing-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+.setting-row { display: flex; justify-content: space-between; gap: 24px; padding: 18px 0; border-bottom: 1px solid #30343a; }
+.fingerprint { max-width: 560px; overflow-wrap: anywhere; text-align: right; }
