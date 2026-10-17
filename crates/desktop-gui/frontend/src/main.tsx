@@ -59,6 +59,11 @@ type EchoEvent = {
   sms_threads?: SmsThreadSummary[];
   sms_messages?: SmsMessage[];
   call_entries?: CallLogEntry[];
+  notification_id?: string;
+  app_name?: string;
+  title?: string;
+  body?: string;
+  timestamp_unix?: number;
 };
 
 const tabs: { id: View; label: string; icon: typeof Home24Regular }[] = [
@@ -108,6 +113,10 @@ const useStyles = makeStyles({
   activityTitle: { display: "block", color: "#f0f0f0", fontSize: "14px", fontWeight: 500 },
   activityDetail: { display: "block", marginTop: "2px", color: "#737373", fontSize: "12px" },
   activityTime: { flexShrink: 0, color: "#737373", fontSize: "12px" },
+  notificationList: { minHeight: 0, overflowY: "auto", marginTop: "12px" },
+  notificationItem: { padding: "8px 0", borderBottom: "1px solid #2e2e2e" },
+  notificationTitle: { display: "block", color: "#c0c0c0", fontSize: "13px", fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+  notificationBody: { display: "block", marginTop: "2px", color: "#737373", fontSize: "12px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
   panel: { padding: "28px", backgroundColor: "#202020", border: "1px solid #2e2e2e", borderRadius: "8px" },
   panelTitle: { marginBottom: "12px", fontSize: "24px", fontWeight: 600 },
 });
@@ -164,7 +173,7 @@ function App() {
           <Button icon={<FolderOpen24Regular />} className={styles.sidebarButton} onClick={() => setView("files")}>Files</Button>
           <Button icon={<Play24Regular />} className={styles.sidebarButton} onClick={() => setView("messages")}>Media</Button>
         </div>
-        <section className={styles.notifications}><span className={styles.sectionLabel}>Recent notifications</span><p className={styles.empty}>Nothing new</p></section>
+        <section className={styles.notifications}><span className={styles.sectionLabel}>Recent notifications</span><RecentNotifications styles={styles} events={events} /></section>
         <div className={styles.sidebarFooter}>
           <Button appearance="subtle" icon={<Settings24Regular />} className={styles.footerButton} onClick={() => setView("settings")}>Settings</Button>
           <Button appearance="subtle" icon={<QuestionCircle24Regular />} className={styles.footerButton} onClick={() => setView("help")}>Help &amp; Support</Button>
@@ -529,6 +538,17 @@ function CallsView({ styles, connected, events }: { styles: ReturnType<typeof us
 
 function ActivityView({ styles, events }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[] }) { return <div className="tab-scroll"><section><h2 className={styles.panelTitle}>Activity</h2><ActivityList styles={styles} events={events} /></section></div>; }
 function ActivityList({ styles, events }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[] }) { return <div className={styles.activity}>{events.slice(0, 8).map((event, index) => { const item = activityItem(event); const Icon = item.icon; return <div className={styles.activityRow} key={`${event.message}-${index}`}><div className={styles.activityIcon}><Icon /></div><div className={styles.activityCopy}><span className={styles.activityTitle}>{item.title}</span><span className={styles.activityDetail}>{item.detail}</span></div><span className={styles.activityTime}>{index === 0 ? "Just now" : `${index} min ago`}</span></div>; })}{events.length === 0 && <Caption1 className={styles.muted}>Nothing new</Caption1>}</div>; }
+function RecentNotifications({ styles, events }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[] }) {
+  const seen = new Set<string>();
+  const notifications = events.filter((event) => {
+    const id = event.notification_id;
+    if (!id || seen.has(id)) return false;
+    seen.add(id);
+    return event.kind === "notification-posted";
+  }).slice(0, 8);
+  if (notifications.length === 0) return <p className={styles.empty}>Nothing new</p>;
+  return <div className={styles.notificationList}>{notifications.map((event) => <div className={styles.notificationItem} key={event.notification_id}><span className={styles.notificationTitle}>{event.app_name || event.title || "Notification"}</span><span className={styles.notificationBody}>{event.title && event.app_name ? `${event.title}${event.body ? `: ${event.body}` : ""}` : event.body || event.title}</span></div>)}</div>;
+}
 function SimplePanel({ styles, title, children }: { styles: ReturnType<typeof useStyles>; title: string; children: ReactNode }) { return <section className={styles.panel}><h2 className={styles.panelTitle}>{title}</h2><Text className={styles.muted}>{children}</Text></section>; }
 
 function activityItem(event: EchoEvent) {
@@ -537,6 +557,8 @@ function activityItem(event: EchoEvent) {
   if (event.kind === "sms-received") return { icon: Chat24Regular, title: "New SMS received", detail: "A new message arrived on Echo Phone." };
   if (event.kind === "call-log") return { icon: Call24Regular, title: "Call history updated", detail: `${event.call_entries?.length ?? 0} calls available.` };
   if (event.kind === "call-log-entry") return { icon: Call24Regular, title: "New call recorded", detail: "A new call entry arrived from Echo Phone." };
+  if (event.kind === "notification-posted") return { icon: DismissCircle24Regular, title: "Notification received", detail: `${event.app_name || "Phone"}: ${event.title || event.body || "New notification"}` };
+  if (event.kind === "notification-dismissed") return { icon: Dismiss24Regular, title: "Notification dismissed", detail: "A phone notification was removed." };
   if (event.kind === "pairing-required") return { icon: DismissCircle24Regular, title: "New device pairing request", detail: "Confirmation is required on both devices." };
   if (event.kind === "pairing-confirmed") return { icon: Chat24Regular, title: "Device paired", detail: "Echo Phone is now trusted." };
   if (event.kind === "state-changed") return { icon: ChartMultiple24Regular, title: "Connection updated", detail: event.state ?? "Connection state changed." };

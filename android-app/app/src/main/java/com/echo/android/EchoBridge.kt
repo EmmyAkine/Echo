@@ -67,4 +67,16 @@ object EchoBridge {
      * once it closes they are ignored/rejected with no prompt.
      */
     external fun enablePairingMode(seconds: Int)
+
+    /** Forward a posted Android notification to the connected desktop. */
+    external fun postNotification(
+        id: String,
+        appName: String,
+        title: String,
+        body: String,
+        timestampUnix: Long,
+    )
+
+    /** Forward notification removal to the connected desktop. */
+    external fun dismissNotification(id: String)
 }

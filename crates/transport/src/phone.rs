@@ -19,7 +19,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{broadcast, mpsc, Notify};
 
 /// Controls whether heartbeats are mirrored to the platform UI sink via
 /// `report(...)`. Off by default because heartbeats fire every few seconds and
@@ -39,10 +39,21 @@ pub fn set_heartbeat_visible(on: bool) {
 pub type StatusSink = Arc<dyn Fn(&str) + Send + Sync>;
 pub type ThumbnailProvider = Arc<dyn Fn(&str, u32) -> std::io::Result<Vec<u8>> + Send + Sync>;
 
+#[derive(Debug, Clone)]
+pub struct NotificationEvent {
+    pub id: String,
+    pub app_name: String,
+    pub title: String,
+    pub body: String,
+    pub timestamp_unix: u64,
+    pub dismissed: bool,
+}
+
 pub struct ProductivityProvider {
     pub sms_threads: Arc<dyn Fn() -> Result<Vec<protocol::SmsThreadSummary>, String> + Send + Sync>,
     pub sms_messages: Arc<dyn Fn(String) -> Result<Vec<protocol::SmsMessage>, String> + Send + Sync>,
     pub call_log: Arc<dyn Fn() -> Result<Vec<protocol::CallLogEntry>, String> + Send + Sync>,
+    pub notification_events: Option<broadcast::Sender<NotificationEvent>>,
 }
 
 struct IncomingTransfer {
@@ -542,6 +553,10 @@ async fn handle_phone_connection(
     let sender = conn.outgoing_sender();
     let mut incoming: HashMap<uuid::Uuid, IncomingTransfer> = HashMap::new();
     let mut outgoing: HashMap<uuid::Uuid, OutgoingTransfer> = HashMap::new();
+    let mut notification_events = productivity_provider
+        .as_ref()
+        .and_then(|provider| provider.notification_events.as_ref())
+        .map(broadcast::Sender::subscribe);
     let _ = conn.send(Packet::Hello);
     tracing::info!("sent Hello; awaiting manager handshake and heartbeats");
 
@@ -941,7 +956,43 @@ async fn handle_phone_connection(
                     return;
                 }
             },
+            notification = next_notification(&mut notification_events) => {
+                match notification {
+                    Some(notification) => {
+                        let packet = if notification.dismissed {
+                            Packet::NotificationDismissed { id: notification.id }
+                        } else {
+                            Packet::NotificationPosted {
+                                id: notification.id,
+                                app_name: notification.app_name,
+                                title: notification.title,
+                                body: notification.body,
+                                timestamp_unix: notification.timestamp_unix,
+                            }
+                        };
+                        let _ = conn.send(packet);
+                    }
+                    None => notification_events = None,
+                }
+            }
         }
+    }
+}
+
+async fn next_notification(
+    receiver: &mut Option<broadcast::Receiver<NotificationEvent>>,
+) -> Option<NotificationEvent> {
+    match receiver {
+        Some(receiver) => loop {
+            match receiver.recv().await {
+                Ok(notification) => break Some(notification),
+                Err(broadcast::error::RecvError::Lagged(count)) => {
+                    tracing::warn!(count, "notification stream lagged; dropped old notifications");
+                }
+                Err(broadcast::error::RecvError::Closed) => break None,
+            }
+        },
+        None => std::future::pending().await,
     }
 }
 /// Reply to one discovery request with our `DeviceInfo`: a unicast reply to the

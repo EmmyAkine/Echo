@@ -12,12 +12,12 @@
 //! directory path (Rust cannot call `Context.getFilesDir()` itself).
 
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
-use jni::sys::{jboolean, jint, jobject, jstring};
+use jni::sys::{jboolean, jint, jlong, jobject, jstring};
 use jni::{JNIEnv, JavaVM};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use transport::keys::{self, KeyStore};
 use transport::pairing_mode::PairingMode;
 use transport::phone::StatusSink;
@@ -47,8 +47,18 @@ fn pairing_control() -> &'static Mutex<Option<PairingControl>> {
 /// (which holds a clone) observes it in the discovery/connect gates.
 static PAIRING_MODE: OnceLock<Mutex<Option<Arc<PairingMode>>>> = OnceLock::new();
 
+/// Broadcast notification events from Android's notification listener to the
+/// active phone connection. Events are intentionally dropped while Echo is
+/// offline; the desktop's notification view is a live stream, not a history
+/// database.
+static NOTIFICATION_TX: OnceLock<Mutex<Option<broadcast::Sender<transport::phone::NotificationEvent>>>> = OnceLock::new();
+
 fn pairing_mode() -> &'static Mutex<Option<Arc<PairingMode>>> {
     PAIRING_MODE.get_or_init(|| Mutex::new(None))
+}
+
+fn notification_tx() -> &'static Mutex<Option<broadcast::Sender<transport::phone::NotificationEvent>>> {
+    NOTIFICATION_TX.get_or_init(|| Mutex::new(None))
 }
 
 /// Device identity persisted inside app-private storage (Milestone 9).
@@ -259,6 +269,70 @@ fn jni_error(error: jni::errors::Error) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
 }
 
+fn owned_jstring(env: &mut JNIEnv<'_>, value: JString<'_>) -> Option<String> {
+    env.get_string(&value)
+        .ok()
+        .map(|value| value.to_string_lossy().into_owned())
+}
+
+/// Forward one notification from Android's NotificationListenerService into
+/// the live phone connection, if Echo is currently running.
+#[no_mangle]
+pub extern "system" fn Java_com_echo_android_EchoBridge_postNotification<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    id: JString<'local>,
+    app_name: JString<'local>,
+    title: JString<'local>,
+    body: JString<'local>,
+    timestamp_unix: jlong,
+) {
+    let (Some(id), Some(app_name), Some(title), Some(body)) = (
+        owned_jstring(&mut env, id),
+        owned_jstring(&mut env, app_name),
+        owned_jstring(&mut env, title),
+        owned_jstring(&mut env, body),
+    ) else {
+        tracing::warn!("notification callback contained an invalid Java string");
+        return;
+    };
+    let Some(sender) = notification_tx().lock().unwrap().as_ref().cloned() else {
+        return;
+    };
+    let _ = sender.send(transport::phone::NotificationEvent {
+        id,
+        app_name,
+        title,
+        body,
+        timestamp_unix: timestamp_unix.max(0) as u64,
+        dismissed: false,
+    });
+}
+
+/// Forward notification removal so connected desktops can remove it from
+/// their live notification surfaces.
+#[no_mangle]
+pub extern "system" fn Java_com_echo_android_EchoBridge_dismissNotification<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    id: JString<'local>,
+) {
+    let Some(id) = owned_jstring(&mut env, id) else {
+        return;
+    };
+    let Some(sender) = notification_tx().lock().unwrap().as_ref().cloned() else {
+        return;
+    };
+    let _ = sender.send(transport::phone::NotificationEvent {
+        id,
+        app_name: String::new(),
+        title: String::new(),
+        body: String::new(),
+        timestamp_unix: 0,
+        dismissed: true,
+    });
+}
+
 fn jni_error_text(error: jni::errors::Error) -> String {
     jni_error(error).to_string()
 }
@@ -379,6 +453,7 @@ fn build_productivity_provider(
                 .into_owned();
             serde_json::from_str(&json).map_err(|error| error.to_string())
         }),
+        notification_events: notification_tx().lock().unwrap().clone(),
     }))
 }
 
@@ -433,6 +508,8 @@ fn start_phone_role(
     }
     let (tx, rx) = mpsc::unbounded_channel::<()>();
     *guard = Some(tx);
+    let (notification_sender, _) = broadcast::channel(128);
+    *notification_tx().lock().unwrap() = Some(notification_sender);
 
     let identity = AndroidIdentityStore::new(PathBuf::from(&storage_path).join("echo_device_id"));
 
@@ -522,6 +599,7 @@ fn start_phone_role(
             *shutdown_tx().lock().unwrap() = None;
             *pairing_control().lock().unwrap() = None;
             *pairing_mode().lock().unwrap() = None;
+            *notification_tx().lock().unwrap() = None;
         })
         .ok();
 }

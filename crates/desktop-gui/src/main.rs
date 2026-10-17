@@ -94,6 +94,11 @@ struct UiEvent {
     sms_threads: Option<Vec<protocol::SmsThreadSummary>>,
     sms_messages: Option<Vec<protocol::SmsMessage>>,
     call_entries: Option<Vec<protocol::CallLogEntry>>,
+    notification_id: Option<String>,
+    app_name: Option<String>,
+    title: Option<String>,
+    body: Option<String>,
+    timestamp_unix: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1178,6 +1183,11 @@ fn emit_transfer_started(
             sms_threads: None,
             sms_messages: None,
             call_entries: None,
+            notification_id: None,
+            app_name: None,
+            title: None,
+            body: None,
+            timestamp_unix: None,
         },
     );
 }
@@ -1209,6 +1219,8 @@ fn emit_event(
         Event::SmsReceived { .. } => ("sms-received".to_owned(), None, None),
         Event::CallLogEntriesReceived { .. } => ("call-log".to_owned(), None, None),
         Event::CallLogEntryAdded { .. } => ("call-log-entry".to_owned(), None, None),
+        Event::NotificationPosted { .. } => ("notification-posted".to_owned(), None, None),
+        Event::NotificationDismissed { .. } => ("notification-dismissed".to_owned(), None, None),
         Event::ErrorReceived { .. } => ("error".to_owned(), None, None),
         _ => ("event".to_owned(), None, None),
     };
@@ -1272,6 +1284,26 @@ fn emit_event(
             Event::CallLogEntryAdded { entry } => Some(vec![entry.clone()]),
             _ => None,
         },
+        notification_id: match event {
+            Event::NotificationPosted { id, .. } | Event::NotificationDismissed { id } => Some(id.clone()),
+            _ => None,
+        },
+        app_name: match event {
+            Event::NotificationPosted { app_name, .. } => Some(app_name.clone()),
+            _ => None,
+        },
+        title: match event {
+            Event::NotificationPosted { title, .. } => Some(title.clone()),
+            _ => None,
+        },
+        body: match event {
+            Event::NotificationPosted { body, .. } => Some(body.clone()),
+            _ => None,
+        },
+        timestamp_unix: match event {
+            Event::NotificationPosted { timestamp_unix, .. } => Some(*timestamp_unix),
+            _ => None,
+        },
     };
     if let Ok(mut pending) = pending_pairing.lock() {
         match event {
@@ -1301,6 +1333,11 @@ fn emit_log(app: &tauri::AppHandle, message: String) {
             sms_threads: None,
             sms_messages: None,
             call_entries: None,
+            notification_id: None,
+            app_name: None,
+            title: None,
+            body: None,
+            timestamp_unix: None,
         },
     );
 }
