@@ -42,10 +42,14 @@ pub type ThumbnailProvider = Arc<dyn Fn(&str, u32) -> std::io::Result<Vec<u8>> +
 #[derive(Debug, Clone)]
 pub struct NotificationEvent {
     pub id: String,
+    pub package_name: String,
     pub app_name: String,
     pub title: String,
     pub body: String,
     pub timestamp_unix: u64,
+    pub app_icon_base64: Option<String>,
+    pub can_reply: bool,
+    pub actions: Vec<protocol::NotificationAction>,
     pub dismissed: bool,
 }
 
@@ -54,6 +58,9 @@ pub struct ProductivityProvider {
     pub sms_messages: Arc<dyn Fn(String) -> Result<Vec<protocol::SmsMessage>, String> + Send + Sync>,
     pub call_log: Arc<dyn Fn() -> Result<Vec<protocol::CallLogEntry>, String> + Send + Sync>,
     pub notification_events: Option<broadcast::Sender<NotificationEvent>>,
+    pub notification_snapshot:
+        Option<Arc<dyn Fn() -> Result<Vec<protocol::NotificationPostedData>, String> + Send + Sync>>,
+    pub notification_action: Option<Arc<dyn Fn(String, protocol::NotificationActionType) -> Result<(), String> + Send + Sync>>,
 }
 
 struct IncomingTransfer {
@@ -377,6 +384,7 @@ pub async fn run_phone_with_providers(
                     tokio::spawn(accept_phone_connection(
                         stream,
                         peer,
+                        true,
                         tls.clone(),
                         stop.clone(),
                         status.clone(),
@@ -392,6 +400,7 @@ pub async fn run_phone_with_providers(
                     tokio::spawn(accept_phone_connection(
                         stream,
                         peer,
+                        false,
                         tls.clone(),
                         stop.clone(),
                         status.clone(),
@@ -409,6 +418,7 @@ pub async fn run_phone_with_providers(
 async fn accept_phone_connection(
     stream: tokio::net::TcpStream,
     peer: std::net::SocketAddr,
+    is_control: bool,
     tls: Arc<ServerConfig>,
     stop: Arc<Notify>,
     status: Option<StatusSink>,
@@ -430,6 +440,7 @@ async fn accept_phone_connection(
     let unified = tokio_rustls::TlsStream::Server(tls_stream);
     handle_phone_connection(
         unified,
+        is_control,
         stop,
         &status,
         &pairing,
@@ -448,6 +459,7 @@ async fn accept_phone_connection(
 /// the framing/message code never sees plaintext.
 async fn handle_phone_connection(
     stream: tokio_rustls::TlsStream<tokio::net::TcpStream>,
+    is_control: bool,
     stop: Arc<Notify>,
     status: &Option<StatusSink>,
     pairing: &PairingContext,
@@ -553,10 +565,19 @@ async fn handle_phone_connection(
     let sender = conn.outgoing_sender();
     let mut incoming: HashMap<uuid::Uuid, IncomingTransfer> = HashMap::new();
     let mut outgoing: HashMap<uuid::Uuid, OutgoingTransfer> = HashMap::new();
-    let mut notification_events = productivity_provider
-        .as_ref()
-        .and_then(|provider| provider.notification_events.as_ref())
-        .map(broadcast::Sender::subscribe);
+    let mut notification_events = is_control
+        .then(|| {
+            productivity_provider
+                .as_ref()
+                .and_then(|provider| provider.notification_events.as_ref())
+                .map(broadcast::Sender::subscribe)
+        })
+        .flatten();
+    tracing::info!(
+        is_control,
+        subscribed = notification_events.is_some(),
+        "phone connection notification subscription initialized"
+    );
     let _ = conn.send(Packet::Hello);
     tracing::info!("sent Hello; awaiting manager handshake and heartbeats");
 
@@ -695,6 +716,39 @@ async fn handle_phone_connection(
                 Ok(Event::NotificationDismissed { id }) => {
                     report(status, &format!("NOTIFICATION_DISMISSED {id}"));
                 }
+                Ok(Event::NotificationSyncRequested)
+                => {
+                    if !is_control {
+                        let _ = conn.send(Packet::Error {
+                            message: "notification sync is only available on the control connection".to_owned(),
+                        });
+                        continue;
+                    }
+                    let notifications = productivity_provider
+                        .as_ref()
+                        .and_then(|provider| provider.notification_snapshot.as_ref())
+                        .and_then(|snapshot| snapshot().ok())
+                        .unwrap_or_default();
+                    tracing::info!(count = notifications.len(), "notification sync requested; sending snapshot");
+                    let _ = conn.send(Packet::NotificationSyncResponse { notifications });
+                }
+                Ok(Event::NotificationActionRequested { id, action_type }) => {
+                    if !is_control {
+                        let _ = conn.send(Packet::Error {
+                            message: "notification actions are only available on the control connection".to_owned(),
+                        });
+                        continue;
+                    }
+                    let result = productivity_provider
+                        .as_ref()
+                        .and_then(|provider| provider.notification_action.as_ref())
+                        .ok_or_else(|| "notification action provider is unavailable".to_owned())
+                        .and_then(|action| action(id, action_type));
+                    if let Err(message) = result {
+                        let _ = conn.send(Packet::Error { message });
+                    }
+                }
+                Ok(Event::NotificationSyncResponse { .. }) => {}
                 Ok(Event::SmsThreadsRequested) => {
                     tracing::info!("SMS threads request received on phone");
                     let threads = match productivity_provider.as_ref() {
@@ -959,15 +1013,24 @@ async fn handle_phone_connection(
             notification = next_notification(&mut notification_events) => {
                 match notification {
                     Some(notification) => {
+                        tracing::info!(
+                            notification_id = %notification.id,
+                            dismissed = notification.dismissed,
+                            "forwarding notification event to desktop"
+                        );
                         let packet = if notification.dismissed {
                             Packet::NotificationDismissed { id: notification.id }
                         } else {
                             Packet::NotificationPosted {
                                 id: notification.id,
+                                package_name: notification.package_name,
                                 app_name: notification.app_name,
                                 title: notification.title,
                                 body: notification.body,
                                 timestamp_unix: notification.timestamp_unix,
+                                app_icon_base64: notification.app_icon_base64,
+                                can_reply: notification.can_reply,
+                                actions: notification.actions,
                             }
                         };
                         let _ = conn.send(packet);

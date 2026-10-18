@@ -182,13 +182,25 @@ pub enum Event {
     },
     NotificationPosted {
         id: String,
+        package_name: String,
         app_name: String,
         title: String,
         body: String,
         timestamp_unix: u64,
+        app_icon_base64: Option<String>,
+        can_reply: bool,
+        actions: Vec<protocol::NotificationAction>,
     },
     NotificationDismissed {
         id: String,
+    },
+    NotificationSyncRequested,
+    NotificationSyncResponse {
+        notifications: Vec<protocol::NotificationPostedData>,
+    },
+    NotificationActionRequested {
+        id: String,
+        action_type: protocol::NotificationActionType,
     },
     SmsThreadsRequested,
     SmsThreadListReceived {
@@ -533,18 +545,33 @@ fn translate(packet: Packet, peer_device_id: Option<Uuid>) -> Option<Event> {
         }),
         Packet::NotificationPosted {
             id,
+            package_name,
             app_name,
             title,
             body,
             timestamp_unix,
+            app_icon_base64,
+            can_reply,
+            actions,
         } => Some(Event::NotificationPosted {
             id,
+            package_name,
             app_name,
             title,
             body,
             timestamp_unix,
+            app_icon_base64,
+            can_reply,
+            actions,
         }),
         Packet::NotificationDismissed { id } => Some(Event::NotificationDismissed { id }),
+        Packet::NotificationSyncRequest => Some(Event::NotificationSyncRequested),
+        Packet::NotificationSyncResponse { notifications } => {
+            Some(Event::NotificationSyncResponse { notifications })
+        }
+        Packet::NotificationActionRequest { id, action_type } => {
+            Some(Event::NotificationActionRequested { id, action_type })
+        }
         Packet::RequestSmsThreads => Some(Event::SmsThreadsRequested),
         Packet::SmsThreadList { threads } => Some(Event::SmsThreadListReceived { threads }),
         Packet::RequestSmsMessages { thread_id } => Some(Event::SmsMessagesRequested { thread_id }),

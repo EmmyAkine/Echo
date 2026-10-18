@@ -20,6 +20,7 @@ import {
   Play24Regular,
   QuestionCircle24Regular,
   Settings24Regular,
+  Send20Filled,
 } from "@fluentui/react-icons";
 import {
   Button,
@@ -27,6 +28,7 @@ import {
   Card,
   Divider,
   FluentProvider,
+  Input,
   makeStyles,
   MessageBar,
   MessageBarBody,
@@ -44,6 +46,8 @@ type DirectoryEntry = { name: string; is_dir: boolean; size_bytes: number; modif
 type SmsThreadSummary = { thread_id: string; display_name: string; last_body: string; timestamp_unix: number; unread_count: number };
 type SmsMessage = { id: string; address: string; body: string; timestamp_unix: number; outgoing: boolean };
 type CallLogEntry = { number: string; contact_name?: string | null; timestamp_unix: number; duration_seconds: number; direction: "incoming" | "outgoing" | "missed" };
+type NotificationAction = { action_id: string; title: string };
+type NotificationData = { id: string; package_name: string; app_name: string; title: string; body: string; timestamp_unix: number; app_icon_base64?: string | null; can_reply: boolean; actions: NotificationAction[] };
 type EchoEvent = {
   kind: string;
   message: string;
@@ -64,6 +68,11 @@ type EchoEvent = {
   title?: string;
   body?: string;
   timestamp_unix?: number;
+  package_name?: string;
+  app_icon_base64?: string | null;
+  can_reply?: boolean;
+  notification_actions?: NotificationAction[];
+  notifications?: NotificationData[];
 };
 
 const tabs: { id: View; label: string; icon: typeof Home24Regular }[] = [
@@ -113,10 +122,17 @@ const useStyles = makeStyles({
   activityTitle: { display: "block", color: "#f0f0f0", fontSize: "14px", fontWeight: 500 },
   activityDetail: { display: "block", marginTop: "2px", color: "#737373", fontSize: "12px" },
   activityTime: { flexShrink: 0, color: "#737373", fontSize: "12px" },
-  notificationList: { minHeight: 0, overflowY: "auto", marginTop: "12px" },
+  notificationList: { minHeight: 0, display: "flex", flexDirection: "column", gap: "8px", overflowY: "auto", marginTop: "12px", paddingRight: "2px" },
   notificationItem: { padding: "8px 0", borderBottom: "1px solid #2e2e2e" },
-  notificationTitle: { display: "block", color: "#c0c0c0", fontSize: "13px", fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
-  notificationBody: { display: "block", marginTop: "2px", color: "#737373", fontSize: "12px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+  notificationTitle: { display: "block", color: "#c0c0c0", fontSize: "13px", fontWeight: 500, overflowWrap: "anywhere" },
+  notificationBody: { display: "block", marginTop: "2px", color: "#8f8f8f", fontSize: "12px", lineHeight: 1.4, whiteSpace: "pre-wrap", overflowWrap: "anywhere" },
+  notificationCard: { display: "flex", flexDirection: "column", flexShrink: 0, gap: "7px", padding: "10px", backgroundColor: "#252525", border: "1px solid #303030", borderRadius: "6px" },
+  notificationHeader: { display: "flex", alignItems: "center", gap: "8px" },
+  notificationIcon: { width: "20px", height: "20px", flexShrink: 0, borderRadius: "4px" },
+  notificationHeaderText: { flex: 1, minWidth: 0, color: "#cfcfcf", fontSize: "12px", fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+  notificationTime: { color: "#737373", fontSize: "10px" },
+  notificationActions: { display: "flex", flexWrap: "wrap", gap: "6px" },
+  notificationReply: { display: "flex", gap: "6px", alignItems: "center" },
   panel: { padding: "28px", backgroundColor: "#202020", border: "1px solid #2e2e2e", borderRadius: "8px" },
   panelTitle: { marginBottom: "12px", fontSize: "24px", fontWeight: 600 },
 });
@@ -126,6 +142,7 @@ function App() {
   const [view, setView] = useState<View>("overview");
   const [status, setStatus] = useState<Status | null>(null);
   const [events, setEvents] = useState<EchoEvent[]>([]);
+  const [notifications, setNotifications] = useState<NotificationData[]>([]);
   const [pairing, setPairing] = useState<EchoEvent | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -135,6 +152,27 @@ function App() {
     let cancelled = false;
     listen<EchoEvent>("echo://event", (event) => {
       setEvents((current) => [event.payload, ...current].slice(0, 80));
+      if (event.payload.kind === "notification-posted" && event.payload.notification_id) {
+        const incoming: NotificationData = {
+          id: event.payload.notification_id,
+          package_name: event.payload.package_name ?? "",
+          app_name: event.payload.app_name ?? event.payload.package_name ?? "Notification",
+          title: event.payload.title ?? "",
+          body: event.payload.body ?? "",
+          timestamp_unix: event.payload.timestamp_unix ?? 0,
+          app_icon_base64: event.payload.app_icon_base64,
+          can_reply: event.payload.can_reply ?? false,
+          actions: event.payload.notification_actions ?? [],
+        };
+        setNotifications((current) => newestNotificationsFirst([incoming, ...current.filter((item) => item.id !== incoming.id)]));
+      }
+      if (event.payload.kind === "notification-dismissed" && event.payload.notification_id) {
+        setNotifications((current) => current.filter((item) => item.id !== event.payload.notification_id));
+      }
+      if (event.payload.kind === "notification-sync" && event.payload.notifications) {
+        setNotifications(newestNotificationsFirst(event.payload.notifications));
+      }
+      if (event.payload.kind === "error" && !event.payload.path) setError(event.payload.message);
       if (event.payload.kind === "pairing-required") setPairing(event.payload);
       if (event.payload.state) setStatus((current) => current ? { ...current, state: event.payload.state! } : current);
     }).then((cleanup) => {
@@ -143,6 +181,8 @@ function App() {
     }).then(setStatus)
       .then(() => invoke<EchoEvent | null>("pending_pairing"))
       .then((pending) => { if (pending) setPairing(pending); })
+      .then(() => invoke<NotificationData[]>("cached_notifications"))
+      .then((cached) => setNotifications(newestNotificationsFirst(cached)))
       .catch((reason) => setError(String(reason)))
       .finally(() => setLoading(false));
     return () => { cancelled = true; unlisten?.(); };
@@ -173,7 +213,7 @@ function App() {
           <Button icon={<FolderOpen24Regular />} className={styles.sidebarButton} onClick={() => setView("files")}>Files</Button>
           <Button icon={<Play24Regular />} className={styles.sidebarButton} onClick={() => setView("messages")}>Media</Button>
         </div>
-        <section className={styles.notifications}><span className={styles.sectionLabel}>Recent notifications</span><RecentNotifications styles={styles} events={events} /></section>
+        <section className={styles.notifications}><RecentNotifications styles={styles} notifications={notifications} connected={connected} onError={setError} onRemove={(id) => setNotifications((current) => current.filter((item) => item.id !== id))} onClear={() => setNotifications([])} /></section>
         <div className={styles.sidebarFooter}>
           <Button appearance="subtle" icon={<Settings24Regular />} className={styles.footerButton} onClick={() => setView("settings")}>Settings</Button>
           <Button appearance="subtle" icon={<QuestionCircle24Regular />} className={styles.footerButton} onClick={() => setView("help")}>Help &amp; Support</Button>
@@ -488,6 +528,15 @@ function formatDate(timestamp: number) {
   return new Date(timestamp * 1000).toLocaleDateString();
 }
 
+function formatTime(timestamp: number) {
+  if (!timestamp) return "-";
+  return new Date(timestamp * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function newestNotificationsFirst(notifications: NotificationData[]) {
+  return [...notifications].sort((left, right) => right.timestamp_unix - left.timestamp_unix);
+}
+
 function MessagesView({ styles, connected, events }: { styles: ReturnType<typeof useStyles>; connected: boolean; events: EchoEvent[] }) {
   const [threads, setThreads] = useState<SmsThreadSummary[]>([]);
   const [messages, setMessages] = useState<SmsMessage[]>([]);
@@ -538,16 +587,39 @@ function CallsView({ styles, connected, events }: { styles: ReturnType<typeof us
 
 function ActivityView({ styles, events }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[] }) { return <div className="tab-scroll"><section><h2 className={styles.panelTitle}>Activity</h2><ActivityList styles={styles} events={events} /></section></div>; }
 function ActivityList({ styles, events }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[] }) { return <div className={styles.activity}>{events.slice(0, 8).map((event, index) => { const item = activityItem(event); const Icon = item.icon; return <div className={styles.activityRow} key={`${event.message}-${index}`}><div className={styles.activityIcon}><Icon /></div><div className={styles.activityCopy}><span className={styles.activityTitle}>{item.title}</span><span className={styles.activityDetail}>{item.detail}</span></div><span className={styles.activityTime}>{index === 0 ? "Just now" : `${index} min ago`}</span></div>; })}{events.length === 0 && <Caption1 className={styles.muted}>Nothing new</Caption1>}</div>; }
-function RecentNotifications({ styles, events }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[] }) {
-  const seen = new Set<string>();
-  const notifications = events.filter((event) => {
-    const id = event.notification_id;
-    if (!id || seen.has(id)) return false;
-    seen.add(id);
-    return event.kind === "notification-posted";
-  }).slice(0, 8);
-  if (notifications.length === 0) return <p className={styles.empty}>Nothing new</p>;
-  return <div className={styles.notificationList}>{notifications.map((event) => <div className={styles.notificationItem} key={event.notification_id}><span className={styles.notificationTitle}>{event.app_name || event.title || "Notification"}</span><span className={styles.notificationBody}>{event.title && event.app_name ? `${event.title}${event.body ? `: ${event.body}` : ""}` : event.body || event.title}</span></div>)}</div>;
+function RecentNotifications({ styles, notifications, connected, onError, onRemove, onClear }: { styles: ReturnType<typeof useStyles>; notifications: NotificationData[]; connected: boolean; onError: (message: string) => void; onRemove: (id: string) => void; onClear: () => void }) {
+  async function clearAll() {
+    try { await invoke("clear_notifications"); onClear(); } catch (reason) { onError(String(reason)); }
+  }
+  return <><div className="notification-section-header"><span className={styles.sectionLabel}>Recent notifications</span>{notifications.length > 0 && <Button appearance="subtle" size="small" disabled={!connected} onClick={clearAll}>Clear all</Button>}</div>{notifications.length === 0 ? <p className={styles.empty}>Nothing new</p> : <div className={styles.notificationList}>{notifications.map((notification) => <NotificationCard key={notification.id} styles={styles} notification={notification} connected={connected} onError={onError} onRemove={onRemove} />)}</div>}</>;
+}
+
+function NotificationCard({ styles, notification, connected, onError, onRemove }: { styles: ReturnType<typeof useStyles>; notification: NotificationData; connected: boolean; onError: (message: string) => void; onRemove: (id: string) => void }) {
+  const [reply, setReply] = useState("");
+  async function run(command: string, args: Record<string, unknown>) {
+    try { await invoke(command, args); } catch (reason) { onError(String(reason)); }
+  }
+  async function sendReply() {
+    if (!reply.trim()) return;
+    await run("reply_notification", { id: notification.id, text: reply });
+    setReply("");
+  }
+  async function dismiss() {
+    try { await invoke("dismiss_notification", { id: notification.id }); onRemove(notification.id); }
+    catch (reason) { onError(String(reason)); }
+  }
+  return <Card className={styles.notificationCard}>
+    <div className={styles.notificationHeader}>
+      {notification.app_icon_base64 ? <img className={styles.notificationIcon} src={`data:image/png;base64,${notification.app_icon_base64}`} alt="" /> : <div className={`${styles.notificationIcon} notification-icon-placeholder`} aria-hidden="true">{notification.app_name.slice(0, 1).toUpperCase()}</div>}
+      <span className={styles.notificationHeaderText}>{notification.app_name}</span>
+      <span className={styles.notificationTime}>{formatTime(notification.timestamp_unix)}</span>
+      <Button appearance="subtle" size="small" icon={<Dismiss24Regular />} disabled={!connected} aria-label="Dismiss notification" title="Dismiss notification" onClick={dismiss} />
+    </div>
+    {notification.title && <span className={styles.notificationTitle}>{notification.title}</span>}
+    {notification.body && <span className={styles.notificationBody}>{notification.body}</span>}
+    {notification.can_reply && <div className={styles.notificationReply}><Input className="notification-reply-input" value={reply} placeholder="Enter a message" disabled={!connected} onChange={(_, data) => setReply(data.value)} onKeyDown={(event) => { if (event.key === "Enter") void sendReply(); }} contentAfter={<Button appearance="transparent" size="small" icon={<Send20Filled />} disabled={!connected || !reply.trim()} aria-label="Send reply" title="Send reply" onClick={sendReply} />} /></div>}
+    {notification.actions.length > 0 && <div className={styles.notificationActions}>{notification.actions.map((action) => <Button key={action.action_id} size="small" appearance="outline" disabled={!connected} onClick={() => run("execute_notification_action", { id: notification.id, actionId: action.action_id })}>{action.title}</Button>)}</div>}
+  </Card>;
 }
 function SimplePanel({ styles, title, children }: { styles: ReturnType<typeof useStyles>; title: string; children: ReactNode }) { return <section className={styles.panel}><h2 className={styles.panelTitle}>{title}</h2><Text className={styles.muted}>{children}</Text></section>; }
 
@@ -559,6 +631,7 @@ function activityItem(event: EchoEvent) {
   if (event.kind === "call-log-entry") return { icon: Call24Regular, title: "New call recorded", detail: "A new call entry arrived from Echo Phone." };
   if (event.kind === "notification-posted") return { icon: DismissCircle24Regular, title: "Notification received", detail: `${event.app_name || "Phone"}: ${event.title || event.body || "New notification"}` };
   if (event.kind === "notification-dismissed") return { icon: Dismiss24Regular, title: "Notification dismissed", detail: "A phone notification was removed." };
+  if (event.kind === "notification-sync") return { icon: Chat24Regular, title: "Notifications synchronized", detail: `${event.notifications?.length ?? 0} active notifications available.` };
   if (event.kind === "pairing-required") return { icon: DismissCircle24Regular, title: "New device pairing request", detail: "Confirmation is required on both devices." };
   if (event.kind === "pairing-confirmed") return { icon: Chat24Regular, title: "Device paired", detail: "Echo Phone is now trusted." };
   if (event.kind === "state-changed") return { icon: ChartMultiple24Regular, title: "Connection updated", detail: event.state ?? "Connection state changed." };

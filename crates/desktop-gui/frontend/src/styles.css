@@ -76,6 +76,10 @@ button { font: inherit; }
 .pairing-icon { color: #e8b86b; font-size: 28px; }
 .pairing-code { margin: 12px 0; padding: 16px; text-align: center; color: #3ecf6e; background: #1c1c1c; border: 1px solid #2e2e2e; font: 600 28px ui-monospace, monospace; letter-spacing: .12em; }
 .pairing-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+.notification-section-header { min-height: 28px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.notification-section-header button { min-width: auto; padding-inline: 6px; color: #a0a0a0; }
+.notification-reply-input { width: 100%; min-width: 0; }
+.notification-icon-placeholder { display: grid; place-items: center; color: #3ecf6e; background: #303030; font-size: 10px; font-weight: 600; }
 
 /* Keep scrollbars quiet until a scroll region is being used. */
 .tab-scroll, .file-table-body, .thread-list, .message-list, .call-list, .notifications { scrollbar-width: thin; scrollbar-color: transparent transparent; }

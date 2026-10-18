@@ -7,6 +7,7 @@ use desktop_core::identity::{FileIdentityStore, FileKeyStore};
 use desktop_core::local_control::{self, ControlCommand};
 use desktop_core::EchoApp;
 use protocol::{Packet, MAX_CHUNK_SIZE};
+use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::fs::File;
 use std::io::{BufRead, Read, Seek, SeekFrom, Write};
@@ -23,6 +24,107 @@ struct AppState {
     command_tx: tokio::sync::mpsc::UnboundedSender<GuiCommand>,
     status: Arc<Mutex<ConnectionState>>,
     pending_pairing: Arc<Mutex<Option<UiEvent>>>,
+    notifications: Arc<NotificationStore>,
+}
+
+struct NotificationStore {
+    connection: Mutex<Connection>,
+}
+
+impl NotificationStore {
+    fn open() -> Result<Self, String> {
+        let directory = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Echo");
+        std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        let connection = Connection::open(directory.join("notifications.sqlite3"))
+            .map_err(|error| error.to_string())?;
+        Self::from_connection(connection)
+    }
+
+    fn from_connection(connection: Connection) -> Result<Self, String> {
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS notifications (
+                id TEXT PRIMARY KEY,
+                package_name TEXT NOT NULL,
+                app_name TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                timestamp_unix INTEGER NOT NULL,
+                icon_base64 TEXT,
+                can_reply INTEGER NOT NULL,
+                actions_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL DEFAULT (unixepoch())
+            );",
+        ).map_err(|error| error.to_string())?;
+        Ok(Self { connection: Mutex::new(connection) })
+    }
+
+    fn upsert(&self, notification: &protocol::NotificationPostedData) -> Result<(), String> {
+        let actions = serde_json::to_string(&notification.actions).map_err(|error| error.to_string())?;
+        self.connection.lock().map_err(|_| "notification database lock poisoned".to_owned())?
+            .execute(
+                "INSERT INTO notifications (id, package_name, app_name, title, body, timestamp_unix, icon_base64, can_reply, actions_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(id) DO UPDATE SET package_name=excluded.package_name, app_name=excluded.app_name,
+                 title=excluded.title, body=excluded.body, timestamp_unix=excluded.timestamp_unix,
+                 icon_base64=excluded.icon_base64, can_reply=excluded.can_reply, actions_json=excluded.actions_json",
+                params![notification.id, notification.package_name, notification.app_name,
+                    notification.title, notification.body, notification.timestamp_unix as i64,
+                    notification.app_icon_base64, notification.can_reply, actions],
+            ).map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    fn remove(&self, id: &str) -> Result<(), String> {
+        self.connection.lock().map_err(|_| "notification database lock poisoned".to_owned())?
+            .execute("DELETE FROM notifications WHERE id=?1", params![id])
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<(), String> {
+        self.connection.lock().map_err(|_| "notification database lock poisoned".to_owned())?
+            .execute("DELETE FROM notifications", [])
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    fn replace_snapshot(&self, notifications: &[protocol::NotificationPostedData]) -> Result<(), String> {
+        let mut connection = self.connection.lock().map_err(|_| "notification database lock poisoned".to_owned())?;
+        let transaction = connection.transaction().map_err(|error| error.to_string())?;
+        transaction.execute("DELETE FROM notifications", []).map_err(|error| error.to_string())?;
+        for notification in notifications {
+            let actions = serde_json::to_string(&notification.actions).map_err(|error| error.to_string())?;
+            transaction.execute(
+                "INSERT INTO notifications (id, package_name, app_name, title, body, timestamp_unix, icon_base64, can_reply, actions_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![notification.id, notification.package_name, notification.app_name,
+                    notification.title, notification.body, notification.timestamp_unix as i64,
+                    notification.app_icon_base64, notification.can_reply, actions],
+            ).map_err(|error| error.to_string())?;
+        }
+        transaction.commit().map_err(|error| error.to_string())
+    }
+
+    fn list(&self) -> Result<Vec<protocol::NotificationPostedData>, String> {
+        let connection = self.connection.lock().map_err(|_| "notification database lock poisoned".to_owned())?;
+        let mut statement = connection.prepare(
+            "SELECT id, package_name, app_name, title, body, timestamp_unix, icon_base64, can_reply, actions_json
+             FROM notifications ORDER BY timestamp_unix DESC",
+        ).map_err(|error| error.to_string())?;
+        let rows = statement.query_map([], |row| {
+            let actions_json: String = row.get(8)?;
+            Ok(protocol::NotificationPostedData {
+                id: row.get(0)?, package_name: row.get(1)?, app_name: row.get(2)?, title: row.get(3)?,
+                body: row.get(4)?, timestamp_unix: row.get::<_, i64>(5)?.max(0) as u64,
+                app_icon_base64: row.get(6)?, can_reply: row.get(7)?,
+                actions: serde_json::from_str(&actions_json).unwrap_or_default(),
+            })
+        }).map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+    }
 }
 
 enum GuiCommand {
@@ -94,11 +196,16 @@ struct UiEvent {
     sms_threads: Option<Vec<protocol::SmsThreadSummary>>,
     sms_messages: Option<Vec<protocol::SmsMessage>>,
     call_entries: Option<Vec<protocol::CallLogEntry>>,
+    notifications: Option<Vec<protocol::NotificationPostedData>>,
     notification_id: Option<String>,
+    package_name: Option<String>,
     app_name: Option<String>,
     title: Option<String>,
     body: Option<String>,
     timestamp_unix: Option<u64>,
+    app_icon_base64: Option<String>,
+    can_reply: Option<bool>,
+    notification_actions: Option<Vec<protocol::NotificationAction>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -148,11 +255,19 @@ fn main() {
     let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
     let status = Arc::new(Mutex::new(ConnectionState::Idle));
     let pending_pairing_state = Arc::new(Mutex::new(None));
+    let notifications = match NotificationStore::open() {
+        Ok(store) => Arc::new(store),
+        Err(error) => {
+            tracing::error!(%error, "notification database could not start");
+            return;
+        }
+    };
     let state = AppState {
         core: core.clone(),
         command_tx,
         status: status.clone(),
         pending_pairing: pending_pairing_state.clone(),
+        notifications: notifications.clone(),
     };
 
     tauri::Builder::default()
@@ -166,6 +281,11 @@ fn main() {
             request_sms_threads,
             request_sms_messages,
             request_call_log,
+            cached_notifications,
+            dismiss_notification,
+            clear_notifications,
+            reply_notification,
+            execute_notification_action,
             push_file,
             push_file_bytes,
             pull_file,
@@ -186,7 +306,7 @@ fn main() {
                     let runtime =
                         tokio::runtime::Runtime::new().expect("Echo runtime should be available");
                     runtime.block_on(run_runtime(
-                        core, status, pending_pairing, command_tx, command_rx, app_handle,
+                        core, status, pending_pairing, notifications, command_tx, command_rx, app_handle,
                     ));
                 })
                 .expect("Echo runtime thread should start");
@@ -262,6 +382,46 @@ fn request_sms_messages(thread_id: String, state: tauri::State<'_, AppState>) ->
 #[tauri::command]
 fn request_call_log(state: tauri::State<'_, AppState>) -> Result<String, String> {
     dispatch_control(&state.command_tx, ControlCommand::SendPacket { packet: Packet::RequestCallLog })
+}
+
+#[tauri::command]
+fn cached_notifications(state: tauri::State<'_, AppState>) -> Result<Vec<protocol::NotificationPostedData>, String> {
+    state.notifications.list()
+}
+
+fn send_notification_action(
+    id: String,
+    action_type: protocol::NotificationActionType,
+    state: &tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    dispatch_control(&state.command_tx, ControlCommand::SendPacket {
+        packet: Packet::NotificationActionRequest { id, action_type },
+    })
+}
+
+#[tauri::command]
+fn dismiss_notification(id: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let response = send_notification_action(id.clone(), protocol::NotificationActionType::Dismiss, &state)?;
+    state.notifications.remove(&id)?;
+    Ok(response)
+}
+
+#[tauri::command]
+fn clear_notifications(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let response = send_notification_action(String::new(), protocol::NotificationActionType::DismissAll, &state)?;
+    state.notifications.clear()?;
+    Ok(response)
+}
+
+#[tauri::command]
+fn reply_notification(id: String, text: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
+    if text.trim().is_empty() { return Err("reply cannot be empty".to_owned()); }
+    send_notification_action(id, protocol::NotificationActionType::Reply { text }, &state)
+}
+
+#[tauri::command]
+fn execute_notification_action(id: String, action_id: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
+    send_notification_action(id, protocol::NotificationActionType::ExecuteAction { action_id }, &state)
 }
 
 #[tauri::command]
@@ -408,6 +568,7 @@ async fn run_runtime(
     core: Arc<EchoApp>,
     status: Arc<Mutex<ConnectionState>>,
     pending_pairing: Arc<Mutex<Option<UiEvent>>>,
+    notifications: Arc<NotificationStore>,
     command_tx: tokio::sync::mpsc::UnboundedSender<GuiCommand>,
     mut command_rx: tokio::sync::mpsc::UnboundedReceiver<GuiCommand>,
     app_handle: tauri::AppHandle,
@@ -446,6 +607,23 @@ async fn run_runtime(
             }
             event = events.recv() => match event {
                 Ok(event) => {
+                    match &event {
+                        Event::NotificationPosted { id, package_name, app_name, title, body, timestamp_unix, app_icon_base64, can_reply, actions } => {
+                            let notification = protocol::NotificationPostedData {
+                                id: id.clone(), package_name: package_name.clone(), app_name: app_name.clone(),
+                                title: title.clone(), body: body.clone(), timestamp_unix: *timestamp_unix,
+                                app_icon_base64: app_icon_base64.clone(), can_reply: *can_reply, actions: actions.clone(),
+                            };
+                            if let Err(error) = notifications.upsert(&notification) { tracing::warn!(%error, "notification cache update failed"); }
+                        }
+                        Event::NotificationDismissed { id } => {
+                            if let Err(error) = notifications.remove(id) { tracing::warn!(%error, "notification cache removal failed"); }
+                        }
+                        Event::NotificationSyncResponse { notifications: snapshot } => {
+                            if let Err(error) = notifications.replace_snapshot(snapshot) { tracing::warn!(%error, "notification cache reconciliation failed"); }
+                        }
+                        _ => {}
+                    }
                     if let Event::StateChanged { to, .. } = &event {
                         current_status = to.clone();
                         if let Ok(mut value) = status.lock() { *value = to.clone(); }
@@ -1183,11 +1361,16 @@ fn emit_transfer_started(
             sms_threads: None,
             sms_messages: None,
             call_entries: None,
+            notifications: None,
             notification_id: None,
+            package_name: None,
             app_name: None,
             title: None,
             body: None,
             timestamp_unix: None,
+            app_icon_base64: None,
+            can_reply: None,
+            notification_actions: None,
         },
     );
 }
@@ -1221,6 +1404,7 @@ fn emit_event(
         Event::CallLogEntryAdded { .. } => ("call-log-entry".to_owned(), None, None),
         Event::NotificationPosted { .. } => ("notification-posted".to_owned(), None, None),
         Event::NotificationDismissed { .. } => ("notification-dismissed".to_owned(), None, None),
+        Event::NotificationSyncResponse { .. } => ("notification-sync".to_owned(), None, None),
         Event::ErrorReceived { .. } => ("error".to_owned(), None, None),
         _ => ("event".to_owned(), None, None),
     };
@@ -1230,10 +1414,7 @@ fn emit_event(
         Event::Disconnected { reason } => Some(format!("Disconnected: {reason}")),
         _ => None,
     };
-    let message = match event {
-        Event::ErrorReceived { message } => message.clone(),
-        _ => format!("{event:?}"),
-    };
+    let message = event_message(event);
     let payload = UiEvent {
         kind,
         message,
@@ -1288,6 +1469,10 @@ fn emit_event(
             Event::NotificationPosted { id, .. } | Event::NotificationDismissed { id } => Some(id.clone()),
             _ => None,
         },
+        package_name: match event {
+            Event::NotificationPosted { package_name, .. } => Some(package_name.clone()),
+            _ => None,
+        },
         app_name: match event {
             Event::NotificationPosted { app_name, .. } => Some(app_name.clone()),
             _ => None,
@@ -1302,6 +1487,22 @@ fn emit_event(
         },
         timestamp_unix: match event {
             Event::NotificationPosted { timestamp_unix, .. } => Some(*timestamp_unix),
+            _ => None,
+        },
+        app_icon_base64: match event {
+            Event::NotificationPosted { app_icon_base64, .. } => app_icon_base64.clone(),
+            _ => None,
+        },
+        can_reply: match event {
+            Event::NotificationPosted { can_reply, .. } => Some(*can_reply),
+            _ => None,
+        },
+        notification_actions: match event {
+            Event::NotificationPosted { actions, .. } => Some(actions.clone()),
+            _ => None,
+        },
+        notifications: match event {
+            Event::NotificationSyncResponse { notifications } => Some(notifications.clone()),
             _ => None,
         },
     };
@@ -1333,19 +1534,39 @@ fn emit_log(app: &tauri::AppHandle, message: String) {
             sms_threads: None,
             sms_messages: None,
             call_entries: None,
+            notifications: None,
             notification_id: None,
+            package_name: None,
             app_name: None,
             title: None,
             body: None,
             timestamp_unix: None,
+            app_icon_base64: None,
+            can_reply: None,
+            notification_actions: None,
         },
     );
 }
 
 fn broadcast_event(subscribers: &Subscribers, event: &Event) {
-    let line = local_control::response_event(&format!("{event:?}"));
+    let line = local_control::response_event(&event_message(event));
     if let Ok(mut values) = subscribers.lock() {
         values.retain(|subscriber| subscriber.send(line.clone()).is_ok());
+    }
+}
+
+fn event_message(event: &Event) -> String {
+    match event {
+        Event::ErrorReceived { message } => message.clone(),
+        Event::NotificationPosted { app_name, title, .. } => {
+            let summary = if title.is_empty() { "New notification" } else { title };
+            format!("Notification from {app_name}: {summary}")
+        }
+        Event::NotificationDismissed { .. } => "Notification dismissed".to_owned(),
+        Event::NotificationSyncResponse { notifications } => {
+            format!("{} active notifications synchronized", notifications.len())
+        }
+        _ => format!("{event:?}"),
     }
 }
 
@@ -1372,4 +1593,46 @@ fn error_path(message: &str) -> Option<String> {
                 .strip_prefix(prefix)
                 .and_then(|rest| rest.split_once(": ").map(|(path, _)| path.to_owned()))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notification(id: &str, timestamp_unix: u64) -> protocol::NotificationPostedData {
+        protocol::NotificationPostedData {
+            id: id.to_owned(),
+            package_name: "com.example.messages".to_owned(),
+            app_name: "Messages".to_owned(),
+            title: "Ada".to_owned(),
+            body: "Lunch?".to_owned(),
+            timestamp_unix,
+            app_icon_base64: Some("aWNvbg==".to_owned()),
+            can_reply: true,
+            actions: vec![protocol::NotificationAction {
+                action_id: "like".to_owned(),
+                title: "Like".to_owned(),
+            }],
+        }
+    }
+
+    #[test]
+    fn notification_store_upserts_reconciles_and_clears() {
+        let store = NotificationStore::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let mut first = notification("one", 10);
+        store.upsert(&first).unwrap();
+        first.body = "Updated".to_owned();
+        store.upsert(&first).unwrap();
+        assert_eq!(store.list().unwrap(), vec![first.clone()]);
+
+        let second = notification("two", 20);
+        store.replace_snapshot(std::slice::from_ref(&second)).unwrap();
+        assert_eq!(store.list().unwrap(), vec![second.clone()]);
+
+        store.remove(&second.id).unwrap();
+        assert!(store.list().unwrap().is_empty());
+        store.upsert(&first).unwrap();
+        store.clear().unwrap();
+        assert!(store.list().unwrap().is_empty());
+    }
 }

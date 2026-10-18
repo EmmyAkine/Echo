@@ -718,6 +718,9 @@ impl ConnectionManager {
             match tokio::time::timeout_at(handshake_deadline, events.recv()).await {
                 Ok(Ok(Event::Connected { device_id })) => {
                     tracing::info!(%device_id, "peer Hello received; handshake complete");
+                    if conn.send(Packet::NotificationSyncRequest).is_err() {
+                        tracing::warn!("notification sync request could not be queued");
+                    }
                     let Some(transfer) = self.connect_transfer(event_tx, requester, &info).await else {
                         return ConnectOutcome::Failed;
                     };
@@ -762,6 +765,9 @@ impl ConnectionManager {
                 | Ok(Ok(Event::TransferFailed { .. }))
                 | Ok(Ok(Event::NotificationPosted { .. }))
                 | Ok(Ok(Event::NotificationDismissed { .. }))
+                | Ok(Ok(Event::NotificationSyncRequested))
+                | Ok(Ok(Event::NotificationSyncResponse { .. }))
+                | Ok(Ok(Event::NotificationActionRequested { .. }))
                 | Ok(Ok(Event::SmsThreadsRequested))
                 | Ok(Ok(Event::SmsThreadListReceived { .. }))
                 | Ok(Ok(Event::SmsMessagesRequested { .. }))
@@ -993,6 +999,12 @@ impl ConnectionManager {
                     Event::NotificationDismissed { id } => {
                         let _ = event_tx.send(Event::NotificationDismissed { id });
                     }
+                    Event::NotificationPosted { .. }
+                    | Event::NotificationSyncResponse { .. }
+                    | Event::NotificationSyncRequested
+                    | Event::NotificationActionRequested { .. } => {
+                        let _ = event_tx.send(event);
+                    }
                     Event::MediaCommandReceived { action } => {
                         let _ = event_tx.send(Event::MediaCommandReceived { action });
                     }
@@ -1149,7 +1161,6 @@ impl ConnectionManager {
                     | Event::FileRequestReceived { .. }
                     | Event::DirectoryListingReceived { .. }
                     | Event::ThumbnailDataReceived { .. }
-                    | Event::NotificationPosted { .. }
                     | Event::SmsThreadListReceived { .. }
                     | Event::SmsMessagesReceived { .. }
                     | Event::SmsReceived { .. }

@@ -71,10 +71,14 @@ object EchoBridge {
     /** Forward a posted Android notification to the connected desktop. */
     external fun postNotification(
         id: String,
+        packageName: String,
         appName: String,
         title: String,
         body: String,
         timestampUnix: Long,
+        iconBase64: String,
+        canReply: Boolean,
+        actionsJson: String,
     )
 
     /** Forward notification removal to the connected desktop. */

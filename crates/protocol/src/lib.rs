@@ -78,6 +78,33 @@ pub struct CallLogEntry {
     pub direction: CallDirection,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationAction {
+    pub action_id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationPostedData {
+    pub id: String,
+    pub package_name: String,
+    pub app_name: String,
+    pub title: String,
+    pub body: String,
+    pub timestamp_unix: u64,
+    pub app_icon_base64: Option<String>,
+    pub can_reply: bool,
+    pub actions: Vec<NotificationAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotificationActionType {
+    Dismiss,
+    DismissAll,
+    Reply { text: String },
+    ExecuteAction { action_id: String },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipboardType {
     Text,
@@ -182,13 +209,25 @@ pub enum Packet {
     },
     NotificationPosted {
         id: String,
+        package_name: String,
         app_name: String,
         title: String,
         body: String,
         timestamp_unix: u64,
+        app_icon_base64: Option<String>,
+        can_reply: bool,
+        actions: Vec<NotificationAction>,
     },
     NotificationDismissed {
         id: String,
+    },
+    NotificationSyncRequest,
+    NotificationSyncResponse {
+        notifications: Vec<NotificationPostedData>,
+    },
+    NotificationActionRequest {
+        id: String,
+        action_type: NotificationActionType,
     },
     RequestSmsThreads,
     SmsThreadList {
@@ -338,6 +377,10 @@ impl Packet {
     pub const TYPE_FILE_REQUEST: u8 = 0x20;
     pub const TYPE_FILE_PAUSE: u8 = 0x21;
     pub const TYPE_FILE_RESUME: u8 = 0x22;
+    // 0x14-0x20 are already assigned to SMS, calls, clipboard, and media.
+    pub const TYPE_NOTIFICATION_SYNC_REQUEST: u8 = 0x23;
+    pub const TYPE_NOTIFICATION_SYNC_RESPONSE: u8 = 0x24;
+    pub const TYPE_NOTIFICATION_ACTION_REQUEST: u8 = 0x25;
 
     /// The stable [`u8`] discriminant this variant is serialized with.
     pub fn packet_type_id(&self) -> u8 {
@@ -361,6 +404,9 @@ impl Packet {
             Packet::ThumbnailData { .. } => Self::TYPE_THUMBNAIL_DATA,
             Packet::NotificationPosted { .. } => Self::TYPE_NOTIFICATION_POSTED,
             Packet::NotificationDismissed { .. } => Self::TYPE_NOTIFICATION_DISMISSED,
+            Packet::NotificationSyncRequest => Self::TYPE_NOTIFICATION_SYNC_REQUEST,
+            Packet::NotificationSyncResponse { .. } => Self::TYPE_NOTIFICATION_SYNC_RESPONSE,
+            Packet::NotificationActionRequest { .. } => Self::TYPE_NOTIFICATION_ACTION_REQUEST,
             Packet::RequestSmsThreads => Self::TYPE_REQUEST_SMS_THREADS,
             Packet::SmsThreadList { .. } => Self::TYPE_SMS_THREAD_LIST,
             Packet::RequestSmsMessages { .. } => Self::TYPE_REQUEST_SMS_MESSAGES,
@@ -401,6 +447,9 @@ impl Packet {
                 | Self::TYPE_THUMBNAIL_DATA
                 | Self::TYPE_NOTIFICATION_POSTED
                 | Self::TYPE_NOTIFICATION_DISMISSED
+                | Self::TYPE_NOTIFICATION_SYNC_REQUEST
+                | Self::TYPE_NOTIFICATION_SYNC_RESPONSE
+                | Self::TYPE_NOTIFICATION_ACTION_REQUEST
                 | Self::TYPE_REQUEST_SMS_THREADS
                 | Self::TYPE_SMS_THREAD_LIST
                 | Self::TYPE_REQUEST_SMS_MESSAGES
@@ -648,13 +697,43 @@ mod tests {
             },
             Packet::NotificationPosted {
                 id: "notif-1".to_string(),
+                package_name: "com.example.messages".to_string(),
                 app_name: "Messages".to_string(),
                 title: "Ada".to_string(),
                 body: "Lunch?".to_string(),
                 timestamp_unix: 1_725_000_400,
+                app_icon_base64: None,
+                can_reply: true,
+                actions: vec![NotificationAction {
+                    action_id: "like".to_string(),
+                    title: "Like".to_string(),
+                }],
             },
             Packet::NotificationDismissed {
                 id: "notif-1".to_string(),
+            },
+            Packet::NotificationSyncRequest,
+            Packet::NotificationSyncResponse {
+                notifications: vec![NotificationPostedData {
+                    id: "notif-1".to_string(),
+                    package_name: "com.example.messages".to_string(),
+                    app_name: "Messages".to_string(),
+                    title: "Ada".to_string(),
+                    body: "Lunch?".to_string(),
+                    timestamp_unix: 1_725_000_400,
+                    app_icon_base64: Some("aWNvbg==".to_string()),
+                    can_reply: true,
+                    actions: vec![NotificationAction {
+                        action_id: "like".to_string(),
+                        title: "Like".to_string(),
+                    }],
+                }],
+            },
+            Packet::NotificationActionRequest {
+                id: "notif-1".to_string(),
+                action_type: NotificationActionType::Reply {
+                    text: "See you there".to_string(),
+                },
             },
             Packet::RequestSmsThreads,
             Packet::SmsThreadList {
@@ -852,10 +931,14 @@ mod tests {
         assert_eq!(
             Packet::NotificationPosted {
                 id: String::new(),
+                package_name: String::new(),
                 app_name: String::new(),
                 title: String::new(),
                 body: String::new(),
-                timestamp_unix: 0
+                timestamp_unix: 0,
+                app_icon_base64: None,
+                can_reply: false,
+                actions: Vec::new()
             }
             .packet_type_id(),
             Packet::TYPE_NOTIFICATION_POSTED
@@ -863,6 +946,25 @@ mod tests {
         assert_eq!(
             Packet::NotificationDismissed { id: String::new() }.packet_type_id(),
             Packet::TYPE_NOTIFICATION_DISMISSED
+        );
+        assert_eq!(
+            Packet::NotificationSyncRequest.packet_type_id(),
+            Packet::TYPE_NOTIFICATION_SYNC_REQUEST
+        );
+        assert_eq!(
+            Packet::NotificationSyncResponse {
+                notifications: Vec::new()
+            }
+            .packet_type_id(),
+            Packet::TYPE_NOTIFICATION_SYNC_RESPONSE
+        );
+        assert_eq!(
+            Packet::NotificationActionRequest {
+                id: String::new(),
+                action_type: NotificationActionType::Dismiss
+            }
+            .packet_type_id(),
+            Packet::TYPE_NOTIFICATION_ACTION_REQUEST
         );
         assert_eq!(
             Packet::RequestSmsThreads.packet_type_id(),

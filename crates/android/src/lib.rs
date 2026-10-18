@@ -14,6 +14,7 @@
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, jobject, jstring};
 use jni::{JNIEnv, JavaVM};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -47,11 +48,11 @@ fn pairing_control() -> &'static Mutex<Option<PairingControl>> {
 /// (which holds a clone) observes it in the discovery/connect gates.
 static PAIRING_MODE: OnceLock<Mutex<Option<Arc<PairingMode>>>> = OnceLock::new();
 
-/// Broadcast notification events from Android's notification listener to the
-/// active phone connection. Events are intentionally dropped while Echo is
-/// offline; the desktop's notification view is a live stream, not a history
-/// database.
+/// Broadcast notification changes to the active control connection. The
+/// separate cache retains current Android notification state while offline so
+/// a reconnect can send an authoritative snapshot.
 static NOTIFICATION_TX: OnceLock<Mutex<Option<broadcast::Sender<transport::phone::NotificationEvent>>>> = OnceLock::new();
+static NOTIFICATION_CACHE: OnceLock<Mutex<HashMap<String, protocol::NotificationPostedData>>> = OnceLock::new();
 
 fn pairing_mode() -> &'static Mutex<Option<Arc<PairingMode>>> {
     PAIRING_MODE.get_or_init(|| Mutex::new(None))
@@ -59,6 +60,10 @@ fn pairing_mode() -> &'static Mutex<Option<Arc<PairingMode>>> {
 
 fn notification_tx() -> &'static Mutex<Option<broadcast::Sender<transport::phone::NotificationEvent>>> {
     NOTIFICATION_TX.get_or_init(|| Mutex::new(None))
+}
+
+fn notification_cache() -> &'static Mutex<HashMap<String, protocol::NotificationPostedData>> {
+    NOTIFICATION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Device identity persisted inside app-private storage (Milestone 9).
@@ -282,31 +287,74 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_postNotification<'local>
     mut env: JNIEnv<'local>,
     _this: JObject<'local>,
     id: JString<'local>,
+    package_name: JString<'local>,
     app_name: JString<'local>,
     title: JString<'local>,
     body: JString<'local>,
     timestamp_unix: jlong,
+    icon_base64: JString<'local>,
+    can_reply: jboolean,
+    actions_json: JString<'local>,
 ) {
-    let (Some(id), Some(app_name), Some(title), Some(body)) = (
+    tracing::info!("JNI postNotification callback entered");
+    let (Some(id), Some(package_name), Some(app_name), Some(title), Some(body), Some(icon_base64), Some(actions_json)) = (
         owned_jstring(&mut env, id),
+        owned_jstring(&mut env, package_name),
         owned_jstring(&mut env, app_name),
         owned_jstring(&mut env, title),
         owned_jstring(&mut env, body),
+        owned_jstring(&mut env, icon_base64),
+        owned_jstring(&mut env, actions_json),
     ) else {
         tracing::warn!("notification callback contained an invalid Java string");
         return;
     };
-    let Some(sender) = notification_tx().lock().unwrap().as_ref().cloned() else {
-        return;
+    let actions = serde_json::from_str::<Vec<Vec<String>>>(&actions_json)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|action| match action.as_slice() {
+            [action_id, title] => Some(protocol::NotificationAction {
+                action_id: action_id.clone(),
+                title: title.clone(),
+            }),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let notification = protocol::NotificationPostedData {
+            id: id.clone(),
+            package_name: package_name.clone(),
+            app_name: app_name.clone(),
+            title: title.clone(),
+            body: body.clone(),
+            timestamp_unix: timestamp_unix.max(0) as u64,
+            app_icon_base64: (!icon_base64.is_empty()).then_some(icon_base64),
+            can_reply: can_reply != 0,
+            actions,
     };
-    let _ = sender.send(transport::phone::NotificationEvent {
-        id,
-        app_name,
-        title,
-        body,
-        timestamp_unix: timestamp_unix.max(0) as u64,
-        dismissed: false,
-    });
+    notification_cache().lock().unwrap().insert(id.clone(), notification.clone());
+    tracing::info!(
+        notification_id = %id,
+        package = %package_name,
+        cache_size = notification_cache().lock().unwrap().len(),
+        "notification cached from JNI callback"
+    );
+    if let Some(sender) = notification_tx().lock().unwrap().as_ref().cloned() {
+        tracing::info!(notification_id = %id, "notification broadcast to phone transport");
+        let _ = sender.send(transport::phone::NotificationEvent {
+            id,
+            package_name,
+            app_name,
+            title,
+            body,
+            timestamp_unix: timestamp_unix.max(0) as u64,
+            app_icon_base64: notification.app_icon_base64,
+            can_reply: notification.can_reply,
+            actions: notification.actions,
+            dismissed: false,
+        });
+    } else {
+        tracing::warn!(notification_id = %id, "notification cached but phone transport sender is unavailable");
+    }
 }
 
 /// Forward notification removal so connected desktops can remove it from
@@ -317,20 +365,29 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_dismissNotification<'loc
     _this: JObject<'local>,
     id: JString<'local>,
 ) {
+    tracing::info!("JNI dismissNotification callback entered");
     let Some(id) = owned_jstring(&mut env, id) else {
         return;
     };
-    let Some(sender) = notification_tx().lock().unwrap().as_ref().cloned() else {
-        return;
-    };
-    let _ = sender.send(transport::phone::NotificationEvent {
-        id,
-        app_name: String::new(),
-        title: String::new(),
-        body: String::new(),
-        timestamp_unix: 0,
-        dismissed: true,
-    });
+    notification_cache().lock().unwrap().remove(&id);
+    tracing::info!(notification_id = %id, "notification removed from JNI cache");
+    if let Some(sender) = notification_tx().lock().unwrap().as_ref().cloned() {
+        tracing::info!(notification_id = %id, "notification dismissal broadcast to phone transport");
+        let _ = sender.send(transport::phone::NotificationEvent {
+            id,
+            package_name: String::new(),
+            app_name: String::new(),
+            title: String::new(),
+            body: String::new(),
+            timestamp_unix: 0,
+            app_icon_base64: None,
+            can_reply: false,
+            actions: Vec::new(),
+            dismissed: true,
+        });
+    } else {
+        tracing::warn!(notification_id = %id, "notification dismissal received but phone transport sender is unavailable");
+    }
 }
 
 fn jni_error_text(error: jni::errors::Error) -> String {
@@ -351,10 +408,18 @@ fn productivity_class<'local>(
     env: &mut JNIEnv<'local>,
     context: &JObject,
 ) -> Result<JClass<'local>, jni::errors::Error> {
+    app_class(env, context, "com.echo.android.ProductivityProvider")
+}
+
+fn app_class<'local>(
+    env: &mut JNIEnv<'local>,
+    context: &JObject,
+    class_name: &str,
+) -> Result<JClass<'local>, jni::errors::Error> {
     let loader = env
         .call_method(context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
         .l()?;
-    let name = env.new_string("com.echo.android.ProductivityProvider")?;
+    let name = env.new_string(class_name)?;
     let class = env
         .call_method(
             &loader,
@@ -377,8 +442,10 @@ fn build_productivity_provider(
     let sms_threads_context = context.clone();
     let sms_messages_vm = vm.clone();
     let sms_messages_context = context.clone();
-    let call_log_vm = vm;
-    let call_log_context = context;
+    let call_log_vm = vm.clone();
+    let call_log_context = context.clone();
+    let notification_action_vm = vm;
+    let notification_action_context = context;
     Some(Arc::new(transport::phone::ProductivityProvider {
         sms_threads: Arc::new(move || {
             let mut env = sms_threads_vm
@@ -454,6 +521,34 @@ fn build_productivity_provider(
             serde_json::from_str(&json).map_err(|error| error.to_string())
         }),
         notification_events: notification_tx().lock().unwrap().clone(),
+        notification_snapshot: Some(Arc::new(|| {
+            Ok(notification_cache().lock().unwrap().values().cloned().collect())
+        })),
+        notification_action: Some(Arc::new(move |id, action_type| {
+            let (kind, payload) = match action_type {
+                protocol::NotificationActionType::Dismiss => ("DISMISS", String::new()),
+                protocol::NotificationActionType::DismissAll => ("DISMISS_ALL", String::new()),
+                protocol::NotificationActionType::Reply { text } => ("REPLY", text),
+                protocol::NotificationActionType::ExecuteAction { action_id } => ("ACTION", action_id),
+            };
+            let mut env = notification_action_vm.attach_current_thread_as_daemon().map_err(jni_error_text)?;
+            let class = app_class(
+                &mut env,
+                notification_action_context.as_obj(),
+                "com.echo.android.EchoNotificationListenerService",
+            ).map_err(|error| jni_error_text_clear(&mut env, error))?;
+            let id = env.new_string(id).map_err(jni_error_text)?;
+            let kind = env.new_string(kind).map_err(jni_error_text)?;
+            let payload = env.new_string(payload).map_err(jni_error_text)?;
+            let handled = env.call_static_method(
+                class,
+                "handleRemoteAction",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z",
+                &[JValue::Object(&id), JValue::Object(&kind), JValue::Object(&payload)],
+            ).map_err(|error| jni_error_text_clear(&mut env, error))?
+                .z().map_err(jni_error_text)?;
+            if handled { Ok(()) } else { Err("phone could not execute notification action".to_owned()) }
+        })),
     }))
 }
 
@@ -510,6 +605,7 @@ fn start_phone_role(
     *guard = Some(tx);
     let (notification_sender, _) = broadcast::channel(128);
     *notification_tx().lock().unwrap() = Some(notification_sender);
+    tracing::info!("notification transport sender initialized");
 
     let identity = AndroidIdentityStore::new(PathBuf::from(&storage_path).join("echo_device_id"));
 
