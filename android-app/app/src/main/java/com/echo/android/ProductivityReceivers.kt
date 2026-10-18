@@ -1,9 +1,10 @@
 package com.echo.android
 
+import android.app.Notification
+import android.app.RemoteInput
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.app.RemoteInput
 import android.os.Bundle
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -58,15 +59,13 @@ class EchoNotificationListenerService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         activeInstance = this
-        Log.i("EchoNotifications", "notification listener connected")
-        EchoLog.report("notification listener connected")
+        Log.i("EchoNotifications", "notification listener connected; synchronizing active notifications")
         activeNotifications?.forEach { onNotificationPosted(it) }
     }
 
     override fun onListenerDisconnected() {
         activeInstance = null
         Log.w("EchoNotifications", "notification listener disconnected")
-        EchoLog.report("notification listener disconnected")
         super.onListenerDisconnected()
     }
 
@@ -80,7 +79,6 @@ class EchoNotificationListenerService : NotificationListenerService() {
             Log.w("EchoNotifications", "notification posted callback had null status bar notification")
             return
         }
-        Log.i("EchoNotifications", "notification posted callback package=${sbn.packageName} key=${sbn.key}")
         val notification = sbn.notification ?: run {
             Log.w("EchoNotifications", "notification callback had no notification payload")
             return
@@ -92,6 +90,14 @@ class EchoNotificationListenerService : NotificationListenerService() {
         val extras = notification.extras
         val title = extras.getCharSequence("android.title")?.toString().orEmpty()
         val body = extras.getCharSequence("android.text")?.toString().orEmpty()
+        val isGroupSummary = notification.flags and Notification.FLAG_GROUP_SUMMARY != 0
+        if (isGroupSummary) {
+            Log.d(
+                "EchoNotifications",
+                "ignoring group summary package=${sbn.packageName} key=${sbn.key} groupKey=${sbn.groupKey}"
+            )
+            return
+        }
         val appName = runCatching {
             packageManager.getApplicationLabel(packageManager.getApplicationInfo(sbn.packageName, 0)).toString()
         }.getOrDefault(sbn.packageName)
@@ -115,8 +121,10 @@ class EchoNotificationListenerService : NotificationListenerService() {
             canReply,
             actions.toString(),
         )
-        Log.i("EchoNotifications", "notification forwarded to Rust package=${sbn.packageName}")
-        EchoLog.report("notification posted: ${sbn.packageName}: $title $body")
+        Log.d(
+            "EchoNotifications",
+            "forwarded notification package=${sbn.packageName} key=${sbn.key} actions=${notification.actions?.size ?: 0} canReply=$canReply"
+        )
     }
 
     private fun appIconBase64(targetPackage: String): String = runCatching {
@@ -134,9 +142,8 @@ class EchoNotificationListenerService : NotificationListenerService() {
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         if (sbn?.packageName == packageName) return
-        Log.i("EchoNotifications", "notification removed callback package=${sbn?.packageName.orEmpty()} key=${sbn?.key.orEmpty()}")
+        Log.d("EchoNotifications", "notification removed package=${sbn?.packageName.orEmpty()} key=${sbn?.key.orEmpty()}")
         sbn?.key?.let(EchoBridge::dismissNotification)
-        EchoLog.report("notification removed: ${sbn?.packageName.orEmpty()}")
     }
 }
 

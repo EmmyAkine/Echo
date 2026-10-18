@@ -573,7 +573,7 @@ async fn handle_phone_connection(
                 .map(broadcast::Sender::subscribe)
         })
         .flatten();
-    tracing::info!(
+    tracing::debug!(
         is_control,
         subscribed = notification_events.is_some(),
         "phone connection notification subscription initialized"
@@ -1013,11 +1013,6 @@ async fn handle_phone_connection(
             notification = next_notification(&mut notification_events) => {
                 match notification {
                     Some(notification) => {
-                        tracing::info!(
-                            notification_id = %notification.id,
-                            dismissed = notification.dismissed,
-                            "forwarding notification event to desktop"
-                        );
                         let packet = if notification.dismissed {
                             Packet::NotificationDismissed { id: notification.id }
                         } else {

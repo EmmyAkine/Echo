@@ -296,7 +296,6 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_postNotification<'local>
     can_reply: jboolean,
     actions_json: JString<'local>,
 ) {
-    tracing::info!("JNI postNotification callback entered");
     let (Some(id), Some(package_name), Some(app_name), Some(title), Some(body), Some(icon_base64), Some(actions_json)) = (
         owned_jstring(&mut env, id),
         owned_jstring(&mut env, package_name),
@@ -332,14 +331,7 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_postNotification<'local>
             actions,
     };
     notification_cache().lock().unwrap().insert(id.clone(), notification.clone());
-    tracing::info!(
-        notification_id = %id,
-        package = %package_name,
-        cache_size = notification_cache().lock().unwrap().len(),
-        "notification cached from JNI callback"
-    );
     if let Some(sender) = notification_tx().lock().unwrap().as_ref().cloned() {
-        tracing::info!(notification_id = %id, "notification broadcast to phone transport");
         let _ = sender.send(transport::phone::NotificationEvent {
             id,
             package_name,
@@ -352,8 +344,6 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_postNotification<'local>
             actions: notification.actions,
             dismissed: false,
         });
-    } else {
-        tracing::warn!(notification_id = %id, "notification cached but phone transport sender is unavailable");
     }
 }
 
@@ -365,14 +355,11 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_dismissNotification<'loc
     _this: JObject<'local>,
     id: JString<'local>,
 ) {
-    tracing::info!("JNI dismissNotification callback entered");
     let Some(id) = owned_jstring(&mut env, id) else {
         return;
     };
     notification_cache().lock().unwrap().remove(&id);
-    tracing::info!(notification_id = %id, "notification removed from JNI cache");
     if let Some(sender) = notification_tx().lock().unwrap().as_ref().cloned() {
-        tracing::info!(notification_id = %id, "notification dismissal broadcast to phone transport");
         let _ = sender.send(transport::phone::NotificationEvent {
             id,
             package_name: String::new(),
@@ -385,8 +372,6 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_dismissNotification<'loc
             actions: Vec::new(),
             dismissed: true,
         });
-    } else {
-        tracing::warn!(notification_id = %id, "notification dismissal received but phone transport sender is unavailable");
     }
 }
 
@@ -605,7 +590,6 @@ fn start_phone_role(
     *guard = Some(tx);
     let (notification_sender, _) = broadcast::channel(128);
     *notification_tx().lock().unwrap() = Some(notification_sender);
-    tracing::info!("notification transport sender initialized");
 
     let identity = AndroidIdentityStore::new(PathBuf::from(&storage_path).join("echo_device_id"));
 
