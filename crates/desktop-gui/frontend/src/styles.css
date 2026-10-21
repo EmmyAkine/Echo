@@ -44,7 +44,7 @@ button { font: inherit; }
 .clipboard-help { display: flex; gap: 12px; margin-top: 18px; padding: 14px; color: #a0a0a0; background: #1b1b1b; border: 1px solid #2e2e2e; border-radius: 6px; }
 .clipboard-help > svg { flex-shrink: 0; color: #3ecf6e; }
 .clipboard-help > div { min-width: 0; display: grid; gap: 7px; }
-.clipboard-help code { padding: 8px 10px; overflow-x: auto; color: #d6d6d6; background: #111; border-radius: 4px; font: 12px ui-monospace, monospace; }
+.clipboard-help code { padding: 8px 10px; overflow-x: auto; color: #d6d6d6; background: #111; border-radius: 4px; font: 12px ui-monospace, monospace; white-space: pre-wrap; }
 .fingerprint { max-width: 560px; overflow-wrap: anywhere; text-align: right; }
 .files-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
 .remote-path { display: flex; gap: 10px; margin: 24px 0 16px; }
