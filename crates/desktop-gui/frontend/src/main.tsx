@@ -551,6 +551,11 @@ function mergeSmsMessages(current: SmsMessage[], incoming: SmsMessage[]) {
   return [...merged.values()].sort((left, right) => left.timestamp_unix - right.timestamp_unix);
 }
 
+function isReplyableSmsAddress(address: string) {
+  const normalized = address.trim().replace(/[\s().-]/g, "");
+  return /^\+?\d{3,15}$/.test(normalized);
+}
+
 function callIdentity(call: CallLogEntry) {
   return `${call.number}\u001f${call.timestamp_unix}\u001f${call.direction}\u001f${call.duration_seconds}`;
 }
@@ -629,8 +634,8 @@ function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyl
     const message = inputText.trim();
     if (!connected || !selectedThread || !message) return;
     const phoneNumber = selectedThread.display_name.trim();
-    if (!phoneNumber) {
-      setError("This conversation does not have a phone number.");
+    if (!isReplyableSmsAddress(phoneNumber)) {
+      setError("This sender does not accept SMS replies.");
       return;
     }
     const optimistic: SmsMessage = {
@@ -656,6 +661,11 @@ function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyl
     }
   }
 
+  const canReply = selectedThread ? isReplyableSmsAddress(selectedThread.display_name) : false;
+  const composerPlaceholder = selectedThread && !canReply
+    ? "Replies aren't supported for this sender"
+    : "Send an SMS...";
+
   return <section className={styles.panel}>
     <div className="productivity-header"><div><h2 className={styles.panelTitle}>Messages</h2><Text className={styles.muted}>SMS from Echo Phone.</Text></div></div>
     {error && <MessageBar intent="error" className="message"><MessageBarBody>{error}</MessageBarBody></MessageBar>}
@@ -671,8 +681,8 @@ function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyl
           {!selectedThread && <div className="file-empty">Select a conversation.</div>}
         </div>
         <div className="message-input-container">
-          <Input className="message-input" placeholder="Send an SMS..." value={inputText} disabled={!connected || !selectedThread} onChange={(_, data) => setInputText(data.value)} onKeyDown={(event) => { if (event.key === "Enter") void sendMessage(); }} />
-          <Button appearance="subtle" icon={<Send20Filled />} aria-label="Send SMS" title="Send SMS" disabled={!connected || !selectedThread || !inputText.trim()} onClick={() => void sendMessage()} />
+          <Input className="message-input" placeholder={composerPlaceholder} value={inputText} disabled={!connected || !selectedThread || !canReply} onChange={(_, data) => setInputText(data.value)} onKeyDown={(event) => { if (event.key === "Enter") void sendMessage(); }} />
+          <Button appearance="subtle" icon={<Send20Filled />} aria-label="Send SMS" title="Send SMS" disabled={!connected || !selectedThread || !canReply || !inputText.trim()} onClick={() => void sendMessage()} />
         </div>
       </div>
     </div>
