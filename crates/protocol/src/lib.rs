@@ -61,6 +61,15 @@ pub struct SmsMessage {
     pub outgoing: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmsSubscription {
+    pub subscription_id: i32,
+    pub slot_index: i32,
+    pub display_name: String,
+    pub carrier_name: String,
+    pub is_default: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CallDirection {
@@ -295,6 +304,15 @@ pub enum Packet {
     CallLogSyncResponse {
         entries: Vec<CallLogEntry>,
     },
+    RequestSmsSubscriptions,
+    SmsSubscriptions {
+        subscriptions: Vec<SmsSubscription>,
+    },
+    SendSmsViaSubscription {
+        to: String,
+        body: String,
+        subscription_id: Option<i32>,
+    },
 }
 
 /// Error raised while decoding a frame from raw bytes.
@@ -407,6 +425,9 @@ impl Packet {
     pub const TYPE_SMS_MESSAGES_SYNC_RESPONSE: u8 = 0x29;
     pub const TYPE_SYNC_CALL_LOG_REQUEST: u8 = 0x2A;
     pub const TYPE_CALL_LOG_SYNC_RESPONSE: u8 = 0x2B;
+    pub const TYPE_REQUEST_SMS_SUBSCRIPTIONS: u8 = 0x2C;
+    pub const TYPE_SMS_SUBSCRIPTIONS: u8 = 0x2D;
+    pub const TYPE_SEND_SMS_VIA_SUBSCRIPTION: u8 = 0x2E;
 
     /// The stable [`u8`] discriminant this variant is serialized with.
     pub fn packet_type_id(&self) -> u8 {
@@ -454,6 +475,9 @@ impl Packet {
             Packet::SmsMessagesSyncResponse { .. } => Self::TYPE_SMS_MESSAGES_SYNC_RESPONSE,
             Packet::SyncCallLogRequest { .. } => Self::TYPE_SYNC_CALL_LOG_REQUEST,
             Packet::CallLogSyncResponse { .. } => Self::TYPE_CALL_LOG_SYNC_RESPONSE,
+            Packet::RequestSmsSubscriptions => Self::TYPE_REQUEST_SMS_SUBSCRIPTIONS,
+            Packet::SmsSubscriptions { .. } => Self::TYPE_SMS_SUBSCRIPTIONS,
+            Packet::SendSmsViaSubscription { .. } => Self::TYPE_SEND_SMS_VIA_SUBSCRIPTION,
         }
     }
 
@@ -503,6 +527,9 @@ impl Packet {
                 | Self::TYPE_SMS_MESSAGES_SYNC_RESPONSE
                 | Self::TYPE_SYNC_CALL_LOG_REQUEST
                 | Self::TYPE_CALL_LOG_SYNC_RESPONSE
+                | Self::TYPE_REQUEST_SMS_SUBSCRIPTIONS
+                | Self::TYPE_SMS_SUBSCRIPTIONS
+                | Self::TYPE_SEND_SMS_VIA_SUBSCRIPTION
         )
     }
 }
@@ -833,6 +860,21 @@ mod tests {
             Packet::CallLogSyncResponse {
                 entries: vec![sample_call_log_entry()],
             },
+            Packet::RequestSmsSubscriptions,
+            Packet::SmsSubscriptions {
+                subscriptions: vec![SmsSubscription {
+                    subscription_id: 7,
+                    slot_index: 0,
+                    display_name: "Personal".to_string(),
+                    carrier_name: "Carrier".to_string(),
+                    is_default: true,
+                }],
+            },
+            Packet::SendSmsViaSubscription {
+                to: "+15551234567".to_string(),
+                body: "on my way".to_string(),
+                subscription_id: Some(7),
+            },
         ]
     }
 
@@ -1153,6 +1195,26 @@ mod tests {
             }
             .packet_type_id(),
             Packet::TYPE_CALL_LOG_SYNC_RESPONSE
+        );
+        assert_eq!(
+            Packet::RequestSmsSubscriptions.packet_type_id(),
+            Packet::TYPE_REQUEST_SMS_SUBSCRIPTIONS
+        );
+        assert_eq!(
+            Packet::SmsSubscriptions {
+                subscriptions: Vec::new()
+            }
+            .packet_type_id(),
+            Packet::TYPE_SMS_SUBSCRIPTIONS
+        );
+        assert_eq!(
+            Packet::SendSmsViaSubscription {
+                to: String::new(),
+                body: String::new(),
+                subscription_id: None
+            }
+            .packet_type_id(),
+            Packet::TYPE_SEND_SMS_VIA_SUBSCRIPTION
         );
     }
 

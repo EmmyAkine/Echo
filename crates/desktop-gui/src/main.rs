@@ -299,6 +299,7 @@ fn main() {
             request_sms_messages,
             get_sms_threads,
             get_sms_messages,
+            request_sms_subscriptions,
             send_sms,
             request_call_log,
             get_call_logs,
@@ -458,14 +459,12 @@ fn send_sms(
     thread_id: String,
     phone_number: String,
     message: String,
+    subscription_id: Option<i32>,
     state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
-    let thread_id = thread_id.trim();
+    let _thread_id = thread_id.trim();
     let phone_number = phone_number.trim();
     let message = message.trim();
-    if thread_id.is_empty() {
-        return Err("SMS thread is required".to_owned());
-    }
     if phone_number.is_empty() {
         return Err("SMS phone number is required".to_owned());
     }
@@ -475,10 +474,21 @@ fn send_sms(
     dispatch_control(
         &state.command_tx,
         ControlCommand::SendPacket {
-            packet: Packet::SendSms {
+            packet: Packet::SendSmsViaSubscription {
                 to: phone_number.to_owned(),
                 body: message.to_owned(),
+                subscription_id,
             },
+        },
+    )
+}
+
+#[tauri::command]
+fn request_sms_subscriptions(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    dispatch_control(
+        &state.command_tx,
+        ControlCommand::SendPacket {
+            packet: Packet::RequestSmsSubscriptions,
         },
     )
 }
@@ -803,6 +813,12 @@ async fn run_runtime(
                                     let _ = app_handle.emit("echo://sms-threads-updated", vec![thread]);
                                 }
                             }
+                        }
+                        Event::SmsSubscriptionsReceived { subscriptions } => {
+                            let _ = app_handle.emit(
+                                "echo://sms-subscriptions-updated",
+                                subscriptions,
+                            );
                         }
                         Event::CallLogEntriesReceived { entries } => {
                             if let Err(error) = productivity.upsert_call_logs(entries) {
@@ -1635,6 +1651,9 @@ fn emit_event(
         Event::SmsThreadListReceived { .. } => ("sms-threads".to_owned(), None, None),
         Event::SmsMessagesReceived { .. } => ("sms-messages".to_owned(), None, None),
         Event::SmsReceived { .. } => ("sms-received".to_owned(), None, None),
+        Event::SmsSubscriptionsReceived { .. } => {
+            ("sms-subscriptions".to_owned(), None, None)
+        }
         Event::CallLogEntriesReceived { .. } => ("call-log".to_owned(), None, None),
         Event::CallLogEntryAdded { .. } => ("call-log-entry".to_owned(), None, None),
         Event::NotificationPosted { .. } => ("notification-posted".to_owned(), None, None),
@@ -1796,6 +1815,9 @@ fn event_message(event: &Event) -> String {
         ),
         Event::SmsReceived { thread_id, .. } => {
             format!("New SMS cached for thread {thread_id}")
+        }
+        Event::SmsSubscriptionsReceived { subscriptions } => {
+            format!("{} active SMS subscriptions available", subscriptions.len())
         }
         Event::CallLogEntriesReceived { entries } => {
             format!("{} call-log entries synchronized", entries.len())

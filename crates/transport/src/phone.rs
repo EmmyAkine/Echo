@@ -58,7 +58,9 @@ pub struct ProductivityProvider {
         Arc<dyn Fn(u64) -> Result<Vec<protocol::SmsThreadSummary>, String> + Send + Sync>,
     pub sms_messages:
         Arc<dyn Fn(String, u64) -> Result<Vec<protocol::SmsMessage>, String> + Send + Sync>,
-    pub send_sms: Arc<dyn Fn(String, String) -> Result<(), String> + Send + Sync>,
+    pub sms_subscriptions:
+        Arc<dyn Fn() -> Result<Vec<protocol::SmsSubscription>, String> + Send + Sync>,
+    pub send_sms: Arc<dyn Fn(String, String, Option<i32>) -> Result<(), String> + Send + Sync>,
     pub call_log: Arc<dyn Fn(u64) -> Result<Vec<protocol::CallLogEntry>, String> + Send + Sync>,
     pub notification_events: Option<broadcast::Sender<NotificationEvent>>,
     pub notification_snapshot:
@@ -806,7 +808,7 @@ async fn handle_phone_connection(
                     let result = productivity_provider
                         .as_ref()
                         .ok_or_else(|| "SMS send provider is unavailable".to_owned())
-                        .and_then(|provider| (provider.send_sms)(to.clone(), body));
+                        .and_then(|provider| (provider.send_sms)(to.clone(), body, None));
                     match result {
                         Ok(()) => {
                             tracing::info!(%to, "SMS queued through Android");
@@ -814,6 +816,46 @@ async fn handle_phone_connection(
                         }
                         Err(error) => {
                             tracing::warn!(%to, %error, "SMS send failed");
+                            let _ = conn.send(Packet::Error {
+                                message: format!("send SMS failed for {to}: {error}"),
+                            });
+                        }
+                    }
+                }
+                Ok(Event::SmsSubscriptionsRequested) => {
+                    let subscriptions = match productivity_provider.as_ref() {
+                        Some(provider) => match (provider.sms_subscriptions)() {
+                            Ok(subscriptions) => subscriptions,
+                            Err(error) => {
+                                tracing::warn!(%error, "SMS subscription query failed");
+                                let _ = conn.send(Packet::Error {
+                                    message: format!("SMS subscription query failed: {error}"),
+                                });
+                                Vec::new()
+                            }
+                        },
+                        None => Vec::new(),
+                    };
+                    let _ = conn.send(Packet::SmsSubscriptions {
+                        subscriptions: subscriptions.clone(),
+                    });
+                    tracing::info!(count = subscriptions.len(), "SMS subscriptions sent");
+                }
+                Ok(Event::SendSmsViaSubscriptionRequested {
+                    to,
+                    body,
+                    subscription_id,
+                }) => {
+                    let result = productivity_provider
+                        .as_ref()
+                        .ok_or_else(|| "SMS send provider is unavailable".to_owned())
+                        .and_then(|provider| {
+                            (provider.send_sms)(to.clone(), body, subscription_id)
+                        });
+                    match result {
+                        Ok(()) => tracing::info!(%to, ?subscription_id, "SMS queued through Android"),
+                        Err(error) => {
+                            tracing::warn!(%to, ?subscription_id, %error, "SMS send failed");
                             let _ = conn.send(Packet::Error {
                                 message: format!("send SMS failed for {to}: {error}"),
                             });
@@ -1102,6 +1144,7 @@ async fn handle_phone_connection(
                 | Ok(Event::NotificationPosted { .. })
                 | Ok(Event::SmsThreadListReceived { .. })
                 | Ok(Event::SmsMessagesReceived { .. })
+                | Ok(Event::SmsSubscriptionsReceived { .. })
                 | Ok(Event::SmsReceived { .. })
                 | Ok(Event::CallLogEntriesReceived { .. })
                 | Ok(Event::CallLogEntryAdded { .. })

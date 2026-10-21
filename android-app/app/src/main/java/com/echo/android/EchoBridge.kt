@@ -1,6 +1,7 @@
 package com.echo.android
 
 import android.telephony.SmsManager
+import android.telephony.SubscriptionManager
 import android.util.Log
 
 /**
@@ -85,14 +86,18 @@ object EchoBridge {
     /** Forward notification removal to the connected desktop. */
     external fun dismissNotification(id: String)
 
-    /** Queue an SMS through Android's active default SMS subscription. */
+    /** Queue an SMS through the selected subscription, or Android's default when absent. */
     @Suppress("DEPRECATION")
     @JvmStatic
-    fun sendSms(phoneNumber: String, message: String) {
+    fun sendSms(phoneNumber: String, message: String, subscriptionId: Int) {
         require(phoneNumber.isNotBlank()) { "phone number must not be empty" }
         require(message.isNotBlank()) { "SMS message must not be empty" }
 
-        val smsManager = SmsManager.getDefault()
+        val smsManager = if (subscriptionId == SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+            SmsManager.getDefault()
+        } else {
+            SmsManager.getSmsManagerForSubscriptionId(subscriptionId)
+        }
         val parts = smsManager.divideMessage(message)
         if (parts.size > 1) {
             smsManager.sendMultipartTextMessage(phoneNumber, null, parts, null, null)

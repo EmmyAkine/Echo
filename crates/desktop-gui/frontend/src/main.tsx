@@ -6,6 +6,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowDownload24Regular,
   ArrowLeft24Regular,
+  Add24Regular,
   Call24Filled,
   Call24Regular,
   Chat24Regular,
@@ -21,6 +22,7 @@ import {
   Play24Regular,
   QuestionCircle24Regular,
   Settings24Regular,
+  Search24Regular,
   Send20Filled,
 } from "@fluentui/react-icons";
 import {
@@ -28,11 +30,13 @@ import {
   Caption1,
   Card,
   Divider,
+  Dropdown,
   FluentProvider,
   Input,
   makeStyles,
   MessageBar,
   MessageBarBody,
+  Option,
   ProgressBar,
   Spinner,
   Text,
@@ -47,6 +51,7 @@ type DirectoryEntry = { name: string; is_dir: boolean; size_bytes: number; modif
 type SmsThreadSummary = { thread_id: string; display_name: string; last_body: string; timestamp_unix: number; unread_count: number };
 type SmsMessage = { id: string; address: string; body: string; timestamp_unix: number; outgoing: boolean };
 type SmsMessagesUpdate = { thread_id: string; messages: SmsMessage[] };
+type SmsSubscription = { subscription_id: number; slot_index: number; display_name: string; carrier_name: string; is_default: boolean };
 type CallLogEntry = { number: string; contact_name?: string | null; timestamp_unix: number; duration_seconds: number; direction: "incoming" | "outgoing" | "missed" };
 type NotificationAction = { action_id: string; title: string };
 type NotificationData = { id: string; package_name: string; app_name: string; title: string; body: string; timestamp_unix: number; app_icon_base64?: string | null; can_reply: boolean; actions: NotificationAction[] };
@@ -556,6 +561,28 @@ function isReplyableSmsAddress(address: string) {
   return /^\+?\d{3,15}$/.test(normalized);
 }
 
+function normalizedPhoneDigits(address: string) {
+  return address.replace(/\D/g, "");
+}
+
+function phoneNumbersEquivalent(left: string, right: string) {
+  const leftDigits = normalizedPhoneDigits(left);
+  const rightDigits = normalizedPhoneDigits(right);
+  if (!leftDigits || !rightDigits) return false;
+  if (leftDigits === rightDigits) return true;
+  const matchesLocalForm = (international: string, local: string) =>
+    local.length >= 8 && local.startsWith("0") && international.endsWith(local.slice(1));
+  return matchesLocalForm(leftDigits, rightDigits) || matchesLocalForm(rightDigits, leftDigits);
+}
+
+function smsSubscriptionLabel(subscription: SmsSubscription) {
+  const name = subscription.display_name || subscription.carrier_name || `SIM ${subscription.slot_index + 1}`;
+  const carrier = subscription.carrier_name && subscription.carrier_name !== name
+    ? ` · ${subscription.carrier_name}`
+    : "";
+  return `SIM ${subscription.slot_index + 1} · ${name}${carrier}`;
+}
+
 function callIdentity(call: CallLogEntry) {
   return `${call.number}\u001f${call.timestamp_unix}\u001f${call.direction}\u001f${call.duration_seconds}`;
 }
@@ -571,6 +598,11 @@ function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyl
   const [messages, setMessages] = useState<SmsMessage[]>([]);
   const [selectedThread, setSelectedThread] = useState<SmsThreadSummary | null>(null);
   const [inputText, setInputText] = useState("");
+  const [searchText, setSearchText] = useState("");
+  const [composingNew, setComposingNew] = useState(false);
+  const [recipient, setRecipient] = useState("");
+  const [subscriptions, setSubscriptions] = useState<SmsSubscription[]>([]);
+  const [selectedSubscriptionId, setSelectedSubscriptionId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const selectedThreadId = useRef<string | null>(null);
   const messageList = useRef<HTMLDivElement | null>(null);
@@ -581,6 +613,35 @@ function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyl
       .then((cached) => { if (!cancelled) { setThreads(cached); setError(null); } })
       .catch((reason) => { if (!cancelled) setError(String(reason)); });
     return () => { cancelled = true; };
+  }, [connected]);
+
+  useEffect(() => {
+    let disposed = false;
+    let disposeListener: (() => void) | undefined;
+    if (!connected) {
+      setSubscriptions([]);
+      setSelectedSubscriptionId(null);
+      return () => {};
+    }
+    void listen<SmsSubscription[]>("echo://sms-subscriptions-updated", (event) => {
+      const available = event.payload;
+      setSubscriptions(available);
+      setSelectedSubscriptionId((current) => {
+        if (current !== null && available.some((item) => item.subscription_id === current)) return current;
+        return (available.find((item) => item.is_default) ?? available[0])?.subscription_id ?? null;
+      });
+    }).then((unlisten) => {
+      if (disposed) {
+        unlisten();
+        return;
+      }
+      disposeListener = unlisten;
+      void invoke("request_sms_subscriptions").catch((reason) => setError(String(reason)));
+    });
+    return () => {
+      disposed = true;
+      disposeListener?.();
+    };
   }, [connected]);
 
   useEffect(() => {
@@ -627,13 +688,32 @@ function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyl
     setSelectedThread(thread);
     setMessages([]);
     setInputText("");
+    setComposingNew(false);
+    setRecipient("");
     setError(null);
+  }
+
+  function startNewMessage() {
+    selectedThreadId.current = null;
+    setSelectedThread(null);
+    setMessages([]);
+    setInputText("");
+    setRecipient("");
+    setComposingNew(true);
+    setError(null);
+  }
+
+  function updateRecipient(value: string) {
+    setRecipient(value);
+    const existing = threads.find((thread) =>
+      isReplyableSmsAddress(thread.display_name) && phoneNumbersEquivalent(thread.display_name, value));
+    if (existing) openThread(existing);
   }
 
   async function sendMessage() {
     const message = inputText.trim();
-    if (!connected || !selectedThread || !message) return;
-    const phoneNumber = selectedThread.display_name.trim();
+    if (!connected || (!selectedThread && !composingNew) || !message) return;
+    const phoneNumber = (selectedThread?.display_name ?? recipient).trim();
     if (!isReplyableSmsAddress(phoneNumber)) {
       setError("This sender does not accept SMS replies.");
       return;
@@ -650,9 +730,10 @@ function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyl
     setMessages((current) => [...current, optimistic]);
     try {
       await invoke("send_sms", {
-        threadId: selectedThread.thread_id,
+        threadId: selectedThread?.thread_id ?? "",
         phoneNumber,
         message,
+        subscriptionId: selectedSubscriptionId,
       });
     } catch (reason) {
       setMessages((current) => current.filter((item) => item.id !== optimistic.id));
@@ -661,28 +742,42 @@ function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyl
     }
   }
 
-  const canReply = selectedThread ? isReplyableSmsAddress(selectedThread.display_name) : false;
+  const activeAddress = selectedThread?.display_name ?? (composingNew ? recipient : "");
+  const canReply = isReplyableSmsAddress(activeAddress);
   const composerPlaceholder = selectedThread && !canReply
     ? "Replies aren't supported for this sender"
     : "Send an SMS...";
+  const normalizedSearch = searchText.trim().toLocaleLowerCase();
+  const visibleThreads = normalizedSearch
+    ? threads.filter((thread) =>
+        thread.display_name.toLocaleLowerCase().includes(normalizedSearch)
+        || thread.last_body.toLocaleLowerCase().includes(normalizedSearch))
+    : threads;
+  const selectedSubscription = subscriptions.find((item) => item.subscription_id === selectedSubscriptionId);
 
   return <section className={styles.panel}>
-    <div className="productivity-header"><div><h2 className={styles.panelTitle}>Messages</h2><Text className={styles.muted}>SMS from Echo Phone.</Text></div></div>
+    <div className="productivity-header"><div><h2 className={styles.panelTitle}>Messages</h2><Text className={styles.muted}>SMS from Echo Phone.</Text></div><Button appearance="outline" icon={<Add24Regular />} onClick={startNewMessage}>New message</Button></div>
     {error && <MessageBar intent="error" className="message"><MessageBarBody>{error}</MessageBarBody></MessageBar>}
     <div className="productivity-layout">
-      <div className="thread-list">
-        {threads.map((thread) => <button className={`thread-row${selectedThread?.thread_id === thread.thread_id ? " selected" : ""}`} key={thread.thread_id} onClick={() => openThread(thread)}><strong>{thread.display_name || thread.thread_id}</strong><span>{thread.last_body}</span><small>{formatDate(thread.timestamp_unix)}</small></button>)}
-        {threads.length === 0 && <div className="file-empty">No SMS conversations.</div>}
+      <div className="message-sidebar">
+        <div className="message-search"><Input value={searchText} placeholder="Search messages" contentBefore={<Search24Regular />} onChange={(_, data) => setSearchText(data.value)} /></div>
+        <div className="thread-list">
+          {visibleThreads.map((thread) => <button className={`thread-row${selectedThread?.thread_id === thread.thread_id ? " selected" : ""}`} key={thread.thread_id} onClick={() => openThread(thread)}><strong>{thread.display_name || thread.thread_id}</strong><span>{thread.last_body}</span><small>{formatDate(thread.timestamp_unix)}</small></button>)}
+          {visibleThreads.length === 0 && <div className="file-empty">{threads.length === 0 ? "No SMS conversations." : "No matching conversations."}</div>}
+        </div>
       </div>
       <div className="conversation-pane">
+        {composingNew && <div className="new-message-recipient"><Text weight="semibold">To</Text><Input autoFocus value={recipient} placeholder="Phone number" onChange={(_, data) => updateRecipient(data.value)} /></div>}
         <div className="message-list" ref={messageList}>
           {messages.map((message) => <div className={`sms-row${message.outgoing ? " outgoing" : ""}`} key={message.id}><span>{message.body}</span><small>{formatDate(message.timestamp_unix)}</small></div>)}
           {selectedThread && messages.length === 0 && <div className="file-empty">No messages in this conversation.</div>}
-          {!selectedThread && <div className="file-empty">Select a conversation.</div>}
+          {composingNew && messages.length === 0 && <div className="file-empty">Enter a number to start a conversation.</div>}
+          {!selectedThread && !composingNew && <div className="file-empty">Select a conversation.</div>}
         </div>
         <div className="message-input-container">
-          <Input className="message-input" placeholder={composerPlaceholder} value={inputText} disabled={!connected || !selectedThread || !canReply} onChange={(_, data) => setInputText(data.value)} onKeyDown={(event) => { if (event.key === "Enter") void sendMessage(); }} />
-          <Button appearance="subtle" icon={<Send20Filled />} aria-label="Send SMS" title="Send SMS" disabled={!connected || !selectedThread || !canReply || !inputText.trim()} onClick={() => void sendMessage()} />
+          {subscriptions.length > 0 && <Dropdown className="sim-selector" aria-label="SIM for SMS" value={selectedSubscription ? smsSubscriptionLabel(selectedSubscription) : "Select SIM"} selectedOptions={selectedSubscriptionId === null ? [] : [String(selectedSubscriptionId)]} onOptionSelect={(_, data) => setSelectedSubscriptionId(data.optionValue ? Number(data.optionValue) : null)}>{subscriptions.map((subscription) => <Option key={subscription.subscription_id} value={String(subscription.subscription_id)}>{smsSubscriptionLabel(subscription)}</Option>)}</Dropdown>}
+          <Input className="message-input" placeholder={composerPlaceholder} value={inputText} disabled={!connected || (!selectedThread && !composingNew) || !canReply} onChange={(_, data) => setInputText(data.value)} onKeyDown={(event) => { if (event.key === "Enter") void sendMessage(); }} />
+          <Button appearance="subtle" icon={<Send20Filled />} aria-label="Send SMS" title="Send SMS" disabled={!connected || (!selectedThread && !composingNew) || !canReply || !inputText.trim()} onClick={() => void sendMessage()} />
         </div>
       </div>
     </div>

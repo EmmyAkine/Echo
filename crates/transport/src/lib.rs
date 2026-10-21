@@ -217,6 +217,15 @@ pub enum Event {
         to: String,
         body: String,
     },
+    SmsSubscriptionsRequested,
+    SmsSubscriptionsReceived {
+        subscriptions: Vec<protocol::SmsSubscription>,
+    },
+    SendSmsViaSubscriptionRequested {
+        to: String,
+        body: String,
+        subscription_id: Option<i32>,
+    },
     SmsReceived {
         thread_id: String,
         message: protocol::SmsMessage,
@@ -629,6 +638,19 @@ fn translate(packet: Packet, peer_device_id: Option<Uuid>) -> Option<Event> {
         Packet::CallLogSyncResponse { entries } => {
             Some(Event::CallLogEntriesReceived { entries })
         }
+        Packet::RequestSmsSubscriptions => Some(Event::SmsSubscriptionsRequested),
+        Packet::SmsSubscriptions { subscriptions } => {
+            Some(Event::SmsSubscriptionsReceived { subscriptions })
+        }
+        Packet::SendSmsViaSubscription {
+            to,
+            body,
+            subscription_id,
+        } => Some(Event::SendSmsViaSubscriptionRequested {
+            to,
+            body,
+            subscription_id,
+        }),
         Packet::ClipboardUpdate {
             content_type,
             text,

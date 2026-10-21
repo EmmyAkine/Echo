@@ -773,6 +773,9 @@ impl ConnectionManager {
                 | Ok(Ok(Event::SmsMessagesRequested { .. }))
                 | Ok(Ok(Event::SmsMessagesReceived { .. }))
                 | Ok(Ok(Event::SendSmsRequested { .. }))
+                | Ok(Ok(Event::SmsSubscriptionsRequested))
+                | Ok(Ok(Event::SmsSubscriptionsReceived { .. }))
+                | Ok(Ok(Event::SendSmsViaSubscriptionRequested { .. }))
                 | Ok(Ok(Event::SmsReceived { .. }))
                 | Ok(Ok(Event::CallLogRequested))
                 | Ok(Ok(Event::CallLogEntriesReceived { .. }))
@@ -993,6 +996,13 @@ impl ConnectionManager {
                                 .to_string(),
                         });
                     }
+                    Event::SmsSubscriptionsRequested
+                    | Event::SendSmsViaSubscriptionRequested { .. } => {
+                        let _ = conn.send(Packet::Error {
+                            message: "SMS subscription operations are only available from the phone endpoint"
+                                .to_string(),
+                        });
+                    }
                     Event::CallLogRequested => {
                         let _ = conn.send(Packet::Error {
                             message: "call log is only available from the phone endpoint"
@@ -1174,6 +1184,7 @@ impl ConnectionManager {
                     | Event::ThumbnailDataReceived { .. }
                     | Event::SmsThreadListReceived { .. }
                     | Event::SmsMessagesReceived { .. }
+                    | Event::SmsSubscriptionsReceived { .. }
                     | Event::SmsReceived { .. }
                     | Event::CallLogEntriesReceived { .. }
                     | Event::CallLogEntryAdded { .. }

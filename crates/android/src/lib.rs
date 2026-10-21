@@ -427,6 +427,8 @@ fn build_productivity_provider(
     let sms_threads_context = context.clone();
     let sms_messages_vm = vm.clone();
     let sms_messages_context = context.clone();
+    let sms_subscriptions_vm = vm.clone();
+    let sms_subscriptions_context = context.clone();
     let send_sms_vm = vm.clone();
     let send_sms_context = context.clone();
     let call_log_vm = vm.clone();
@@ -488,7 +490,30 @@ fn build_productivity_provider(
                 .into_owned();
             serde_json::from_str(&json).map_err(|error| error.to_string())
         }),
-        send_sms: Arc::new(move |phone_number, message| {
+        sms_subscriptions: Arc::new(move || {
+            let mut env = sms_subscriptions_vm
+                .attach_current_thread_as_daemon()
+                .map_err(jni_error_text)?;
+            let provider = productivity_class(&mut env, sms_subscriptions_context.as_obj())
+                .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            let json = env
+                .call_static_method(
+                    &provider,
+                    "smsSubscriptions",
+                    "(Landroid/content/Context;)Ljava/lang/String;",
+                    &[JValue::Object(sms_subscriptions_context.as_obj())],
+                )
+                .map_err(|error| jni_error_text_clear(&mut env, error))?
+                .l()
+                .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            let json = env
+                .get_string(&JString::from(json))
+                .map_err(jni_error_text)?
+                .to_string_lossy()
+                .into_owned();
+            serde_json::from_str(&json).map_err(|error| error.to_string())
+        }),
+        send_sms: Arc::new(move |phone_number, message, subscription_id| {
             let mut env = send_sms_vm
                 .attach_current_thread_as_daemon()
                 .map_err(jni_error_text)?;
@@ -503,8 +528,12 @@ fn build_productivity_provider(
             env.call_static_method(
                 bridge,
                 "sendSms",
-                "(Ljava/lang/String;Ljava/lang/String;)V",
-                &[JValue::Object(&phone_number), JValue::Object(&message)],
+                "(Ljava/lang/String;Ljava/lang/String;I)V",
+                &[
+                    JValue::Object(&phone_number),
+                    JValue::Object(&message),
+                    JValue::Int(subscription_id.unwrap_or(-1)),
+                ],
             )
             .map_err(|error| jni_error_text_clear(&mut env, error))?;
             Ok(())

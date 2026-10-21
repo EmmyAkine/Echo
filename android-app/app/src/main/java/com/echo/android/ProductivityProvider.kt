@@ -3,6 +3,7 @@ package com.echo.android
 import android.content.Context
 import android.provider.CallLog
 import android.provider.Telephony
+import android.telephony.SubscriptionManager
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
@@ -29,6 +30,24 @@ object ProductivityProvider {
     @JvmStatic
     fun callLog(context: Context, sinceTimestampUnix: Long): String {
         return queryCallLog(context, sinceTimestampUnix)
+    }
+
+    @JvmStatic
+    fun smsSubscriptions(context: Context): String {
+        val manager = context.getSystemService(SubscriptionManager::class.java)
+        val defaultId = SubscriptionManager.getDefaultSmsSubscriptionId()
+        val result = JSONArray()
+        manager.activeSubscriptionInfoList.orEmpty()
+            .sortedBy { it.simSlotIndex }
+            .forEach { subscription ->
+                result.put(JSONObject()
+                    .put("subscription_id", subscription.subscriptionId)
+                    .put("slot_index", subscription.simSlotIndex)
+                    .put("display_name", subscription.displayName?.toString().orEmpty())
+                    .put("carrier_name", subscription.carrierName?.toString().orEmpty())
+                    .put("is_default", subscription.subscriptionId == defaultId))
+            }
+        return result.toString()
     }
 
     private fun querySmsThreads(context: Context, sinceTimestampUnix: Long): String {
