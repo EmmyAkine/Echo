@@ -3,9 +3,12 @@
 //! Tauri owns the native window and Fluent UI owns presentation. This Rust
 //! process remains the sole owner of EchoApp and the phone connection.
 
+mod db;
+
 use desktop_core::identity::{FileIdentityStore, FileKeyStore};
 use desktop_core::local_control::{self, ControlCommand};
 use desktop_core::EchoApp;
+use db::ProductivityStore;
 use protocol::{Packet, MAX_CHUNK_SIZE};
 use rusqlite::{params, Connection};
 use serde::Serialize;
@@ -15,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::thread;
 use tauri::{Emitter, Manager};
+use tauri_plugin_notification::NotificationExt;
 use transport::{ConnectionState, Event};
 use uuid::Uuid;
 
@@ -25,6 +29,7 @@ struct AppState {
     status: Arc<Mutex<ConnectionState>>,
     pending_pairing: Arc<Mutex<Option<UiEvent>>>,
     notifications: Arc<NotificationStore>,
+    productivity: Arc<ProductivityStore>,
 }
 
 struct NotificationStore {
@@ -193,9 +198,6 @@ struct UiEvent {
     transfer_id: Option<Uuid>,
     bytes_done: Option<u64>,
     bytes_total: Option<u64>,
-    sms_threads: Option<Vec<protocol::SmsThreadSummary>>,
-    sms_messages: Option<Vec<protocol::SmsMessage>>,
-    call_entries: Option<Vec<protocol::CallLogEntry>>,
     notifications: Option<Vec<protocol::NotificationPostedData>>,
     notification_id: Option<String>,
     package_name: Option<String>,
@@ -221,6 +223,12 @@ struct StatusPayload {
 struct DeviceInfo {
     device_id: String,
     fingerprint: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SmsMessagesUpdate {
+    thread_id: String,
+    messages: Vec<protocol::SmsMessage>,
 }
 
 fn main() {
@@ -262,15 +270,24 @@ fn main() {
             return;
         }
     };
+    let productivity = match ProductivityStore::open() {
+        Ok(store) => Arc::new(store),
+        Err(error) => {
+            tracing::error!(%error, "productivity database could not start");
+            return;
+        }
+    };
     let state = AppState {
         core: core.clone(),
         command_tx,
         status: status.clone(),
         pending_pairing: pending_pairing_state.clone(),
         notifications: notifications.clone(),
+        productivity: productivity.clone(),
     };
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             desktop_status,
@@ -280,7 +297,11 @@ fn main() {
             request_thumbnail,
             request_sms_threads,
             request_sms_messages,
+            get_sms_threads,
+            get_sms_messages,
+            send_sms,
             request_call_log,
+            get_call_logs,
             cached_notifications,
             dismiss_notification,
             clear_notifications,
@@ -297,6 +318,14 @@ fn main() {
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
+            let notification_action_handle = app_handle.clone();
+            app.notification().on_action(move |_| {
+                if let Some(window) = notification_action_handle.get_webview_window("main") {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            })?;
             let core = core.clone();
             let command_tx = app.state::<AppState>().command_tx.clone();
             let pending_pairing = app.state::<AppState>().pending_pairing.clone();
@@ -306,7 +335,14 @@ fn main() {
                     let runtime =
                         tokio::runtime::Runtime::new().expect("Echo runtime should be available");
                     runtime.block_on(run_runtime(
-                        core, status, pending_pairing, notifications, command_tx, command_rx, app_handle,
+                        core,
+                        status,
+                        pending_pairing,
+                        notifications,
+                        productivity,
+                        command_tx,
+                        command_rx,
+                        app_handle,
                     ));
                 })
                 .expect("Echo runtime thread should start");
@@ -380,8 +416,114 @@ fn request_sms_messages(thread_id: String, state: tauri::State<'_, AppState>) ->
 }
 
 #[tauri::command]
+fn get_sms_threads(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<protocol::SmsThreadSummary>, String> {
+    let threads = state.productivity.sms_threads()?;
+    let latest = state.productivity.latest_sms_thread_timestamp()?;
+    queue_sync_packet(
+        &state,
+        Packet::SyncSmsThreadsRequest {
+            since_timestamp_unix: overlap_timestamp(latest),
+        },
+    )?;
+    Ok(threads)
+}
+
+#[tauri::command]
+fn get_sms_messages(
+    thread_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<protocol::SmsMessage>, String> {
+    let thread_id = thread_id.trim();
+    if thread_id.is_empty() {
+        return Err("SMS thread is required".to_owned());
+    }
+    let messages = state.productivity.sms_messages(thread_id)?;
+    let latest = state
+        .productivity
+        .latest_sms_message_timestamp(thread_id)?;
+    queue_sync_packet(
+        &state,
+        Packet::SyncSmsMessagesRequest {
+            thread_id: thread_id.to_owned(),
+            since_timestamp_unix: overlap_timestamp(latest),
+        },
+    )?;
+    Ok(messages)
+}
+
+#[tauri::command]
+fn send_sms(
+    thread_id: String,
+    phone_number: String,
+    message: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    let thread_id = thread_id.trim();
+    let phone_number = phone_number.trim();
+    let message = message.trim();
+    if thread_id.is_empty() {
+        return Err("SMS thread is required".to_owned());
+    }
+    if phone_number.is_empty() {
+        return Err("SMS phone number is required".to_owned());
+    }
+    if message.is_empty() {
+        return Err("SMS message must not be empty".to_owned());
+    }
+    dispatch_control(
+        &state.command_tx,
+        ControlCommand::SendPacket {
+            packet: Packet::SendSms {
+                to: phone_number.to_owned(),
+                body: message.to_owned(),
+            },
+        },
+    )
+}
+
+#[tauri::command]
 fn request_call_log(state: tauri::State<'_, AppState>) -> Result<String, String> {
     dispatch_control(&state.command_tx, ControlCommand::SendPacket { packet: Packet::RequestCallLog })
+}
+
+#[tauri::command]
+fn get_call_logs(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<protocol::CallLogEntry>, String> {
+    let entries = state.productivity.call_logs()?;
+    let latest = state.productivity.latest_call_timestamp()?;
+    queue_sync_packet(
+        &state,
+        Packet::SyncCallLogRequest {
+            since_timestamp_unix: overlap_timestamp(latest),
+        },
+    )?;
+    Ok(entries)
+}
+
+fn overlap_timestamp(timestamp: u64) -> u64 {
+    timestamp.saturating_sub(u64::from(timestamp > 0))
+}
+
+fn queue_sync_packet(state: &AppState, packet: Packet) -> Result<(), String> {
+    let connected = state
+        .status
+        .lock()
+        .map(|status| matches!(*status, ConnectionState::Connected))
+        .unwrap_or(false);
+    if !connected {
+        return Ok(());
+    }
+    let (response, _ignored) = std_mpsc::channel();
+    state
+        .command_tx
+        .send(GuiCommand::Control {
+            command: ControlCommand::SendPacket { packet },
+            response,
+        })
+        .map_err(|_| "desktop GUI command loop is unavailable".to_owned())
 }
 
 #[tauri::command]
@@ -569,6 +711,7 @@ async fn run_runtime(
     status: Arc<Mutex<ConnectionState>>,
     pending_pairing: Arc<Mutex<Option<UiEvent>>>,
     notifications: Arc<NotificationStore>,
+    productivity: Arc<ProductivityStore>,
     command_tx: tokio::sync::mpsc::UnboundedSender<GuiCommand>,
     mut command_rx: tokio::sync::mpsc::UnboundedReceiver<GuiCommand>,
     app_handle: tauri::AppHandle,
@@ -615,12 +758,68 @@ async fn run_runtime(
                                 app_icon_base64: app_icon_base64.clone(), can_reply: *can_reply, actions: actions.clone(),
                             };
                             if let Err(error) = notifications.upsert(&notification) { tracing::warn!(%error, "notification cache update failed"); }
+                            show_native_notification(&app_handle, id, app_name, title, body);
                         }
                         Event::NotificationDismissed { id } => {
                             if let Err(error) = notifications.remove(id) { tracing::warn!(%error, "notification cache removal failed"); }
                         }
                         Event::NotificationSyncResponse { notifications: snapshot } => {
                             if let Err(error) = notifications.replace_snapshot(snapshot) { tracing::warn!(%error, "notification cache reconciliation failed"); }
+                        }
+                        Event::SmsThreadListReceived { threads } => {
+                            if let Err(error) = productivity.upsert_sms_threads(threads) {
+                                tracing::warn!(%error, "SMS thread cache update failed");
+                            } else if !threads.is_empty() {
+                                let _ = app_handle.emit("echo://sms-threads-updated", threads);
+                            }
+                        }
+                        Event::SmsMessagesReceived { thread_id, messages } => {
+                            if let Err(error) = productivity.upsert_sms_messages(thread_id, messages) {
+                                tracing::warn!(%thread_id, %error, "SMS message cache update failed");
+                            } else if !messages.is_empty() {
+                                let payload = SmsMessagesUpdate {
+                                    thread_id: thread_id.clone(),
+                                    messages: messages.clone(),
+                                };
+                                let _ = app_handle.emit("echo://sms-messages-updated", payload);
+                                if let Ok(Some(thread)) = productivity.sms_thread(thread_id) {
+                                    let _ = app_handle.emit("echo://sms-threads-updated", vec![thread]);
+                                }
+                            }
+                        }
+                        Event::SmsReceived { thread_id, message } => {
+                            if let Err(error) = productivity.upsert_sms_messages(
+                                thread_id,
+                                std::slice::from_ref(message),
+                            ) {
+                                tracing::warn!(%thread_id, %error, "live SMS cache update failed");
+                            } else {
+                                let payload = SmsMessagesUpdate {
+                                    thread_id: thread_id.clone(),
+                                    messages: vec![message.clone()],
+                                };
+                                let _ = app_handle.emit("echo://sms-messages-updated", payload);
+                                if let Ok(Some(thread)) = productivity.sms_thread(thread_id) {
+                                    let _ = app_handle.emit("echo://sms-threads-updated", vec![thread]);
+                                }
+                            }
+                        }
+                        Event::CallLogEntriesReceived { entries } => {
+                            if let Err(error) = productivity.upsert_call_logs(entries) {
+                                tracing::warn!(%error, "call-log cache update failed");
+                            } else if !entries.is_empty() {
+                                let _ = app_handle.emit("echo://call-logs-updated", entries);
+                            }
+                        }
+                        Event::CallLogEntryAdded { entry } => {
+                            if let Err(error) = productivity.upsert_call_logs(std::slice::from_ref(entry)) {
+                                tracing::warn!(%error, "live call-log cache update failed");
+                            } else {
+                                let _ = app_handle.emit(
+                                    "echo://call-logs-updated",
+                                    vec![entry.clone()],
+                                );
+                            }
                         }
                         _ => {}
                     }
@@ -1338,6 +1537,45 @@ fn respond_push(state: &mut PushState, response: String) {
     }
 }
 
+fn native_notification_id(id: &str) -> i32 {
+    let hash = id
+        .bytes()
+        .fold(2_166_136_261_u32, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
+        });
+    (hash & i32::MAX as u32) as i32
+}
+
+fn native_notification_title(app_name: &str, title: &str) -> String {
+    match (app_name.trim(), title.trim()) {
+        ("", "") => "Echo Phone".to_owned(),
+        ("", title) => title.to_owned(),
+        (app_name, "") => app_name.to_owned(),
+        (app_name, title) => format!("{app_name} \u{2022} {title}"),
+    }
+}
+
+fn show_native_notification(
+    app: &tauri::AppHandle,
+    id: &str,
+    app_name: &str,
+    title: &str,
+    body: &str,
+) {
+    let mut notification = app
+        .notification()
+        .builder()
+        .id(native_notification_id(id))
+        .title(native_notification_title(app_name, title))
+        .sound("Default");
+    if !body.trim().is_empty() {
+        notification = notification.body(body.trim());
+    }
+    if let Err(error) = notification.show() {
+        tracing::warn!(%error, notification_id = %id, "native desktop notification failed");
+    }
+}
+
 fn emit_transfer_started(
     app: &tauri::AppHandle,
     transfer_id: Uuid,
@@ -1358,9 +1596,6 @@ fn emit_transfer_started(
             transfer_id: Some(transfer_id),
             bytes_done: Some(0),
             bytes_total: Some(bytes_total),
-            sms_threads: None,
-            sms_messages: None,
-            call_entries: None,
             notifications: None,
             notification_id: None,
             package_name: None,
@@ -1451,20 +1686,6 @@ fn emit_event(
             Event::TransferProgress { bytes_total, .. } => Some(*bytes_total),
             _ => None,
         },
-        sms_threads: match event {
-            Event::SmsThreadListReceived { threads } => Some(threads.clone()),
-            _ => None,
-        },
-        sms_messages: match event {
-            Event::SmsMessagesReceived { messages, .. } => Some(messages.clone()),
-            Event::SmsReceived { message, .. } => Some(vec![message.clone()]),
-            _ => None,
-        },
-        call_entries: match event {
-            Event::CallLogEntriesReceived { entries } => Some(entries.clone()),
-            Event::CallLogEntryAdded { entry } => Some(vec![entry.clone()]),
-            _ => None,
-        },
         notification_id: match event {
             Event::NotificationPosted { id, .. } | Event::NotificationDismissed { id } => Some(id.clone()),
             _ => None,
@@ -1531,9 +1752,6 @@ fn emit_log(app: &tauri::AppHandle, message: String) {
             transfer_id: None,
             bytes_done: None,
             bytes_total: None,
-            sms_threads: None,
-            sms_messages: None,
-            call_entries: None,
             notifications: None,
             notification_id: None,
             package_name: None,
@@ -1566,6 +1784,35 @@ fn event_message(event: &Event) -> String {
         Event::NotificationSyncResponse { notifications } => {
             format!("{} active notifications synchronized", notifications.len())
         }
+        Event::SmsThreadListReceived { threads } => {
+            format!("{} SMS conversations synchronized", threads.len())
+        }
+        Event::SmsMessagesReceived {
+            thread_id,
+            messages,
+        } => format!(
+            "{} SMS messages synchronized for thread {thread_id}",
+            messages.len()
+        ),
+        Event::SmsReceived { thread_id, .. } => {
+            format!("New SMS cached for thread {thread_id}")
+        }
+        Event::CallLogEntriesReceived { entries } => {
+            format!("{} call-log entries synchronized", entries.len())
+        }
+        Event::CallLogEntryAdded { .. } => "New call-log entry cached".to_owned(),
+        Event::SmsThreadsSyncRequested {
+            since_timestamp_unix,
+        } => format!("SMS conversation sync requested since {since_timestamp_unix}"),
+        Event::SmsMessagesSyncRequested {
+            thread_id,
+            since_timestamp_unix,
+        } => format!(
+            "SMS message sync requested for thread {thread_id} since {since_timestamp_unix}"
+        ),
+        Event::CallLogSyncRequested {
+            since_timestamp_unix,
+        } => format!("Call-log sync requested since {since_timestamp_unix}"),
         _ => format!("{event:?}"),
     }
 }
@@ -1634,5 +1881,13 @@ mod tests {
         store.upsert(&first).unwrap();
         store.clear().unwrap();
         assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn native_notification_metadata_is_stable_and_readable() {
+        assert_eq!(native_notification_id("android-key"), native_notification_id("android-key"));
+        assert_ne!(native_notification_id("android-key"), native_notification_id("other-key"));
+        assert_eq!(native_notification_title("WhatsApp", "Ada"), "WhatsApp \u{2022} Ada");
+        assert_eq!(native_notification_title("", ""), "Echo Phone");
     }
 }

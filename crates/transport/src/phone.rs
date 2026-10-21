@@ -54,9 +54,12 @@ pub struct NotificationEvent {
 }
 
 pub struct ProductivityProvider {
-    pub sms_threads: Arc<dyn Fn() -> Result<Vec<protocol::SmsThreadSummary>, String> + Send + Sync>,
-    pub sms_messages: Arc<dyn Fn(String) -> Result<Vec<protocol::SmsMessage>, String> + Send + Sync>,
-    pub call_log: Arc<dyn Fn() -> Result<Vec<protocol::CallLogEntry>, String> + Send + Sync>,
+    pub sms_threads:
+        Arc<dyn Fn(u64) -> Result<Vec<protocol::SmsThreadSummary>, String> + Send + Sync>,
+    pub sms_messages:
+        Arc<dyn Fn(String, u64) -> Result<Vec<protocol::SmsMessage>, String> + Send + Sync>,
+    pub send_sms: Arc<dyn Fn(String, String) -> Result<(), String> + Send + Sync>,
+    pub call_log: Arc<dyn Fn(u64) -> Result<Vec<protocol::CallLogEntry>, String> + Send + Sync>,
     pub notification_events: Option<broadcast::Sender<NotificationEvent>>,
     pub notification_snapshot:
         Option<Arc<dyn Fn() -> Result<Vec<protocol::NotificationPostedData>, String> + Send + Sync>>,
@@ -752,7 +755,7 @@ async fn handle_phone_connection(
                 Ok(Event::SmsThreadsRequested) => {
                     tracing::info!("SMS threads request received on phone");
                     let threads = match productivity_provider.as_ref() {
-                        Some(provider) => match (provider.sms_threads)() {
+                        Some(provider) => match (provider.sms_threads)(0) {
                             Ok(threads) => {
                                 tracing::info!(count = threads.len(), "SMS threads query succeeded");
                                 threads
@@ -776,7 +779,7 @@ async fn handle_phone_connection(
                 Ok(Event::SmsMessagesRequested { thread_id }) => {
                     tracing::info!(%thread_id, "SMS messages request received on phone");
                     let messages = match productivity_provider.as_ref() {
-                        Some(provider) => match (provider.sms_messages)(thread_id.clone()) {
+                        Some(provider) => match (provider.sms_messages)(thread_id.clone(), 0) {
                             Ok(messages) => {
                                 tracing::info!(%thread_id, count = messages.len(), "SMS messages query succeeded");
                                 messages
@@ -799,18 +802,28 @@ async fn handle_phone_connection(
                     report(status, &format!("SMS_MESSAGES_REQUESTED {thread_id}"));
                 }
                 Ok(Event::SendSmsRequested { to, body }) => {
-                    let _ = conn.send(Packet::Error {
-                        message: format!(
-                            "SMS send provider is not wired yet for {to} ({} bytes)",
-                            body.len()
-                        ),
-                    });
-                    report(status, &format!("SEND_SMS_REQUESTED {to}"));
+                    tracing::info!(%to, bytes = body.len(), "SMS send request received on phone");
+                    let result = productivity_provider
+                        .as_ref()
+                        .ok_or_else(|| "SMS send provider is unavailable".to_owned())
+                        .and_then(|provider| (provider.send_sms)(to.clone(), body));
+                    match result {
+                        Ok(()) => {
+                            tracing::info!(%to, "SMS queued through Android");
+                            report(status, &format!("SMS_SEND_QUEUED {to}"));
+                        }
+                        Err(error) => {
+                            tracing::warn!(%to, %error, "SMS send failed");
+                            let _ = conn.send(Packet::Error {
+                                message: format!("send SMS failed for {to}: {error}"),
+                            });
+                        }
+                    }
                 }
                 Ok(Event::CallLogRequested) => {
                     tracing::info!("Call log request received on phone");
                     let entries = match productivity_provider.as_ref() {
-                        Some(provider) => match (provider.call_log)() {
+                        Some(provider) => match (provider.call_log)(0) {
                             Ok(entries) => {
                                 tracing::info!(count = entries.len(), "Call log query succeeded");
                                 entries
@@ -830,6 +843,105 @@ async fn handle_phone_connection(
                     });
                     tracing::info!(count = entries.len(), "Call log response sent");
                     report(status, "CALL_LOG_REQUESTED");
+                }
+                Ok(Event::SmsThreadsSyncRequested {
+                    since_timestamp_unix,
+                }) => {
+                    tracing::info!(since_timestamp_unix, "SMS thread delta requested on phone");
+                    let threads = match productivity_provider.as_ref() {
+                        Some(provider) => match (provider.sms_threads)(since_timestamp_unix) {
+                            Ok(threads) => threads,
+                            Err(error) => {
+                                tracing::warn!(%error, "SMS thread delta query failed");
+                                let _ = conn.send(Packet::Error {
+                                    message: format!("SMS thread sync failed: {error}"),
+                                });
+                                Vec::new()
+                            }
+                        },
+                        None => {
+                            let message = "SMS threads provider is unavailable".to_owned();
+                            tracing::warn!(%message);
+                            let _ = conn.send(Packet::Error { message });
+                            Vec::new()
+                        }
+                    };
+                    let _ = conn.send(Packet::SmsThreadsSyncResponse {
+                        threads: threads.clone(),
+                    });
+                    tracing::info!(
+                        since_timestamp_unix,
+                        count = threads.len(),
+                        "SMS thread delta sent"
+                    );
+                }
+                Ok(Event::SmsMessagesSyncRequested {
+                    thread_id,
+                    since_timestamp_unix,
+                }) => {
+                    tracing::info!(%thread_id, since_timestamp_unix, "SMS message delta requested on phone");
+                    let messages = match productivity_provider.as_ref() {
+                        Some(provider) => match (provider.sms_messages)(
+                            thread_id.clone(),
+                            since_timestamp_unix,
+                        ) {
+                            Ok(messages) => messages,
+                            Err(error) => {
+                                tracing::warn!(%thread_id, %error, "SMS message delta query failed");
+                                let _ = conn.send(Packet::Error {
+                                    message: format!("SMS message sync failed for {thread_id}: {error}"),
+                                });
+                                Vec::new()
+                            }
+                        },
+                        None => {
+                            let message = "SMS messages provider is unavailable".to_owned();
+                            tracing::warn!(%message);
+                            let _ = conn.send(Packet::Error { message });
+                            Vec::new()
+                        }
+                    };
+                    let _ = conn.send(Packet::SmsMessagesSyncResponse {
+                        thread_id: thread_id.clone(),
+                        messages: messages.clone(),
+                    });
+                    tracing::info!(
+                        %thread_id,
+                        since_timestamp_unix,
+                        count = messages.len(),
+                        "SMS message delta sent"
+                    );
+                }
+                Ok(Event::CallLogSyncRequested {
+                    since_timestamp_unix,
+                }) => {
+                    tracing::info!(since_timestamp_unix, "Call-log delta requested on phone");
+                    let entries = match productivity_provider.as_ref() {
+                        Some(provider) => match (provider.call_log)(since_timestamp_unix) {
+                            Ok(entries) => entries,
+                            Err(error) => {
+                                tracing::warn!(%error, "Call-log delta query failed");
+                                let _ = conn.send(Packet::Error {
+                                    message: format!("call-log sync failed: {error}"),
+                                });
+                                Vec::new()
+                            }
+                        },
+                        None => {
+                            let message = "Call-log provider is unavailable".to_owned();
+                            tracing::warn!(%message);
+                            let _ = conn.send(Packet::Error { message });
+                            Vec::new()
+                        }
+                    };
+                    let _ = conn.send(Packet::CallLogSyncResponse {
+                        entries: entries.clone(),
+                    });
+                    tracing::info!(
+                        since_timestamp_unix,
+                        count = entries.len(),
+                        "Call-log delta sent"
+                    );
                 }
                 Ok(Event::ClipboardUpdateReceived {
                     content_type,

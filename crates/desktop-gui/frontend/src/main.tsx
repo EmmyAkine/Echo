@@ -6,6 +6,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowDownload24Regular,
   ArrowLeft24Regular,
+  Call24Filled,
   Call24Regular,
   Chat24Regular,
   ChartMultiple24Regular,
@@ -45,6 +46,7 @@ type Status = { owner: string; control: number; state: string; device_id: string
 type DirectoryEntry = { name: string; is_dir: boolean; size_bytes: number; modified_unix: number };
 type SmsThreadSummary = { thread_id: string; display_name: string; last_body: string; timestamp_unix: number; unread_count: number };
 type SmsMessage = { id: string; address: string; body: string; timestamp_unix: number; outgoing: boolean };
+type SmsMessagesUpdate = { thread_id: string; messages: SmsMessage[] };
 type CallLogEntry = { number: string; contact_name?: string | null; timestamp_unix: number; duration_seconds: number; direction: "incoming" | "outgoing" | "missed" };
 type NotificationAction = { action_id: string; title: string };
 type NotificationData = { id: string; package_name: string; app_name: string; title: string; body: string; timestamp_unix: number; app_icon_base64?: string | null; can_reply: boolean; actions: NotificationAction[] };
@@ -60,9 +62,6 @@ type EchoEvent = {
   transfer_id?: string;
   bytes_done?: number;
   bytes_total?: number;
-  sms_threads?: SmsThreadSummary[];
-  sms_messages?: SmsMessage[];
-  call_entries?: CallLogEntry[];
   notification_id?: string;
   app_name?: string;
   title?: string;
@@ -236,8 +235,8 @@ function App() {
 
 function renderView(view: View, styles: ReturnType<typeof useStyles>, status: Status | null, events: EchoEvent[], connected: boolean, deviceId: string, setView: (view: View) => void) {
   if (view === "files") return <FilesView styles={styles} connected={connected} events={events} />;
-  if (view === "messages") return <MessagesView styles={styles} connected={connected} events={events} />;
-  if (view === "calls") return <CallsView styles={styles} connected={connected} events={events} />;
+  if (view === "messages") return <MessagesView styles={styles} connected={connected} />;
+  if (view === "calls") return <CallsView styles={styles} connected={connected} />;
   if (view === "activity") return <ActivityView styles={styles} events={events} />;
   if (view === "settings") return <SimplePanel styles={styles} title="Settings"><div className="setting-row"><Text>Desktop device ID</Text><Caption1>{status?.device_id ?? "Unavailable"}</Caption1></div><div className="setting-row"><Text>Certificate fingerprint</Text><Caption1 className="fingerprint">{status?.fingerprint ?? "Unavailable"}</Caption1></div></SimplePanel>;
   if (view === "help") return <SimplePanel styles={styles} title="Help & Support">Echo connects to your phone over the local Wi-Fi network. Pairing always requires confirmation on both devices.</SimplePanel>;
@@ -537,32 +536,141 @@ function newestNotificationsFirst(notifications: NotificationData[]) {
   return [...notifications].sort((left, right) => right.timestamp_unix - left.timestamp_unix);
 }
 
-function MessagesView({ styles, connected, events }: { styles: ReturnType<typeof useStyles>; connected: boolean; events: EchoEvent[] }) {
-  const [threads, setThreads] = useState<SmsThreadSummary[]>([]);
-  const [messages, setMessages] = useState<SmsMessage[]>([]);
-  const [selectedThread, setSelectedThread] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    if (!connected) return;
-    if (events.some((event) => event.kind === "sms-threads" && event.sms_threads)) return;
-    invoke("request_sms_threads").catch((reason) => setError(String(reason)));
-  }, [connected, events]);
-  useEffect(() => {
-    const result = events.find((event) => event.kind === "sms-threads" && event.sms_threads);
-    if (result?.sms_threads) setThreads(result.sms_threads);
-    const messageResult = events.find((event) => event.kind === "sms-messages" && event.sms_messages);
-    if (messageResult?.sms_messages) setMessages(messageResult.sms_messages);
-    const received = events.find((event) => event.kind === "sms-received" && event.sms_messages);
-    if (received?.sms_messages) setMessages((current) => [...current, ...received.sms_messages!]);
-  }, [events]);
-  function openThread(threadId: string) {
-    setSelectedThread(threadId);
-    invoke("request_sms_messages", { threadId }).catch((reason) => setError(String(reason)));
+function mergeSmsThreads(current: SmsThreadSummary[], incoming: SmsThreadSummary[]) {
+  const merged = new Map(current.map((thread) => [thread.thread_id, thread]));
+  for (const thread of incoming) {
+    const existing = merged.get(thread.thread_id);
+    if (!existing || thread.timestamp_unix >= existing.timestamp_unix) merged.set(thread.thread_id, thread);
   }
-  return <section className={styles.panel}><div className="productivity-header"><div><h2 className={styles.panelTitle}>Messages</h2><Text className={styles.muted}>SMS from Echo Phone.</Text></div></div>{error && <MessageBar intent="error" className="message"><MessageBarBody>{error}</MessageBarBody></MessageBar>}<div className="productivity-layout"><div className="thread-list">{threads.map((thread) => <button className={`thread-row${selectedThread === thread.thread_id ? " selected" : ""}`} key={thread.thread_id} onClick={() => openThread(thread.thread_id)}><strong>{thread.display_name || thread.thread_id}</strong><span>{thread.last_body}</span><small>{formatDate(thread.timestamp_unix)}</small></button>)}{threads.length === 0 && <div className="file-empty">No SMS conversations.</div>}</div><div className="message-list">{messages.map((message) => <div className={`sms-row${message.outgoing ? " outgoing" : ""}`} key={message.id}><span>{message.body}</span><small>{formatDate(message.timestamp_unix)}</small></div>)}{selectedThread && messages.length === 0 && <div className="file-empty">No messages in this conversation.</div>}</div></div></section>;
+  return [...merged.values()].sort((left, right) => right.timestamp_unix - left.timestamp_unix);
 }
 
-function CallsView({ styles, connected, events }: { styles: ReturnType<typeof useStyles>; connected: boolean; events: EchoEvent[] }) {
+function mergeSmsMessages(current: SmsMessage[], incoming: SmsMessage[]) {
+  const merged = new Map(current.map((message) => [message.id, message]));
+  for (const message of incoming) merged.set(message.id, message);
+  return [...merged.values()].sort((left, right) => left.timestamp_unix - right.timestamp_unix);
+}
+
+function callIdentity(call: CallLogEntry) {
+  return `${call.number}\u001f${call.timestamp_unix}\u001f${call.direction}\u001f${call.duration_seconds}`;
+}
+
+function mergeCallLogs(current: CallLogEntry[], incoming: CallLogEntry[]) {
+  const merged = new Map(current.map((call) => [callIdentity(call), call]));
+  for (const call of incoming) merged.set(callIdentity(call), call);
+  return [...merged.values()].sort((left, right) => right.timestamp_unix - left.timestamp_unix);
+}
+
+function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyles>; connected: boolean }) {
+  const [threads, setThreads] = useState<SmsThreadSummary[]>([]);
+  const [messages, setMessages] = useState<SmsMessage[]>([]);
+  const [selectedThread, setSelectedThread] = useState<SmsThreadSummary | null>(null);
+  const [inputText, setInputText] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const selectedThreadId = useRef<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    invoke<SmsThreadSummary[]>("get_sms_threads")
+      .then((cached) => { if (!cancelled) { setThreads(cached); setError(null); } })
+      .catch((reason) => { if (!cancelled) setError(String(reason)); });
+    return () => { cancelled = true; };
+  }, [connected]);
+
+  useEffect(() => {
+    const unlistenThreads = listen<SmsThreadSummary[]>("echo://sms-threads-updated", (event) => {
+      setThreads((current) => mergeSmsThreads(current, event.payload));
+      setSelectedThread((current) => {
+        if (!current) return current;
+        const updated = event.payload.find((thread) => thread.thread_id === current.thread_id);
+        return updated && updated.timestamp_unix >= current.timestamp_unix ? updated : current;
+      });
+    });
+    const unlistenMessages = listen<SmsMessagesUpdate>("echo://sms-messages-updated", (event) => {
+      if (selectedThreadId.current === event.payload.thread_id) {
+        setMessages((current) => mergeSmsMessages(current, event.payload.messages));
+      }
+    });
+    return () => {
+      void unlistenThreads.then((unlisten) => unlisten());
+      void unlistenMessages.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  useEffect(() => {
+    const threadId = selectedThread?.thread_id;
+    selectedThreadId.current = threadId ?? null;
+    if (!threadId) return;
+    let cancelled = false;
+    invoke<SmsMessage[]>("get_sms_messages", { threadId })
+      .then((cached) => { if (!cancelled && selectedThreadId.current === threadId) setMessages(cached); })
+      .catch((reason) => { if (!cancelled) setError(String(reason)); });
+    return () => { cancelled = true; };
+  }, [connected, selectedThread?.thread_id]);
+
+  function openThread(thread: SmsThreadSummary) {
+    selectedThreadId.current = thread.thread_id;
+    setSelectedThread(thread);
+    setMessages([]);
+    setInputText("");
+    setError(null);
+  }
+
+  async function sendMessage() {
+    const message = inputText.trim();
+    if (!connected || !selectedThread || !message) return;
+    const phoneNumber = selectedThread.display_name.trim();
+    if (!phoneNumber) {
+      setError("This conversation does not have a phone number.");
+      return;
+    }
+    const optimistic: SmsMessage = {
+      id: `temp-${Date.now()}`,
+      address: phoneNumber,
+      body: message,
+      timestamp_unix: Math.floor(Date.now() / 1000),
+      outgoing: true,
+    };
+    setInputText("");
+    setError(null);
+    setMessages((current) => [...current, optimistic]);
+    try {
+      await invoke("send_sms", {
+        threadId: selectedThread.thread_id,
+        phoneNumber,
+        message,
+      });
+    } catch (reason) {
+      setMessages((current) => current.filter((item) => item.id !== optimistic.id));
+      setInputText(message);
+      setError(String(reason));
+    }
+  }
+
+  return <section className={styles.panel}>
+    <div className="productivity-header"><div><h2 className={styles.panelTitle}>Messages</h2><Text className={styles.muted}>SMS from Echo Phone.</Text></div></div>
+    {error && <MessageBar intent="error" className="message"><MessageBarBody>{error}</MessageBarBody></MessageBar>}
+    <div className="productivity-layout">
+      <div className="thread-list">
+        {threads.map((thread) => <button className={`thread-row${selectedThread?.thread_id === thread.thread_id ? " selected" : ""}`} key={thread.thread_id} onClick={() => openThread(thread)}><strong>{thread.display_name || thread.thread_id}</strong><span>{thread.last_body}</span><small>{formatDate(thread.timestamp_unix)}</small></button>)}
+        {threads.length === 0 && <div className="file-empty">No SMS conversations.</div>}
+      </div>
+      <div className="conversation-pane">
+        <div className="message-list">
+          {messages.map((message) => <div className={`sms-row${message.outgoing ? " outgoing" : ""}`} key={message.id}><span>{message.body}</span><small>{formatDate(message.timestamp_unix)}</small></div>)}
+          {selectedThread && messages.length === 0 && <div className="file-empty">No messages in this conversation.</div>}
+          {!selectedThread && <div className="file-empty">Select a conversation.</div>}
+        </div>
+        <div className="message-input-container">
+          <Input className="message-input" placeholder="Send an SMS..." value={inputText} disabled={!connected || !selectedThread} onChange={(_, data) => setInputText(data.value)} onKeyDown={(event) => { if (event.key === "Enter") void sendMessage(); }} />
+          <Button appearance="subtle" icon={<Send20Filled />} aria-label="Send SMS" title="Send SMS" disabled={!connected || !selectedThread || !inputText.trim()} onClick={() => void sendMessage()} />
+        </div>
+      </div>
+    </div>
+  </section>;
+}
+
+function CallsView({ styles, connected }: { styles: ReturnType<typeof useStyles>; connected: boolean }) {
   const [calls, setCalls] = useState<CallLogEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [callScrollTop, setCallScrollTop] = useState(0);
@@ -572,17 +680,35 @@ function CallsView({ styles, connected, events }: { styles: ReturnType<typeof us
   const firstVisibleCall = Math.max(0, Math.floor(callScrollTop / callRowHeight) - overscan);
   const lastVisibleCall = Math.min(calls.length, firstVisibleCall + visibleRows + overscan * 2);
   useEffect(() => {
-    if (!connected) return;
-    if (events.some((event) => event.kind === "call-log" && event.call_entries)) return;
-    invoke("request_call_log").catch((reason) => setError(String(reason)));
-  }, [connected, events]);
+    let cancelled = false;
+    invoke<CallLogEntry[]>("get_call_logs")
+      .then((cached) => { if (!cancelled) { setCalls(cached); setError(null); } })
+      .catch((reason) => { if (!cancelled) setError(String(reason)); });
+    return () => { cancelled = true; };
+  }, [connected]);
   useEffect(() => {
-    const result = events.find((event) => event.kind === "call-log" && event.call_entries);
-    if (result?.call_entries) setCalls(result.call_entries);
-    const added = events.find((event) => event.kind === "call-log-entry" && event.call_entries);
-    if (added?.call_entries) setCalls((current) => [...added.call_entries!, ...current]);
-  }, [events]);
-  return <div className="tab-scroll"><section className={`${styles.panel} calls-panel`}><div className="productivity-header"><div><h2 className={styles.panelTitle}>Calls</h2><Text className={styles.muted}>Call history from Echo Phone.</Text></div></div>{error && <MessageBar intent="error" className="message"><MessageBarBody>{error}</MessageBarBody></MessageBar>}<div className="call-list calls-list-scroll" onScroll={(event) => setCallScrollTop(event.currentTarget.scrollTop)}><div className="call-list-inner" style={{ height: `${Math.max(calls.length * callRowHeight, 1)}px` }}>{calls.slice(firstVisibleCall, lastVisibleCall).map((call, offset) => { const index = firstVisibleCall + offset; return <div className={`call-row${call.direction === "missed" ? " missed" : ""}`} style={{ top: `${index * callRowHeight}px` }} key={`${call.number}-${call.timestamp_unix}-${index}`}><div><strong>{call.contact_name || call.number || "Unknown number"}</strong>{call.contact_name && <span className="call-number">{call.number}</span>}<span>{call.direction === "missed" ? "Missed call" : call.direction === "outgoing" ? `Outgoing call · ${call.duration_seconds}s` : `Incoming call · ${call.duration_seconds}s`}</span></div><small>{formatDate(call.timestamp_unix)}</small></div>; })}</div>{calls.length === 0 && <div className="file-empty">No call history.</div>}</div></section></div>;
+    const unlisten = listen<CallLogEntry[]>("echo://call-logs-updated", (event) => {
+      setCalls((current) => mergeCallLogs(current, event.payload));
+    });
+    return () => { void unlisten.then((dispose) => dispose()); };
+  }, []);
+  return <div className="tab-scroll"><section className={`${styles.panel} calls-panel`}>
+    <div className="productivity-header"><div><h2 className={styles.panelTitle}>Calls</h2><Text className={styles.muted}>Call history from Echo Phone.</Text></div></div>
+    {error && <MessageBar intent="error" className="message"><MessageBarBody>{error}</MessageBarBody></MessageBar>}
+    <div className="calls-layout">
+      <Card className="dialer-skeleton">
+        <Call24Filled className="dialer-icon" />
+        <Text weight="semibold">Dialing and answering calls coming soon.</Text>
+        <Button disabled>Make a call</Button>
+      </Card>
+      <div className="call-log-container">
+        <div className="call-list calls-list-scroll" onScroll={(event) => setCallScrollTop(event.currentTarget.scrollTop)}>
+          <div className="call-list-inner" style={{ height: `${Math.max(calls.length * callRowHeight, 1)}px` }}>{calls.slice(firstVisibleCall, lastVisibleCall).map((call, offset) => { const index = firstVisibleCall + offset; return <div className={`call-row${call.direction === "missed" ? " missed" : ""}`} style={{ top: `${index * callRowHeight}px` }} key={`${call.number}-${call.timestamp_unix}-${index}`}><div><strong>{call.contact_name || call.number || "Unknown number"}</strong>{call.contact_name && <span className="call-number">{call.number}</span>}<span>{call.direction === "missed" ? "Missed call" : call.direction === "outgoing" ? `Outgoing call · ${call.duration_seconds}s` : `Incoming call · ${call.duration_seconds}s`}</span></div><small>{formatDate(call.timestamp_unix)}</small></div>; })}</div>
+          {calls.length === 0 && <div className="file-empty">No call history.</div>}
+        </div>
+      </div>
+    </div>
+  </section></div>;
 }
 
 function ActivityView({ styles, events }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[] }) { return <div className="tab-scroll"><section><h2 className={styles.panelTitle}>Activity</h2><ActivityList styles={styles} events={events} /></section></div>; }
@@ -624,10 +750,10 @@ function NotificationCard({ styles, notification, connected, onError, onRemove }
 function SimplePanel({ styles, title, children }: { styles: ReturnType<typeof useStyles>; title: string; children: ReactNode }) { return <section className={styles.panel}><h2 className={styles.panelTitle}>{title}</h2><Text className={styles.muted}>{children}</Text></section>; }
 
 function activityItem(event: EchoEvent) {
-  if (event.kind === "sms-threads") return { icon: Chat24Regular, title: "Messages updated", detail: `${event.sms_threads?.length ?? 0} conversations available.` };
-  if (event.kind === "sms-messages") return { icon: Chat24Regular, title: "Conversation loaded", detail: `${event.sms_messages?.length ?? 0} messages available.` };
+  if (event.kind === "sms-threads") return { icon: Chat24Regular, title: "Messages updated", detail: event.message };
+  if (event.kind === "sms-messages") return { icon: Chat24Regular, title: "Conversation loaded", detail: event.message };
   if (event.kind === "sms-received") return { icon: Chat24Regular, title: "New SMS received", detail: "A new message arrived on Echo Phone." };
-  if (event.kind === "call-log") return { icon: Call24Regular, title: "Call history updated", detail: `${event.call_entries?.length ?? 0} calls available.` };
+  if (event.kind === "call-log") return { icon: Call24Regular, title: "Call history updated", detail: event.message };
   if (event.kind === "call-log-entry") return { icon: Call24Regular, title: "New call recorded", detail: "A new call entry arrived from Echo Phone." };
   if (event.kind === "notification-posted") return { icon: DismissCircle24Regular, title: "Notification received", detail: `${event.app_name || "Phone"}: ${event.title || event.body || "New notification"}` };
   if (event.kind === "notification-dismissed") return { icon: Dismiss24Regular, title: "Notification dismissed", detail: "A phone notification was removed." };

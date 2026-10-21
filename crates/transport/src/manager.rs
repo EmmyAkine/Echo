@@ -777,6 +777,9 @@ impl ConnectionManager {
                 | Ok(Ok(Event::CallLogRequested))
                 | Ok(Ok(Event::CallLogEntriesReceived { .. }))
                 | Ok(Ok(Event::CallLogEntryAdded { .. }))
+                | Ok(Ok(Event::SmsThreadsSyncRequested { .. }))
+                | Ok(Ok(Event::SmsMessagesSyncRequested { .. }))
+                | Ok(Ok(Event::CallLogSyncRequested { .. }))
                 | Ok(Ok(Event::ClipboardUpdateReceived { .. }))
                 | Ok(Ok(Event::MediaStateChanged { .. }))
                 | Ok(Ok(Event::MediaCommandReceived { .. })) => {}
@@ -993,6 +996,14 @@ impl ConnectionManager {
                     Event::CallLogRequested => {
                         let _ = conn.send(Packet::Error {
                             message: "call log is only available from the phone endpoint"
+                                .to_string(),
+                        });
+                    }
+                    Event::SmsThreadsSyncRequested { .. }
+                    | Event::SmsMessagesSyncRequested { .. }
+                    | Event::CallLogSyncRequested { .. } => {
+                        let _ = conn.send(Packet::Error {
+                            message: "productivity sync is only available from the phone endpoint"
                                 .to_string(),
                         });
                     }

@@ -228,6 +228,16 @@ pub enum Event {
     CallLogEntryAdded {
         entry: protocol::CallLogEntry,
     },
+    SmsThreadsSyncRequested {
+        since_timestamp_unix: u64,
+    },
+    SmsMessagesSyncRequested {
+        thread_id: String,
+        since_timestamp_unix: u64,
+    },
+    CallLogSyncRequested {
+        since_timestamp_unix: u64,
+    },
     ClipboardUpdateReceived {
         content_type: protocol::ClipboardType,
         text: Option<String>,
@@ -589,6 +599,36 @@ fn translate(packet: Packet, peer_device_id: Option<Uuid>) -> Option<Event> {
         Packet::RequestCallLog => Some(Event::CallLogRequested),
         Packet::CallLogEntries { entries } => Some(Event::CallLogEntriesReceived { entries }),
         Packet::CallLogEntryAdded { entry } => Some(Event::CallLogEntryAdded { entry }),
+        Packet::SyncSmsThreadsRequest {
+            since_timestamp_unix,
+        } => Some(Event::SmsThreadsSyncRequested {
+            since_timestamp_unix,
+        }),
+        Packet::SmsThreadsSyncResponse { threads } => {
+            Some(Event::SmsThreadListReceived { threads })
+        }
+        Packet::SyncSmsMessagesRequest {
+            thread_id,
+            since_timestamp_unix,
+        } => Some(Event::SmsMessagesSyncRequested {
+            thread_id,
+            since_timestamp_unix,
+        }),
+        Packet::SmsMessagesSyncResponse {
+            thread_id,
+            messages,
+        } => Some(Event::SmsMessagesReceived {
+            thread_id,
+            messages,
+        }),
+        Packet::SyncCallLogRequest {
+            since_timestamp_unix,
+        } => Some(Event::CallLogSyncRequested {
+            since_timestamp_unix,
+        }),
+        Packet::CallLogSyncResponse { entries } => {
+            Some(Event::CallLogEntriesReceived { entries })
+        }
         Packet::ClipboardUpdate {
             content_type,
             text,

@@ -427,12 +427,14 @@ fn build_productivity_provider(
     let sms_threads_context = context.clone();
     let sms_messages_vm = vm.clone();
     let sms_messages_context = context.clone();
+    let send_sms_vm = vm.clone();
+    let send_sms_context = context.clone();
     let call_log_vm = vm.clone();
     let call_log_context = context.clone();
     let notification_action_vm = vm;
     let notification_action_context = context;
     Some(Arc::new(transport::phone::ProductivityProvider {
-        sms_threads: Arc::new(move || {
+        sms_threads: Arc::new(move |since_timestamp_unix| {
             let mut env = sms_threads_vm
                 .attach_current_thread_as_daemon()
                 .map_err(jni_error_text)?;
@@ -442,34 +444,10 @@ fn build_productivity_provider(
                 .call_static_method(
                     &provider,
                     "smsThreads",
-                    "(Landroid/content/Context;)Ljava/lang/String;",
-                    &[JValue::Object(sms_threads_context.as_obj())],
-                )
-                .map_err(|error| jni_error_text_clear(&mut env, error))?
-                .l()
-                .map_err(|error| jni_error_text_clear(&mut env, error))?;
-            let json = env
-                .get_string(&JString::from(json))
-                .map_err(jni_error_text)?
-                .to_string_lossy()
-                .into_owned();
-            serde_json::from_str(&json).map_err(|error| error.to_string())
-        }),
-        sms_messages: Arc::new(move |thread_id| {
-            let mut env = sms_messages_vm
-                .attach_current_thread_as_daemon()
-                .map_err(jni_error_text)?;
-            let provider = productivity_class(&mut env, sms_messages_context.as_obj())
-                .map_err(|error| jni_error_text_clear(&mut env, error))?;
-            let thread_id = env.new_string(thread_id).map_err(jni_error_text)?;
-            let json = env
-                .call_static_method(
-                    &provider,
-                    "smsMessages",
-                    "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
+                    "(Landroid/content/Context;J)Ljava/lang/String;",
                     &[
-                        JValue::Object(sms_messages_context.as_obj()),
-                        JValue::Object(&thread_id),
+                        JValue::Object(sms_threads_context.as_obj()),
+                        JValue::Long(since_timestamp_unix.min(jlong::MAX as u64) as jlong),
                     ],
                 )
                 .map_err(|error| jni_error_text_clear(&mut env, error))?
@@ -482,7 +460,56 @@ fn build_productivity_provider(
                 .into_owned();
             serde_json::from_str(&json).map_err(|error| error.to_string())
         }),
-        call_log: Arc::new(move || {
+        sms_messages: Arc::new(move |thread_id, since_timestamp_unix| {
+            let mut env = sms_messages_vm
+                .attach_current_thread_as_daemon()
+                .map_err(jni_error_text)?;
+            let provider = productivity_class(&mut env, sms_messages_context.as_obj())
+                .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            let thread_id = env.new_string(thread_id).map_err(jni_error_text)?;
+            let json = env
+                .call_static_method(
+                    &provider,
+                    "smsMessages",
+                    "(Landroid/content/Context;Ljava/lang/String;J)Ljava/lang/String;",
+                    &[
+                        JValue::Object(sms_messages_context.as_obj()),
+                        JValue::Object(&thread_id),
+                        JValue::Long(since_timestamp_unix.min(jlong::MAX as u64) as jlong),
+                    ],
+                )
+                .map_err(|error| jni_error_text_clear(&mut env, error))?
+                .l()
+                .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            let json = env
+                .get_string(&JString::from(json))
+                .map_err(jni_error_text)?
+                .to_string_lossy()
+                .into_owned();
+            serde_json::from_str(&json).map_err(|error| error.to_string())
+        }),
+        send_sms: Arc::new(move |phone_number, message| {
+            let mut env = send_sms_vm
+                .attach_current_thread_as_daemon()
+                .map_err(jni_error_text)?;
+            let bridge = app_class(
+                &mut env,
+                send_sms_context.as_obj(),
+                "com.echo.android.EchoBridge",
+            )
+            .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            let phone_number = env.new_string(phone_number).map_err(jni_error_text)?;
+            let message = env.new_string(message).map_err(jni_error_text)?;
+            env.call_static_method(
+                bridge,
+                "sendSms",
+                "(Ljava/lang/String;Ljava/lang/String;)V",
+                &[JValue::Object(&phone_number), JValue::Object(&message)],
+            )
+            .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            Ok(())
+        }),
+        call_log: Arc::new(move |since_timestamp_unix| {
             let mut env = call_log_vm
                 .attach_current_thread_as_daemon()
                 .map_err(jni_error_text)?;
@@ -492,8 +519,11 @@ fn build_productivity_provider(
                 .call_static_method(
                     &provider,
                     "callLog",
-                    "(Landroid/content/Context;)Ljava/lang/String;",
-                    &[JValue::Object(call_log_context.as_obj())],
+                    "(Landroid/content/Context;J)Ljava/lang/String;",
+                    &[
+                        JValue::Object(call_log_context.as_obj()),
+                        JValue::Long(since_timestamp_unix.min(jlong::MAX as u64) as jlong),
+                    ],
                 )
                 .map_err(|error| jni_error_text_clear(&mut env, error))?
                 .l()

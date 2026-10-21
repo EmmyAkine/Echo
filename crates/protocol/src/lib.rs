@@ -275,6 +275,26 @@ pub enum Packet {
         transfer_id: Uuid,
         path: String,
     },
+    SyncSmsThreadsRequest {
+        since_timestamp_unix: u64,
+    },
+    SmsThreadsSyncResponse {
+        threads: Vec<SmsThreadSummary>,
+    },
+    SyncSmsMessagesRequest {
+        thread_id: String,
+        since_timestamp_unix: u64,
+    },
+    SmsMessagesSyncResponse {
+        thread_id: String,
+        messages: Vec<SmsMessage>,
+    },
+    SyncCallLogRequest {
+        since_timestamp_unix: u64,
+    },
+    CallLogSyncResponse {
+        entries: Vec<CallLogEntry>,
+    },
 }
 
 /// Error raised while decoding a frame from raw bytes.
@@ -381,6 +401,12 @@ impl Packet {
     pub const TYPE_NOTIFICATION_SYNC_REQUEST: u8 = 0x23;
     pub const TYPE_NOTIFICATION_SYNC_RESPONSE: u8 = 0x24;
     pub const TYPE_NOTIFICATION_ACTION_REQUEST: u8 = 0x25;
+    pub const TYPE_SYNC_SMS_THREADS_REQUEST: u8 = 0x26;
+    pub const TYPE_SMS_THREADS_SYNC_RESPONSE: u8 = 0x27;
+    pub const TYPE_SYNC_SMS_MESSAGES_REQUEST: u8 = 0x28;
+    pub const TYPE_SMS_MESSAGES_SYNC_RESPONSE: u8 = 0x29;
+    pub const TYPE_SYNC_CALL_LOG_REQUEST: u8 = 0x2A;
+    pub const TYPE_CALL_LOG_SYNC_RESPONSE: u8 = 0x2B;
 
     /// The stable [`u8`] discriminant this variant is serialized with.
     pub fn packet_type_id(&self) -> u8 {
@@ -422,6 +448,12 @@ impl Packet {
             Packet::FileRequest { .. } => Self::TYPE_FILE_REQUEST,
             Packet::FilePause { .. } => Self::TYPE_FILE_PAUSE,
             Packet::FileResume { .. } => Self::TYPE_FILE_RESUME,
+            Packet::SyncSmsThreadsRequest { .. } => Self::TYPE_SYNC_SMS_THREADS_REQUEST,
+            Packet::SmsThreadsSyncResponse { .. } => Self::TYPE_SMS_THREADS_SYNC_RESPONSE,
+            Packet::SyncSmsMessagesRequest { .. } => Self::TYPE_SYNC_SMS_MESSAGES_REQUEST,
+            Packet::SmsMessagesSyncResponse { .. } => Self::TYPE_SMS_MESSAGES_SYNC_RESPONSE,
+            Packet::SyncCallLogRequest { .. } => Self::TYPE_SYNC_CALL_LOG_REQUEST,
+            Packet::CallLogSyncResponse { .. } => Self::TYPE_CALL_LOG_SYNC_RESPONSE,
         }
     }
 
@@ -465,6 +497,12 @@ impl Packet {
                 | Self::TYPE_FILE_REQUEST
                 | Self::TYPE_FILE_PAUSE
                 | Self::TYPE_FILE_RESUME
+                | Self::TYPE_SYNC_SMS_THREADS_REQUEST
+                | Self::TYPE_SMS_THREADS_SYNC_RESPONSE
+                | Self::TYPE_SYNC_SMS_MESSAGES_REQUEST
+                | Self::TYPE_SMS_MESSAGES_SYNC_RESPONSE
+                | Self::TYPE_SYNC_CALL_LOG_REQUEST
+                | Self::TYPE_CALL_LOG_SYNC_RESPONSE
         )
     }
 }
@@ -775,6 +813,26 @@ mod tests {
             Packet::MediaCommand {
                 action: MediaAction::PlayPause,
             },
+            Packet::SyncSmsThreadsRequest {
+                since_timestamp_unix: 1_725_000_000,
+            },
+            Packet::SmsThreadsSyncResponse {
+                threads: vec![sample_sms_thread()],
+            },
+            Packet::SyncSmsMessagesRequest {
+                thread_id: "thread-1".to_string(),
+                since_timestamp_unix: 1_725_000_000,
+            },
+            Packet::SmsMessagesSyncResponse {
+                thread_id: "thread-1".to_string(),
+                messages: vec![sample_sms_message()],
+            },
+            Packet::SyncCallLogRequest {
+                since_timestamp_unix: 1_725_000_000,
+            },
+            Packet::CallLogSyncResponse {
+                entries: vec![sample_call_log_entry()],
+            },
         ]
     }
 
@@ -1051,6 +1109,50 @@ mod tests {
             }
             .packet_type_id(),
             Packet::TYPE_MEDIA_COMMAND
+        );
+        assert_eq!(
+            Packet::SyncSmsThreadsRequest {
+                since_timestamp_unix: 0
+            }
+            .packet_type_id(),
+            Packet::TYPE_SYNC_SMS_THREADS_REQUEST
+        );
+        assert_eq!(
+            Packet::SmsThreadsSyncResponse {
+                threads: Vec::new()
+            }
+            .packet_type_id(),
+            Packet::TYPE_SMS_THREADS_SYNC_RESPONSE
+        );
+        assert_eq!(
+            Packet::SyncSmsMessagesRequest {
+                thread_id: String::new(),
+                since_timestamp_unix: 0
+            }
+            .packet_type_id(),
+            Packet::TYPE_SYNC_SMS_MESSAGES_REQUEST
+        );
+        assert_eq!(
+            Packet::SmsMessagesSyncResponse {
+                thread_id: String::new(),
+                messages: Vec::new()
+            }
+            .packet_type_id(),
+            Packet::TYPE_SMS_MESSAGES_SYNC_RESPONSE
+        );
+        assert_eq!(
+            Packet::SyncCallLogRequest {
+                since_timestamp_unix: 0
+            }
+            .packet_type_id(),
+            Packet::TYPE_SYNC_CALL_LOG_REQUEST
+        );
+        assert_eq!(
+            Packet::CallLogSyncResponse {
+                entries: Vec::new()
+            }
+            .packet_type_id(),
+            Packet::TYPE_CALL_LOG_SYNC_RESPONSE
         );
     }
 
