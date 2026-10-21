@@ -425,10 +425,20 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_pushClipboardText<'local
     text: JString<'local>,
 ) {
     let Some(text) = owned_jstring(&mut env, text) else {
+        tracing::warn!("clipboard JNI callback could not read Android text");
         return;
     };
+    tracing::info!(
+        characters = text.chars().count(),
+        "clipboard text reached Rust JNI bridge"
+    );
     if let Some(sender) = device_event_tx().lock().unwrap().as_ref().cloned() {
-        let _ = sender.send(transport::phone::DeviceLiveEvent::ClipboardText(text));
+        match sender.send(transport::phone::DeviceLiveEvent::ClipboardText(text)) {
+            Ok(receivers) => tracing::info!(receivers, "clipboard text queued for phone transport"),
+            Err(_) => tracing::warn!("clipboard text had no active phone transport receiver"),
+        }
+    } else {
+        tracing::warn!("clipboard text arrived before the phone event channel was ready");
     }
 }
 
@@ -692,6 +702,10 @@ fn build_productivity_provider(
                 .into_owned())
         }),
         set_clipboard_text: Arc::new(move |text| {
+            tracing::info!(
+                characters = text.chars().count(),
+                "desktop clipboard packet reached Android provider"
+            );
             let mut env = clipboard_vm
                 .attach_current_thread_as_daemon()
                 .map_err(jni_error_text)?;
@@ -712,6 +726,7 @@ fn build_productivity_provider(
                 ],
             )
             .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            tracing::info!("Android clipboard provider accepted desktop text");
             Ok(())
         }),
         device_events: device_event_tx().lock().unwrap().clone(),

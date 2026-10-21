@@ -78,6 +78,14 @@ pub struct SimSignal {
     pub signal_level: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundProfile {
+    Normal,
+    Vibrate,
+    Silent,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceTelemetry {
     pub battery_level: u8,
@@ -85,6 +93,10 @@ pub struct DeviceTelemetry {
     pub wifi_connected: bool,
     pub bluetooth_enabled: bool,
     pub sim_signals: Vec<SimSignal>,
+    pub do_not_disturb_enabled: bool,
+    pub sound_profile: SoundProfile,
+    pub media_playing: bool,
+    pub find_phone_active: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -938,6 +950,10 @@ mod tests {
                         carrier_name: "Carrier".to_string(),
                         signal_level: 3,
                     }],
+                    do_not_disturb_enabled: true,
+                    sound_profile: SoundProfile::Vibrate,
+                    media_playing: true,
+                    find_phone_active: false,
                 },
             },
             Packet::DeviceActionRequest {
@@ -1301,6 +1317,10 @@ mod tests {
                     wifi_connected: false,
                     bluetooth_enabled: false,
                     sim_signals: Vec::new(),
+                    do_not_disturb_enabled: false,
+                    sound_profile: SoundProfile::Normal,
+                    media_playing: false,
+                    find_phone_active: false,
                 }
             }
             .packet_type_id(),

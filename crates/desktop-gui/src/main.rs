@@ -619,6 +619,7 @@ fn restart_connection(state: tauri::State<'_, AppState>) -> Result<String, Strin
 #[tauri::command]
 fn set_clipboard_sync(enabled: bool, state: tauri::State<'_, AppState>) {
     state.clipboard_enabled.store(enabled, Ordering::Relaxed);
+    tracing::info!(enabled, "clipboard sync setting changed");
 }
 
 #[tauri::command]
@@ -639,12 +640,16 @@ fn start_clipboard_watcher(
                 tracing::warn!("Windows clipboard integration is unavailable");
                 return;
             };
+            tracing::info!("Windows clipboard watcher started");
             let mut last_seen: Option<String> = None;
             let mut was_enabled = false;
             let mut was_connected = false;
             loop {
                 let is_enabled = enabled.load(Ordering::Relaxed);
                 if !is_enabled {
+                    if was_enabled {
+                        tracing::info!("clipboard watcher paused because sync is disabled");
+                    }
                     was_enabled = false;
                     was_connected = false;
                     last_seen = None;
@@ -656,6 +661,9 @@ fn start_clipboard_watcher(
                     .map(|value| matches!(*value, ConnectionState::Connected))
                     .unwrap_or(false);
                 if !connected {
+                    if was_connected {
+                        tracing::info!("clipboard watcher paused because the phone disconnected");
+                    }
                     was_connected = false;
                     thread::sleep(std::time::Duration::from_millis(500));
                     continue;
@@ -675,6 +683,7 @@ fn start_clipboard_watcher(
                             == Some(text.as_str());
                         last_seen = Some(text.clone());
                         if !suppressed {
+                            tracing::info!(characters = text.chars().count(), "desktop clipboard change detected; queueing for phone");
                             let (response, result) = std_mpsc::channel();
                             if command_tx.send(GuiCommand::Control {
                                 command: ControlCommand::SendPacket {
@@ -688,12 +697,14 @@ fn start_clipboard_watcher(
                             }).is_ok() {
                                 match result.recv_timeout(std::time::Duration::from_secs(2)) {
                                     Ok(value) if value.starts_with("OK\t") => {
-                                        tracing::debug!("desktop clipboard sent to phone");
+                                        tracing::info!("desktop clipboard packet sent to phone");
                                     }
                                     Ok(value) => tracing::warn!(response = %value.trim(), "desktop clipboard sync failed"),
                                     Err(error) => tracing::warn!(%error, "desktop clipboard sync response timed out"),
                                 }
-                            }
+                        } else {
+                            tracing::info!("desktop clipboard echo suppressed after phone update");
+                        }
                         }
                     }
                 }
@@ -1091,7 +1102,9 @@ async fn run_runtime(
                             text: Some(text),
                             ..
                         } => {
+                            tracing::info!(characters = text.chars().count(), "phone clipboard packet reached desktop runtime");
                             if !clipboard_enabled.load(Ordering::Relaxed) {
+                                tracing::info!("phone clipboard update ignored because sync is disabled");
                                 continue;
                             }
                             if let Ok(mut value) = clipboard_suppression.lock() {
@@ -1099,6 +1112,7 @@ async fn run_runtime(
                             }
                             match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text.clone())) {
                                 Ok(()) => {
+                                    tracing::info!("phone clipboard text written to Windows clipboard");
                                     let _ = app_handle.emit("echo://clipboard-received", ());
                                 }
                                 Err(error) => {

@@ -8,6 +8,8 @@ import android.content.Intent
 import android.os.Bundle
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.drawable.Drawable
+import android.os.Build
 import android.provider.Telephony
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -16,10 +18,12 @@ import android.util.Log
 import android.util.Base64
 import org.json.JSONArray
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.ConcurrentHashMap
 
 class EchoNotificationListenerService : NotificationListenerService() {
     companion object {
         @Volatile private var activeInstance: EchoNotificationListenerService? = null
+        private val appMetadataCache = ConcurrentHashMap<String, AppMetadata>()
 
         @JvmStatic
         fun handleRemoteAction(id: String, actionType: String, payload: String?): Boolean {
@@ -98,9 +102,7 @@ class EchoNotificationListenerService : NotificationListenerService() {
             )
             return
         }
-        val appName = runCatching {
-            packageManager.getApplicationLabel(packageManager.getApplicationInfo(sbn.packageName, 0)).toString()
-        }.getOrDefault(sbn.packageName)
+        val appMetadata = resolveAppMetadata(sbn, notification)
         var canReply = false
         val actions = JSONArray()
         notification.actions?.forEachIndexed { index, action ->
@@ -113,11 +115,11 @@ class EchoNotificationListenerService : NotificationListenerService() {
         EchoBridge.postNotification(
             sbn.key,
             sbn.packageName,
-            appName,
+            appMetadata.appName,
             title,
             body,
             sbn.postTime / 1000L,
-            appIconBase64(sbn.packageName),
+            appMetadata.iconBase64,
             canReply,
             actions.toString(),
         )
@@ -125,10 +127,66 @@ class EchoNotificationListenerService : NotificationListenerService() {
             "EchoNotifications",
             "forwarded notification package=${sbn.packageName} key=${sbn.key} actions=${notification.actions?.size ?: 0} canReply=$canReply"
         )
+        EchoLog.report("notification received: ${appMetadata.appName} - ${title.ifEmpty { "untitled" }}")
     }
 
-    private fun appIconBase64(targetPackage: String): String = runCatching {
-        val drawable = packageManager.getApplicationIcon(targetPackage)
+    private fun resolveAppMetadata(
+        sbn: StatusBarNotification,
+        notification: Notification,
+    ): AppMetadata {
+        val userKey = sbn.user.toString()
+        val cacheKey = "$userKey:${sbn.packageName}"
+        appMetadataCache[cacheKey]?.let { cached ->
+            if (cached.iconBase64.isNotEmpty()) return cached
+            return cached.copy(iconBase64 = notificationIconBase64(notification))
+        }
+
+        val resolved = runCatching {
+            val manager = packageManager
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                manager.getApplicationInfo(
+                    sbn.packageName,
+                    android.content.pm.PackageManager.ApplicationInfoFlags.of(0),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                manager.getApplicationInfo(sbn.packageName, 0)
+            }
+            AppMetadata(
+                appName = manager.getApplicationLabel(info).toString(),
+                iconBase64 = drawableBase64(manager.getApplicationIcon(info)),
+            )
+        }.onFailure { error ->
+            Log.w(
+                "EchoNotifications",
+                "app metadata lookup failed package=${sbn.packageName} user=$userKey",
+                error,
+            )
+        }.getOrNull()
+
+        if (resolved != null) {
+            appMetadataCache[cacheKey] = resolved
+            if (resolved.iconBase64.isNotEmpty()) return resolved
+            return resolved.copy(iconBase64 = notificationIconBase64(notification))
+        }
+
+        return AppMetadata(
+            appName = sbn.packageName,
+            iconBase64 = notificationIconBase64(notification),
+        )
+    }
+
+    private fun notificationIconBase64(notification: Notification): String {
+        val drawable = runCatching {
+            notification.getLargeIcon()?.loadDrawable(this)
+                ?: notification.smallIcon?.loadDrawable(this)
+        }.onFailure { error ->
+            Log.w("EchoNotifications", "notification icon fallback failed", error)
+        }.getOrNull() ?: return ""
+        return drawableBase64(drawable)
+    }
+
+    private fun drawableBase64(drawable: Drawable): String = runCatching {
         val size = 48
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
@@ -138,7 +196,14 @@ class EchoNotificationListenerService : NotificationListenerService() {
             bitmap.compress(Bitmap.CompressFormat.PNG, 90, output)
             Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
         }
+    }.onFailure { error ->
+        Log.w("EchoNotifications", "notification icon encoding failed", error)
     }.getOrDefault("")
+
+    private data class AppMetadata(
+        val appName: String,
+        val iconBase64: String,
+    )
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         if (sbn?.packageName == packageName) return

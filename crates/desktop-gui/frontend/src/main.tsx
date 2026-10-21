@@ -65,7 +65,7 @@ type SmsMessage = { id: string; address: string; body: string; timestamp_unix: n
 type SmsMessagesUpdate = { thread_id: string; messages: SmsMessage[] };
 type SmsSubscription = { subscription_id: number; slot_index: number; display_name: string; carrier_name: string; is_default: boolean };
 type SimSignal = { subscription_id: number; slot_index: number; carrier_name: string; signal_level: number };
-type DeviceTelemetry = { battery_level: number; is_charging: boolean; wifi_connected: boolean; bluetooth_enabled: boolean; sim_signals: SimSignal[] };
+type DeviceTelemetry = { battery_level: number; is_charging: boolean; wifi_connected: boolean; bluetooth_enabled: boolean; sim_signals: SimSignal[]; do_not_disturb_enabled: boolean; sound_profile: "normal" | "vibrate" | "silent"; media_playing: boolean; find_phone_active: boolean };
 type QuickAction = "toggle_do_not_disturb" | "cycle_sound_profile" | "toggle_media_controls" | "find_my_phone";
 type QuickActionResult = { action: QuickAction; success: boolean; message: string };
 type CallLogEntry = { number: string; contact_name?: string | null; timestamp_unix: number; duration_seconds: number; direction: "incoming" | "outgoing" | "missed" };
@@ -312,6 +312,7 @@ function DeviceStatusCard({ styles, connected, state, telemetry, actionMessage, 
   onAction: (action: QuickAction) => void;
 }) {
   const BatteryIcon = telemetry?.is_charging ? BatteryCharge20Regular : Battery524Regular;
+  const soundSelected = telemetry?.sound_profile !== undefined && telemetry.sound_profile !== "normal";
   return <div className={`${styles.device} device-status-card`}>
     <div className={styles.deviceHeader}>
       <div className="device-phone" aria-hidden="true"><span>EP</span></div>
@@ -330,10 +331,10 @@ function DeviceStatusCard({ styles, connected, state, telemetry, actionMessage, 
       {telemetry && telemetry.sim_signals.length === 0 && <span className="sim-signal telemetry-muted"><CellularData124Regular /><small>No SIM signal</small></span>}
     </div>
     <div className="quick-actions">
-      <Button appearance="subtle" icon={<Prohibited20Regular />} aria-label="Toggle Do Not Disturb" title="Toggle Do Not Disturb" disabled={!connected} onClick={() => onAction("toggle_do_not_disturb")} />
-      <Button appearance="subtle" icon={<Speaker220Regular />} aria-label="Cycle sound profile" title="Cycle sound profile" disabled={!connected} onClick={() => onAction("cycle_sound_profile")} />
-      <Button appearance="subtle" icon={<MusicNote220Regular />} aria-label="Play or pause phone media" title="Play or pause phone media" disabled={!connected} onClick={() => onAction("toggle_media_controls")} />
-      <Button appearance="subtle" icon={<Phone20Regular />} aria-label="Find my phone" title="Find my phone" disabled={!connected} onClick={() => onAction("find_my_phone")} />
+      <Button appearance="subtle" className={telemetry?.do_not_disturb_enabled ? "quick-action-selected" : undefined} icon={<Prohibited20Regular />} aria-label="Toggle Do Not Disturb" aria-pressed={telemetry?.do_not_disturb_enabled ?? false} title={telemetry?.do_not_disturb_enabled ? "Do Not Disturb is enabled" : "Do Not Disturb is disabled"} disabled={!connected} onClick={() => onAction("toggle_do_not_disturb")} />
+      <Button appearance="subtle" className={soundSelected ? "quick-action-selected" : undefined} icon={<Speaker220Regular />} aria-label="Cycle sound profile" aria-pressed={soundSelected} title={`Sound profile: ${telemetry?.sound_profile ?? "unknown"}`} disabled={!connected} onClick={() => onAction("cycle_sound_profile")} />
+      <Button appearance="subtle" className={telemetry?.media_playing ? "quick-action-selected" : undefined} icon={<MusicNote220Regular />} aria-label="Play or pause phone media" aria-pressed={telemetry?.media_playing ?? false} title={telemetry?.media_playing ? "Phone media is playing" : "Phone media is paused"} disabled={!connected} onClick={() => onAction("toggle_media_controls")} />
+      <Button appearance="subtle" className={telemetry?.find_phone_active ? "quick-action-selected" : undefined} icon={<Phone20Regular />} aria-label="Find my phone" aria-pressed={telemetry?.find_phone_active ?? false} title={telemetry?.find_phone_active ? "Find My Phone is ringing" : "Find My Phone is inactive"} disabled={!connected} onClick={() => onAction("find_my_phone")} />
     </div>
     {actionMessage && <Caption1 className="quick-action-result">{actionMessage}</Caption1>}
   </div>;

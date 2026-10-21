@@ -1048,12 +1048,31 @@ async fn handle_phone_connection(
                     text,
                     image_jpeg,
                 }) => {
+                    tracing::info!(
+                        content_type = ?content_type,
+                        text_characters = text.as_ref().map(|value| value.chars().count()).unwrap_or(0),
+                        "clipboard packet received on phone control connection"
+                    );
+                    report(
+                        status,
+                        &format!(
+                            "clipboard: desktop packet received ({} text characters)",
+                            text.as_ref().map(|value| value.chars().count()).unwrap_or(0)
+                        ),
+                    );
                     if matches!(content_type, protocol::ClipboardType::Text) {
                         if let Some(text) = text {
                             if let Some(provider) = productivity_provider.as_ref() {
                                 if let Err(message) = (provider.set_clipboard_text)(text) {
+                                    tracing::warn!(%message, "clipboard provider rejected desktop text");
+                                    report(status, &format!("clipboard: Android write failed: {message}"));
                                     let _ = conn.send(Packet::Error { message });
+                                } else {
+                                    tracing::info!("clipboard provider wrote desktop text on phone");
+                                    report(status, "clipboard: desktop text written on phone");
                                 }
+                            } else {
+                                tracing::warn!("clipboard packet arrived without an Android provider");
                             }
                         }
                     } else {
@@ -1259,6 +1278,14 @@ async fn handle_phone_connection(
                         let _ = conn.send(Packet::DeviceTelemetryUpdate { telemetry });
                     }
                     Some(DeviceLiveEvent::ClipboardText(text)) => {
+                        tracing::info!(characters = text.chars().count(), "sending phone clipboard packet to desktop");
+                        report(
+                            status,
+                            &format!(
+                                "clipboard: sending {} phone text characters to desktop",
+                                text.chars().count()
+                            ),
+                        );
                         let _ = conn.send(Packet::ClipboardUpdate {
                             content_type: protocol::ClipboardType::Text,
                             text: Some(text),

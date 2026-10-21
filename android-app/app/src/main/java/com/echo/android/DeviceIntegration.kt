@@ -22,6 +22,7 @@ import android.os.Handler
 import android.os.Looper
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
+import android.util.Log
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
@@ -89,16 +90,27 @@ object DeviceIntegration {
     private fun setupClipboardListener(context: Context) {
         val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val listener = ClipboardManager.OnPrimaryClipChangedListener {
+            clipboardLog("phone clipboard change detected")
             val text = runCatching {
                 manager.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
-            }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return@OnPrimaryClipChangedListener
-            if (text == lastClipboardText) return@OnPrimaryClipChangedListener
+            }.onFailure { error ->
+                clipboardLog("phone clipboard read failed: ${error.message.orEmpty()}")
+            }.getOrNull()?.takeIf { it.isNotEmpty() } ?: run {
+                clipboardLog("phone clipboard did not contain text")
+                return@OnPrimaryClipChangedListener
+            }
+            if (text == lastClipboardText) {
+                clipboardLog("phone clipboard change suppressed as an Echo write")
+                return@OnPrimaryClipChangedListener
+            }
             lastClipboardText = text
+            clipboardLog("phone clipboard text read; forwarding ${text.length} characters to Rust")
             EchoBridge.pushClipboardText(text)
         }
         clipboardManager = manager
         clipboardListener = listener
         manager.addPrimaryClipChangedListener(listener)
+        clipboardLog("phone clipboard listener registered")
         publishCurrentClipboard(context, manager)
     }
 
@@ -106,16 +118,21 @@ object DeviceIntegration {
         val text = runCatching {
             manager.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
         }.onFailure { error ->
-            android.util.Log.w("Echo", "clipboard read unavailable: ${error.message}")
+            clipboardLog("initial phone clipboard read failed: ${error.message.orEmpty()}")
         }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return
         if (text == lastClipboardText) return
         lastClipboardText = text
+        clipboardLog("initial phone clipboard read; forwarding ${text.length} characters to Rust")
         EchoBridge.pushClipboardText(text)
     }
 
     @JvmStatic
     fun setClipboardText(context: Context, text: String) {
-        if (text == lastClipboardText) return
+        clipboardLog("desktop clipboard write received; ${text.length} characters")
+        if (text == lastClipboardText) {
+            clipboardLog("desktop clipboard write already matches phone clipboard")
+            return
+        }
         val failure = AtomicReference<Throwable?>()
         val complete = CountDownLatch(1)
         val write = Runnable {
@@ -125,12 +142,19 @@ object DeviceIntegration {
                 manager.setPrimaryClip(ClipData.newPlainText("Echo Sync", text))
             }.onSuccess {
                 lastClipboardText = text
+                clipboardLog("desktop clipboard text written to Android")
             }.onFailure(failure::set)
             complete.countDown()
         }
         if (Looper.myLooper() == Looper.getMainLooper()) write.run() else mainHandler.post(write)
-        check(complete.await(2, TimeUnit.SECONDS)) { "Android clipboard write timed out" }
-        failure.get()?.let { throw IllegalStateException("Android clipboard write failed", it) }
+        check(complete.await(2, TimeUnit.SECONDS)) {
+            clipboardLog("desktop clipboard write timed out on Android")
+            "Android clipboard write timed out"
+        }
+        failure.get()?.let {
+            clipboardLog("desktop clipboard write failed on Android: ${it.message.orEmpty()}")
+            throw IllegalStateException("Android clipboard write failed", it)
+        }
     }
 
     @JvmStatic
@@ -156,6 +180,17 @@ object DeviceIntegration {
             .put("wifi_connected", capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true)
             .put("bluetooth_enabled", bluetoothEnabled)
             .put("sim_signals", collectSimSignals(app))
+            .put(
+                "do_not_disturb_enabled",
+                (app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                    .currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL,
+            )
+            .put("sound_profile", soundProfile(app))
+            .put(
+                "media_playing",
+                (app.getSystemService(Context.AUDIO_SERVICE) as AudioManager).isMusicActive,
+            )
+            .put("find_phone_active", findPhoneRingtone?.isPlaying == true)
             .toString()
     }
 
@@ -198,12 +233,29 @@ object DeviceIntegration {
     }
 
     @JvmStatic
-    fun performQuickAction(context: Context, action: String): String = when (action) {
-        "toggle_do_not_disturb" -> toggleDoNotDisturb(context)
-        "cycle_sound_profile" -> cycleSoundProfile(context)
-        "toggle_media_controls" -> toggleMediaPlayback(context)
-        "find_my_phone" -> toggleFindMyPhone(context)
-        else -> error("Unknown quick action: $action")
+    fun performQuickAction(context: Context, action: String): String {
+        val result = when (action) {
+            "toggle_do_not_disturb" -> toggleDoNotDisturb(context)
+            "cycle_sound_profile" -> cycleSoundProfile(context)
+            "toggle_media_controls" -> toggleMediaPlayback(context)
+            "find_my_phone" -> toggleFindMyPhone(context)
+            else -> error("Unknown quick action: $action")
+        }
+        publishTelemetry(context)
+        return result
+    }
+
+    private fun soundProfile(context: Context): String = when (
+        (context.getSystemService(Context.AUDIO_SERVICE) as AudioManager).ringerMode
+    ) {
+        AudioManager.RINGER_MODE_VIBRATE -> "vibrate"
+        AudioManager.RINGER_MODE_SILENT -> "silent"
+        else -> "normal"
+    }
+
+    private fun clipboardLog(message: String) {
+        Log.i("EchoClipboard", message)
+        EchoLog.report("clipboard: $message")
     }
 
     private fun toggleDoNotDisturb(context: Context): String {

@@ -22,6 +22,7 @@ button { font: inherit; }
 .sim-signal small { max-width: 88px; overflow: hidden; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .quick-actions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; padding-top: 9px; border-top: 1px solid #343434; }
 .quick-actions button { min-width: 0; width: 100%; height: 32px; color: #bdbdbd; }
+.quick-actions button.quick-action-selected { color: #3ecf6e; background: #183522; box-shadow: inset 0 0 0 1px #2a8d4c; }
 .quick-action-result { color: #8f8f8f; overflow-wrap: anywhere; }
 .more-button { margin-left: auto; align-self: center; color: #737373; }
 .message { position: relative; margin: 18px 0 4px; padding-right: 40px; }
