@@ -27,8 +27,10 @@ import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 object DeviceIntegration {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -37,8 +39,8 @@ object DeviceIntegration {
     private var signalPoller: ScheduledExecutorService? = null
     private var clipboardManager: ClipboardManager? = null
     private var clipboardListener: ClipboardManager.OnPrimaryClipChangedListener? = null
-    private var lastClipboardText: String? = null
-    private var lastTelemetryJson: String? = null
+    @Volatile private var lastClipboardText: String? = null
+    @Volatile private var lastTelemetryJson: String? = null
     private var findPhoneRingtone: Ringtone? = null
 
     @JvmStatic
@@ -97,17 +99,38 @@ object DeviceIntegration {
         clipboardManager = manager
         clipboardListener = listener
         manager.addPrimaryClipChangedListener(listener)
+        publishCurrentClipboard(context, manager)
+    }
+
+    private fun publishCurrentClipboard(context: Context, manager: ClipboardManager) {
+        val text = runCatching {
+            manager.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+        }.onFailure { error ->
+            android.util.Log.w("Echo", "clipboard read unavailable: ${error.message}")
+        }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return
+        if (text == lastClipboardText) return
+        lastClipboardText = text
+        EchoBridge.pushClipboardText(text)
     }
 
     @JvmStatic
     fun setClipboardText(context: Context, text: String) {
         if (text == lastClipboardText) return
-        lastClipboardText = text
-        mainHandler.post {
-            val manager = context.applicationContext
-                .getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            manager.setPrimaryClip(ClipData.newPlainText("Echo Sync", text))
+        val failure = AtomicReference<Throwable?>()
+        val complete = CountDownLatch(1)
+        val write = Runnable {
+            runCatching {
+                val manager = context.applicationContext
+                    .getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                manager.setPrimaryClip(ClipData.newPlainText("Echo Sync", text))
+            }.onSuccess {
+                lastClipboardText = text
+            }.onFailure(failure::set)
+            complete.countDown()
         }
+        if (Looper.myLooper() == Looper.getMainLooper()) write.run() else mainHandler.post(write)
+        check(complete.await(2, TimeUnit.SECONDS)) { "Android clipboard write timed out" }
+        failure.get()?.let { throw IllegalStateException("Android clipboard write failed", it) }
     }
 
     @JvmStatic

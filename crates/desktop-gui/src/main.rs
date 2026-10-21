@@ -166,6 +166,9 @@ impl NotificationStore {
 }
 
 enum GuiCommand {
+    RestartConnection {
+        response: std_mpsc::Sender<String>,
+    },
     Control {
         command: ControlCommand,
         response: std_mpsc::Sender<String>,
@@ -344,6 +347,7 @@ fn main() {
             get_call_logs,
             request_device_telemetry,
             trigger_quick_action,
+            restart_connection,
             set_clipboard_sync,
             clipboard_sync_enabled,
             cached_notifications,
@@ -390,6 +394,7 @@ fn main() {
                         pending_pairing,
                         notifications,
                         productivity,
+                        clipboard_enabled,
                         clipboard_suppression,
                         command_tx,
                         command_rx,
@@ -591,6 +596,27 @@ fn trigger_quick_action(
 }
 
 #[tauri::command]
+fn restart_connection(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let (response_tx, response_rx) = std_mpsc::channel();
+    state
+        .command_tx
+        .send(GuiCommand::RestartConnection {
+            response: response_tx,
+        })
+        .map_err(|_| "desktop GUI command loop is unavailable".to_owned())?;
+    response_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .map_err(|_| "connection restart timed out".to_owned())
+        .and_then(|response| {
+            if response.starts_with("OK\t") {
+                Ok(local_control::decode_response_message(&response).unwrap_or(response))
+            } else {
+                Err(local_control::decode_response_message(&response).unwrap_or(response))
+            }
+        })
+}
+
+#[tauri::command]
 fn set_clipboard_sync(enabled: bool, state: tauri::State<'_, AppState>) {
     state.clipboard_enabled.store(enabled, Ordering::Relaxed);
 }
@@ -615,10 +641,12 @@ fn start_clipboard_watcher(
             };
             let mut last_seen: Option<String> = None;
             let mut was_enabled = false;
+            let mut was_connected = false;
             loop {
                 let is_enabled = enabled.load(Ordering::Relaxed);
                 if !is_enabled {
                     was_enabled = false;
+                    was_connected = false;
                     last_seen = None;
                     thread::sleep(std::time::Duration::from_millis(500));
                     continue;
@@ -628,14 +656,17 @@ fn start_clipboard_watcher(
                     .map(|value| matches!(*value, ConnectionState::Connected))
                     .unwrap_or(false);
                 if !connected {
+                    was_connected = false;
                     thread::sleep(std::time::Duration::from_millis(500));
                     continue;
                 }
                 if let Ok(text) = clipboard.get_text() {
-                    if !was_enabled {
-                        last_seen = Some(text);
-                        was_enabled = true;
-                    } else if last_seen.as_deref() != Some(text.as_str()) {
+                    let should_send = !was_enabled
+                        || !was_connected
+                        || last_seen.as_deref() != Some(text.as_str());
+                    was_enabled = true;
+                    was_connected = true;
+                    if should_send {
                         let suppressed = suppression
                             .lock()
                             .ok()
@@ -644,8 +675,8 @@ fn start_clipboard_watcher(
                             == Some(text.as_str());
                         last_seen = Some(text.clone());
                         if !suppressed {
-                            let (response, _ignored) = std_mpsc::channel();
-                            let _ = command_tx.send(GuiCommand::Control {
+                            let (response, result) = std_mpsc::channel();
+                            if command_tx.send(GuiCommand::Control {
                                 command: ControlCommand::SendPacket {
                                     packet: Packet::ClipboardUpdate {
                                         content_type: protocol::ClipboardType::Text,
@@ -654,7 +685,15 @@ fn start_clipboard_watcher(
                                     },
                                 },
                                 response,
-                            });
+                            }).is_ok() {
+                                match result.recv_timeout(std::time::Duration::from_secs(2)) {
+                                    Ok(value) if value.starts_with("OK\t") => {
+                                        tracing::debug!("desktop clipboard sent to phone");
+                                    }
+                                    Ok(value) => tracing::warn!(response = %value.trim(), "desktop clipboard sync failed"),
+                                    Err(error) => tracing::warn!(%error, "desktop clipboard sync response timed out"),
+                                }
+                            }
                         }
                     }
                 }
@@ -902,6 +941,7 @@ async fn run_runtime(
     pending_pairing: Arc<Mutex<Option<UiEvent>>>,
     notifications: Arc<NotificationStore>,
     productivity: Arc<ProductivityStore>,
+    clipboard_enabled: Arc<AtomicBool>,
     clipboard_suppression: Arc<Mutex<Option<String>>>,
     command_tx: tokio::sync::mpsc::UnboundedSender<GuiCommand>,
     mut command_rx: tokio::sync::mpsc::UnboundedReceiver<GuiCommand>,
@@ -926,6 +966,21 @@ async fn run_runtime(
             _ = &mut run_task => break,
             command = command_rx.recv() => {
                 let Some(command) = command else { break; };
+                if let GuiCommand::RestartConnection { response } = &command {
+                    if matches!(current_status, ConnectionState::Connected) {
+                        let _ = response.send(local_control::response_ok("already connected"));
+                        continue;
+                    }
+                    core.reject_pairing();
+                    run_task.abort();
+                    let _ = (&mut run_task).await;
+                    if let Ok(mut pairing) = pending_pairing.lock() { *pairing = None; }
+                    current_status = ConnectionState::Idle;
+                    if let Ok(mut value) = status.lock() { *value = ConnectionState::Idle; }
+                    run_task = core.start_connection();
+                    let _ = response.send(local_control::response_ok("connection lifecycle restarted"));
+                    continue;
+                }
                 let previous_push_id = push_state.as_ref().map(|state| state.transfer_id);
                 let previous_pull_id = pull_state.as_ref().map(|state| state.transfer_id);
                 handle_command(&core, command, &mut push_state, &mut pull_state, &current_status);
@@ -1036,6 +1091,9 @@ async fn run_runtime(
                             text: Some(text),
                             ..
                         } => {
+                            if !clipboard_enabled.load(Ordering::Relaxed) {
+                                continue;
+                            }
                             if let Ok(mut value) = clipboard_suppression.lock() {
                                 *value = Some(text.clone());
                             }
@@ -1043,7 +1101,12 @@ async fn run_runtime(
                                 Ok(()) => {
                                     let _ = app_handle.emit("echo://clipboard-received", ());
                                 }
-                                Err(error) => tracing::warn!(%error, "could not update Windows clipboard"),
+                                Err(error) => {
+                                    if let Ok(mut value) = clipboard_suppression.lock() {
+                                        *value = None;
+                                    }
+                                    tracing::warn!(%error, "could not update Windows clipboard");
+                                }
                             }
                         }
                         _ => {}
@@ -1177,13 +1240,15 @@ fn handle_command(
         GuiCommand::PushBytes { .. } => true,
         GuiCommand::StartPull { .. } => true,
         GuiCommand::TransferControl { .. } => true,
+        GuiCommand::RestartConnection { .. } => false,
     };
     if requires_phone && !matches!(status, ConnectionState::Connected) {
         let response = match command {
             GuiCommand::Control { response, .. }
             | GuiCommand::PushBytes { response, .. }
             | GuiCommand::StartPull { response, .. }
-            | GuiCommand::TransferControl { response, .. } => response,
+            | GuiCommand::TransferControl { response, .. }
+            | GuiCommand::RestartConnection { response } => response,
         };
         let _ = response.send(local_control::response_err(&format!(
             "phone is not actively connected; state={}",
@@ -1192,6 +1257,11 @@ fn handle_command(
         return;
     }
     match command {
+        GuiCommand::RestartConnection { response } => {
+            let _ = response.send(local_control::response_err(
+                "connection restart must be handled by the runtime",
+            ));
+        }
         GuiCommand::PushBytes {
             bytes,
             remote_path,

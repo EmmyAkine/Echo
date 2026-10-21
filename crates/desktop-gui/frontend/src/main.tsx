@@ -276,7 +276,9 @@ function App() {
           state={status?.state ?? "Starting"}
           telemetry={telemetry}
           actionMessage={actionMessage}
-          onRefresh={() => void invoke("request_device_telemetry").catch((reason) => setError(String(reason)))}
+          onRestart={() => void invoke<string>("restart_connection")
+            .then(() => setError(null))
+            .catch((reason) => setError(String(reason)))}
           onAction={(action) => void runQuickAction(action)}
         />
         <section className={styles.notifications}><RecentNotifications styles={styles} notifications={notifications} connected={connected} onError={setError} onRemove={(id) => setNotifications((current) => current.filter((item) => item.id !== id))} onClear={() => setNotifications([])} /></section>
@@ -300,31 +302,31 @@ function App() {
   );
 }
 
-function DeviceStatusCard({ styles, connected, state, telemetry, actionMessage, onRefresh, onAction }: {
+function DeviceStatusCard({ styles, connected, state, telemetry, actionMessage, onRestart, onAction }: {
   styles: ReturnType<typeof useStyles>;
   connected: boolean;
   state: string;
   telemetry: DeviceTelemetry | null;
   actionMessage: string | null;
-  onRefresh: () => void;
+  onRestart: () => void;
   onAction: (action: QuickAction) => void;
 }) {
   const BatteryIcon = telemetry?.is_charging ? BatteryCharge20Regular : Battery524Regular;
-  return <Card className={`${styles.device} device-status-card`}>
+  return <div className={`${styles.device} device-status-card`}>
     <div className={styles.deviceHeader}>
       <div className="device-phone" aria-hidden="true"><span>EP</span></div>
       <div className="device-status-copy">
         <Text className={styles.deviceName}>Echo Phone</Text>
         <div className="telemetry-row">
-          <Tooltip content={telemetry?.bluetooth_enabled ? "Bluetooth enabled" : "Bluetooth off or unavailable"} relationship="label"><Bluetooth20Regular className={telemetry?.bluetooth_enabled ? "telemetry-active" : "telemetry-muted"} /></Tooltip>
-          <Tooltip content={telemetry?.wifi_connected ? "Wi-Fi connected" : "Wi-Fi disconnected"} relationship="label"><Wifi124Regular className={telemetry?.wifi_connected ? "telemetry-active" : "telemetry-muted"} /></Tooltip>
-          <Tooltip content={telemetry ? `${telemetry.battery_level}%${telemetry.is_charging ? ", charging" : ""}` : "Battery unavailable"} relationship="label"><span className="battery-status"><BatteryIcon /><small>{telemetry ? `${telemetry.battery_level}%` : "--"}</small></span></Tooltip>
+          <Bluetooth20Regular title={telemetry?.bluetooth_enabled ? "Bluetooth enabled" : "Bluetooth off or unavailable"} className={telemetry?.bluetooth_enabled ? "telemetry-active" : "telemetry-muted"} />
+          <Wifi124Regular title={telemetry?.wifi_connected ? "Wi-Fi connected" : "Wi-Fi disconnected"} className={telemetry?.wifi_connected ? "telemetry-active" : "telemetry-muted"} />
+          <span className="battery-status" title={telemetry ? `${telemetry.battery_level}%${telemetry.is_charging ? ", charging" : ""}` : "Battery unavailable"}><BatteryIcon /><small>{telemetry ? `${telemetry.battery_level}%` : "--"}</small></span>
         </div>
-        <div className={`connection-pill ${connected ? "connected" : ""}`}><span className="status-dot" /><span>{connected ? "Connected" : state}</span><Button appearance="transparent" size="small" icon={<ArrowSync20Regular />} aria-label="Refresh device status" title="Refresh device status" disabled={!connected} onClick={onRefresh} /></div>
+        <div className={`connection-pill ${connected ? "connected" : ""}`}><span className="status-dot" /><span>{connected ? "Connected" : state}</span><Button appearance="transparent" size="small" icon={<ArrowSync20Regular />} aria-label="Restart connection" title={connected ? "Connection is active" : "Restart connection"} disabled={connected} onClick={onRestart} /></div>
       </div>
     </div>
     <div className="sim-signals">
-      {telemetry?.sim_signals.map((sim) => <Tooltip key={sim.subscription_id} content={`SIM ${sim.slot_index + 1}: ${sim.carrier_name || "Unknown carrier"}, signal ${sim.signal_level} of 4`} relationship="label"><span className="sim-signal"><CellularData124Regular style={{ opacity: Math.max(.25, sim.signal_level / 4) }} /><small>{sim.carrier_name || `SIM ${sim.slot_index + 1}`}</small></span></Tooltip>)}
+      {telemetry?.sim_signals.map((sim) => <span key={sim.subscription_id} className="sim-signal" title={`SIM ${sim.slot_index + 1}: ${sim.carrier_name || "Unknown carrier"}, signal ${sim.signal_level} of 4`}><CellularData124Regular style={{ opacity: Math.max(.25, sim.signal_level / 4) }} /><small>{sim.carrier_name || `SIM ${sim.slot_index + 1}`}</small></span>)}
       {telemetry && telemetry.sim_signals.length === 0 && <span className="sim-signal telemetry-muted"><CellularData124Regular /><small>No SIM signal</small></span>}
     </div>
     <div className="quick-actions">
@@ -334,7 +336,7 @@ function DeviceStatusCard({ styles, connected, state, telemetry, actionMessage, 
       <Tooltip content="Find my phone" relationship="label"><Button appearance="subtle" icon={<Phone20Regular />} aria-label="Find my phone" disabled={!connected} onClick={() => onAction("find_my_phone")} /></Tooltip>
     </div>
     {actionMessage && <Caption1 className="quick-action-result">{actionMessage}</Caption1>}
-  </Card>;
+  </div>;
 }
 
 function renderView(view: View, styles: ReturnType<typeof useStyles>, status: Status | null, events: EchoEvent[], connected: boolean, deviceId: string, setView: (view: View) => void, clipboardSync: boolean, setClipboardSync: (enabled: boolean) => void) {

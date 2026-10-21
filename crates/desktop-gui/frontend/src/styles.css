@@ -4,7 +4,7 @@ html, body, #root { width: 100vw; height: 100vh; margin: 0; padding: 0; overflow
 body { min-width: 980px; }
 button { font: inherit; }
 .status-dot { width: 8px; height: 8px; display: inline-block; border-radius: 50%; background: #3ecf6e; }
-.device-status-card { display: flex; flex-direction: column; gap: 11px; }
+.device-status-card { display: flex; flex-direction: column; gap: 11px; contain: layout paint; }
 .device-phone { width: 40px; height: 66px; display: grid; place-items: center; flex-shrink: 0; color: #3ecf6e; background: #1d1d1d; border: 1px solid #444; border-radius: 6px; box-shadow: inset 0 0 0 3px #292929; font-size: 11px; font-weight: 600; }
 .device-status-copy { min-width: 0; flex: 1; }
 .telemetry-row { display: flex; align-items: center; gap: 8px; min-height: 22px; margin-top: 5px; color: #a0a0a0; }
