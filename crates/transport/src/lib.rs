@@ -226,6 +226,18 @@ pub enum Event {
         body: String,
         subscription_id: Option<i32>,
     },
+    DeviceTelemetryRequested,
+    DeviceTelemetryReceived {
+        telemetry: protocol::DeviceTelemetry,
+    },
+    DeviceActionRequested {
+        action: protocol::QuickActionType,
+    },
+    DeviceActionResultReceived {
+        action: protocol::QuickActionType,
+        success: bool,
+        message: String,
+    },
     SmsReceived {
         thread_id: String,
         message: protocol::SmsMessage,
@@ -635,9 +647,7 @@ fn translate(packet: Packet, peer_device_id: Option<Uuid>) -> Option<Event> {
         } => Some(Event::CallLogSyncRequested {
             since_timestamp_unix,
         }),
-        Packet::CallLogSyncResponse { entries } => {
-            Some(Event::CallLogEntriesReceived { entries })
-        }
+        Packet::CallLogSyncResponse { entries } => Some(Event::CallLogEntriesReceived { entries }),
         Packet::RequestSmsSubscriptions => Some(Event::SmsSubscriptionsRequested),
         Packet::SmsSubscriptions { subscriptions } => {
             Some(Event::SmsSubscriptionsReceived { subscriptions })
@@ -650,6 +660,20 @@ fn translate(packet: Packet, peer_device_id: Option<Uuid>) -> Option<Event> {
             to,
             body,
             subscription_id,
+        }),
+        Packet::RequestDeviceTelemetry => Some(Event::DeviceTelemetryRequested),
+        Packet::DeviceTelemetryUpdate { telemetry } => {
+            Some(Event::DeviceTelemetryReceived { telemetry })
+        }
+        Packet::DeviceActionRequest { action } => Some(Event::DeviceActionRequested { action }),
+        Packet::DeviceActionResult {
+            action,
+            success,
+            message,
+        } => Some(Event::DeviceActionResultReceived {
+            action,
+            success,
+            message,
         }),
         Packet::ClipboardUpdate {
             content_type,

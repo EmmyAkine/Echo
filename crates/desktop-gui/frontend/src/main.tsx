@@ -6,11 +6,17 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowDownload24Regular,
   ArrowLeft24Regular,
+  ArrowSync20Regular,
   Add24Regular,
+  Battery524Regular,
+  BatteryCharge20Regular,
+  Bluetooth20Regular,
   Call24Filled,
   Call24Regular,
   Chat24Regular,
   ChartMultiple24Regular,
+  CellularData124Regular,
+  Clipboard20Regular,
   Dismiss24Regular,
   DismissCircle24Regular,
   DocumentFolder24Regular,
@@ -18,18 +24,22 @@ import {
   FolderOpen24Regular,
   Home24Regular,
   MoreHorizontal24Regular,
+  MusicNote220Regular,
   Pause24Regular,
   Play24Regular,
   QuestionCircle24Regular,
+  Prohibited20Regular,
   Settings24Regular,
   Search24Regular,
   Send20Filled,
+  Speaker220Regular,
+  Phone20Regular,
+  Wifi124Regular,
 } from "@fluentui/react-icons";
 import {
   Button,
   Caption1,
   Card,
-  Divider,
   Dropdown,
   FluentProvider,
   Input,
@@ -39,7 +49,9 @@ import {
   Option,
   ProgressBar,
   Spinner,
+  Switch,
   Text,
+  Tooltip,
   Title1,
   webDarkTheme,
 } from "@fluentui/react-components";
@@ -52,6 +64,10 @@ type SmsThreadSummary = { thread_id: string; display_name: string; last_body: st
 type SmsMessage = { id: string; address: string; body: string; timestamp_unix: number; outgoing: boolean };
 type SmsMessagesUpdate = { thread_id: string; messages: SmsMessage[] };
 type SmsSubscription = { subscription_id: number; slot_index: number; display_name: string; carrier_name: string; is_default: boolean };
+type SimSignal = { subscription_id: number; slot_index: number; carrier_name: string; signal_level: number };
+type DeviceTelemetry = { battery_level: number; is_charging: boolean; wifi_connected: boolean; bluetooth_enabled: boolean; sim_signals: SimSignal[] };
+type QuickAction = "toggle_do_not_disturb" | "cycle_sound_profile" | "toggle_media_controls" | "find_my_phone";
+type QuickActionResult = { action: QuickAction; success: boolean; message: string };
 type CallLogEntry = { number: string; contact_name?: string | null; timestamp_unix: number; duration_seconds: number; direction: "incoming" | "outgoing" | "missed" };
 type NotificationAction = { action_id: string; title: string };
 type NotificationData = { id: string; package_name: string; app_name: string; title: string; body: string; timestamp_unix: number; app_icon_base64?: string | null; can_reply: boolean; actions: NotificationAction[] };
@@ -77,6 +93,9 @@ type EchoEvent = {
   can_reply?: boolean;
   notification_actions?: NotificationAction[];
   notifications?: NotificationData[];
+  telemetry?: DeviceTelemetry;
+  quick_action?: QuickAction;
+  action_success?: boolean;
 };
 
 const tabs: { id: View; label: string; icon: typeof Home24Regular }[] = [
@@ -92,17 +111,12 @@ const useStyles = makeStyles({
   sidebar: { width: "340px", height: "100vh", minHeight: 0, flexShrink: 0, display: "flex", flexDirection: "column", padding: "28px 28px 20px", overflow: "hidden", backgroundColor: "#202020", borderRight: "1px solid #2e2e2e" },
   brand: { marginBottom: "4px", fontSize: "24px", fontWeight: 600 },
   tagline: { color: "#737373" },
-  device: { marginTop: "30px", padding: "20px 18px", backgroundColor: "#252525", border: "1px solid #2e2e2e", borderRadius: "8px" },
+  device: { marginTop: "22px", padding: "14px", flexShrink: 0, backgroundColor: "#252525", border: "1px solid #2e2e2e", borderRadius: "8px" },
   deviceHeader: { display: "flex", alignItems: "center", gap: "12px" },
   deviceAvatar: { width: "44px", height: "44px", display: "grid", placeItems: "center", borderRadius: "50%", color: "#3ecf6e", backgroundColor: "#2a2a2a" },
   deviceName: { fontSize: "16px", fontWeight: 600 },
   deviceState: { display: "flex", alignItems: "center", gap: "6px", marginTop: "3px", color: "#3ecf6e", fontSize: "13px" },
-  divider: { margin: "20px 0" },
-  deviceMeta: { display: "flex", justifyContent: "space-between", paddingTop: "10px", color: "#737373", fontSize: "13px" },
-  deviceValue: { color: "#c0c0c0", fontWeight: 500 },
-  sidebarActions: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px", marginTop: "24px" },
-  sidebarButton: { justifyContent: "center", height: "38px" },
-  notifications: { display: "flex", flexDirection: "column", minHeight: 0, flex: 1, marginTop: "34px", overflow: "hidden" },
+  notifications: { display: "flex", flexDirection: "column", minHeight: 0, flex: 1, marginTop: "18px", overflow: "hidden" },
   sectionLabel: { color: "#737373", fontSize: "11px", letterSpacing: "0.04em", textTransform: "uppercase" },
   empty: { marginTop: "18px", color: "#737373", fontSize: "14px" },
   sidebarFooter: { display: "flex", flexDirection: "column", gap: "2px", marginTop: "auto" },
@@ -150,10 +164,32 @@ function App() {
   const [pairing, setPairing] = useState<EchoEvent | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [telemetry, setTelemetry] = useState<DeviceTelemetry | null>(null);
+  const [actionMessage, setActionMessage] = useState<string | null>(null);
+  const [clipboardSync, setClipboardSyncState] = useState(
+    () => window.localStorage.getItem("echo.clipboardSync") === "true",
+  );
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let unlistenTelemetry: (() => void) | undefined;
+    let unlistenAction: (() => void) | undefined;
     let cancelled = false;
+    void listen<DeviceTelemetry>("echo://device-telemetry", (event) => {
+      setTelemetry(event.payload);
+    }).then((cleanup) => {
+      if (cancelled) cleanup(); else unlistenTelemetry = cleanup;
+    });
+    void listen<QuickActionResult>("echo://quick-action-result", (event) => {
+      if (event.payload.success) {
+        setActionMessage(event.payload.message);
+        setError(null);
+      } else {
+        setError(event.payload.message);
+      }
+    }).then((cleanup) => {
+      if (cancelled) cleanup(); else unlistenAction = cleanup;
+    });
     listen<EchoEvent>("echo://event", (event) => {
       setEvents((current) => [event.payload, ...current].slice(0, 80));
       if (event.payload.kind === "notification-posted" && event.payload.notification_id) {
@@ -189,8 +225,18 @@ function App() {
       .then((cached) => setNotifications(newestNotificationsFirst(cached)))
       .catch((reason) => setError(String(reason)))
       .finally(() => setLoading(false));
-    return () => { cancelled = true; unlisten?.(); };
+    return () => {
+      cancelled = true;
+      unlisten?.();
+      unlistenTelemetry?.();
+      unlistenAction?.();
+    };
   }, []);
+
+  useEffect(() => {
+    window.localStorage.setItem("echo.clipboardSync", String(clipboardSync));
+    void invoke("set_clipboard_sync", { enabled: clipboardSync }).catch((reason) => setError(String(reason)));
+  }, [clipboardSync]);
 
   async function pair(action: "confirm_pairing" | "reject_pairing") {
     try { await invoke(action); setPairing(null); } catch (reason) { setError(String(reason)); }
@@ -199,24 +245,40 @@ function App() {
   const connected = status?.state === "Connected";
   const deviceId = status?.device_id.slice(0, 8) ?? "...";
 
+  useEffect(() => {
+    if (!connected) {
+      setTelemetry(null);
+      return;
+    }
+    const refresh = () => void invoke("request_device_telemetry").catch((reason) => setError(String(reason)));
+    refresh();
+    const timer = window.setInterval(refresh, 15_000);
+    return () => window.clearInterval(timer);
+  }, [connected]);
+
+  async function runQuickAction(action: QuickAction) {
+    setActionMessage(null);
+    try {
+      await invoke("trigger_quick_action", { action });
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
   return (
     <FluentProvider theme={webDarkTheme} className={styles.app}>
       <aside className={styles.sidebar}>
         <Title1 className={styles.brand}>Echo</Title1>
         <Caption1 className={styles.tagline}>Your devices, quietly connected.</Caption1>
-        <div className={styles.device}>
-          <div className={styles.deviceHeader}>
-            <div className={styles.deviceAvatar}>EP</div>
-            <div><Text className={styles.deviceName}>Echo Phone</Text><span className={styles.deviceState}><span className="status-dot" />{connected ? "Connected" : status?.state ?? "Starting"}</span></div>
-          </div>
-          <Divider className={styles.divider} />
-          <div className={styles.deviceMeta}><span>Device</span><strong className={styles.deviceValue}>{deviceId}</strong></div>
-          <div className={styles.deviceMeta}><span>Transport</span><strong className={styles.deviceValue}>Wi-Fi</strong></div>
-        </div>
-        <div className={styles.sidebarActions}>
-          <Button icon={<FolderOpen24Regular />} className={styles.sidebarButton} onClick={() => setView("files")}>Files</Button>
-          <Button icon={<Play24Regular />} className={styles.sidebarButton} onClick={() => setView("messages")}>Media</Button>
-        </div>
+        <DeviceStatusCard
+          styles={styles}
+          connected={connected}
+          state={status?.state ?? "Starting"}
+          telemetry={telemetry}
+          actionMessage={actionMessage}
+          onRefresh={() => void invoke("request_device_telemetry").catch((reason) => setError(String(reason)))}
+          onAction={(action) => void runQuickAction(action)}
+        />
         <section className={styles.notifications}><RecentNotifications styles={styles} notifications={notifications} connected={connected} onError={setError} onRemove={(id) => setNotifications((current) => current.filter((item) => item.id !== id))} onClear={() => setNotifications([])} /></section>
         <div className={styles.sidebarFooter}>
           <Button appearance="subtle" icon={<Settings24Regular />} className={styles.footerButton} onClick={() => setView("settings")}>Settings</Button>
@@ -230,7 +292,7 @@ function App() {
         </nav>
         <div className={`${styles.content} content-shell`}>
           {error && <MessageBar intent="error" className="message"><MessageBarBody>{error}</MessageBarBody></MessageBar>}
-          {loading ? <div className="loading"><Spinner label="Starting Echo" /></div> : renderView(view, styles, status, events, connected, deviceId, setView)}
+          {loading ? <div className="loading"><Spinner label="Starting Echo" /></div> : renderView(view, styles, status, events, connected, deviceId, setView, clipboardSync, setClipboardSyncState)}
         </div>
       </main>
       {pairing && <div className="pairing-overlay"><Card className="pairing-card"><div className="pairing-icon">!</div><Title1>Confirm this device</Title1><Text>Compare the code on both screens before trusting the connection.</Text><div className="pairing-code">{pairing.pairing_code}</div><Caption1>{pairing.fingerprint}</Caption1><div className="pairing-actions"><Button appearance="secondary" onClick={() => pair("reject_pairing")}>Reject</Button><Button appearance="primary" onClick={() => pair("confirm_pairing")}>Confirm</Button></div></Card></div>}
@@ -238,12 +300,49 @@ function App() {
   );
 }
 
-function renderView(view: View, styles: ReturnType<typeof useStyles>, status: Status | null, events: EchoEvent[], connected: boolean, deviceId: string, setView: (view: View) => void) {
+function DeviceStatusCard({ styles, connected, state, telemetry, actionMessage, onRefresh, onAction }: {
+  styles: ReturnType<typeof useStyles>;
+  connected: boolean;
+  state: string;
+  telemetry: DeviceTelemetry | null;
+  actionMessage: string | null;
+  onRefresh: () => void;
+  onAction: (action: QuickAction) => void;
+}) {
+  const BatteryIcon = telemetry?.is_charging ? BatteryCharge20Regular : Battery524Regular;
+  return <Card className={`${styles.device} device-status-card`}>
+    <div className={styles.deviceHeader}>
+      <div className="device-phone" aria-hidden="true"><span>EP</span></div>
+      <div className="device-status-copy">
+        <Text className={styles.deviceName}>Echo Phone</Text>
+        <div className="telemetry-row">
+          <Tooltip content={telemetry?.bluetooth_enabled ? "Bluetooth enabled" : "Bluetooth off or unavailable"} relationship="label"><Bluetooth20Regular className={telemetry?.bluetooth_enabled ? "telemetry-active" : "telemetry-muted"} /></Tooltip>
+          <Tooltip content={telemetry?.wifi_connected ? "Wi-Fi connected" : "Wi-Fi disconnected"} relationship="label"><Wifi124Regular className={telemetry?.wifi_connected ? "telemetry-active" : "telemetry-muted"} /></Tooltip>
+          <Tooltip content={telemetry ? `${telemetry.battery_level}%${telemetry.is_charging ? ", charging" : ""}` : "Battery unavailable"} relationship="label"><span className="battery-status"><BatteryIcon /><small>{telemetry ? `${telemetry.battery_level}%` : "--"}</small></span></Tooltip>
+        </div>
+        <div className={`connection-pill ${connected ? "connected" : ""}`}><span className="status-dot" /><span>{connected ? "Connected" : state}</span><Button appearance="transparent" size="small" icon={<ArrowSync20Regular />} aria-label="Refresh device status" title="Refresh device status" disabled={!connected} onClick={onRefresh} /></div>
+      </div>
+    </div>
+    <div className="sim-signals">
+      {telemetry?.sim_signals.map((sim) => <Tooltip key={sim.subscription_id} content={`SIM ${sim.slot_index + 1}: ${sim.carrier_name || "Unknown carrier"}, signal ${sim.signal_level} of 4`} relationship="label"><span className="sim-signal"><CellularData124Regular style={{ opacity: Math.max(.25, sim.signal_level / 4) }} /><small>{sim.carrier_name || `SIM ${sim.slot_index + 1}`}</small></span></Tooltip>)}
+      {telemetry && telemetry.sim_signals.length === 0 && <span className="sim-signal telemetry-muted"><CellularData124Regular /><small>No SIM signal</small></span>}
+    </div>
+    <div className="quick-actions">
+      <Tooltip content="Toggle Do Not Disturb" relationship="label"><Button appearance="subtle" icon={<Prohibited20Regular />} aria-label="Toggle Do Not Disturb" disabled={!connected} onClick={() => onAction("toggle_do_not_disturb")} /></Tooltip>
+      <Tooltip content="Cycle sound profile" relationship="label"><Button appearance="subtle" icon={<Speaker220Regular />} aria-label="Cycle sound profile" disabled={!connected} onClick={() => onAction("cycle_sound_profile")} /></Tooltip>
+      <Tooltip content="Play or pause phone media" relationship="label"><Button appearance="subtle" icon={<MusicNote220Regular />} aria-label="Play or pause phone media" disabled={!connected} onClick={() => onAction("toggle_media_controls")} /></Tooltip>
+      <Tooltip content="Find my phone" relationship="label"><Button appearance="subtle" icon={<Phone20Regular />} aria-label="Find my phone" disabled={!connected} onClick={() => onAction("find_my_phone")} /></Tooltip>
+    </div>
+    {actionMessage && <Caption1 className="quick-action-result">{actionMessage}</Caption1>}
+  </Card>;
+}
+
+function renderView(view: View, styles: ReturnType<typeof useStyles>, status: Status | null, events: EchoEvent[], connected: boolean, deviceId: string, setView: (view: View) => void, clipboardSync: boolean, setClipboardSync: (enabled: boolean) => void) {
   if (view === "files") return <FilesView styles={styles} connected={connected} events={events} />;
   if (view === "messages") return <MessagesView styles={styles} connected={connected} />;
   if (view === "calls") return <CallsView styles={styles} connected={connected} />;
   if (view === "activity") return <ActivityView styles={styles} events={events} />;
-  if (view === "settings") return <SimplePanel styles={styles} title="Settings"><div className="setting-row"><Text>Desktop device ID</Text><Caption1>{status?.device_id ?? "Unavailable"}</Caption1></div><div className="setting-row"><Text>Certificate fingerprint</Text><Caption1 className="fingerprint">{status?.fingerprint ?? "Unavailable"}</Caption1></div></SimplePanel>;
+  if (view === "settings") return <SimplePanel styles={styles} title="Settings"><div className="setting-row"><Text>Desktop device ID</Text><Caption1>{status?.device_id ?? "Unavailable"}</Caption1></div><div className="setting-row"><Text>Certificate fingerprint</Text><Caption1 className="fingerprint">{status?.fingerprint ?? "Unavailable"}</Caption1></div><div className="setting-row clipboard-setting"><div><Text weight="semibold">Cross-device copy and paste</Text><Caption1>Synchronize plain text while Echo is connected.</Caption1></div><Switch checked={clipboardSync} onChange={(_, data) => setClipboardSync(data.checked)} /></div><div className="clipboard-help"><Clipboard20Regular /><div><Text weight="semibold">Android background access</Text><Caption1>Android 10+ may restrict clipboard reads while Echo is in the background. For development devices, run:</Caption1><code>adb shell appops set com.echo.android READ_CLIPBOARD allow</code><Caption1>Availability depends on the Android build and OEM policy.</Caption1></div></div></SimplePanel>;
   if (view === "help") return <SimplePanel styles={styles} title="Help & Support">Echo connects to your phone over the local Wi-Fi network. Pairing always requires confirmation on both devices.</SimplePanel>;
   return <OverviewView styles={styles} events={events} connected={connected} deviceId={deviceId} onOpenFiles={() => setView("files")} />;
 }

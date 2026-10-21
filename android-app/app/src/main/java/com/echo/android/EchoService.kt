@@ -64,6 +64,7 @@ class EchoService : Service() {
             // Quick-returning JNI call: spawns the Rust thread and returns.
             // EchoLog forwards the Rust lifecycle lines to the on-screen log.
             EchoBridge.startEchoService(filesDir.absolutePath, EchoLog, this)
+            DeviceIntegration.start(this)
             Log.d("Echo", "EchoBridge.startEchoService returned")
         }.start()
         return START_STICKY
@@ -75,6 +76,7 @@ class EchoService : Service() {
         running.set(false)
         // Signal the Rust phone role to close its sockets and exit cleanly.
         EchoBridge.stopEchoService()
+        DeviceIntegration.stop(this)
         Log.d("Echo", "EchoService destroyed; stopped phone role")
         super.onDestroy()
     }

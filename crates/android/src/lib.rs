@@ -51,19 +51,31 @@ static PAIRING_MODE: OnceLock<Mutex<Option<Arc<PairingMode>>>> = OnceLock::new()
 /// Broadcast notification changes to the active control connection. The
 /// separate cache retains current Android notification state while offline so
 /// a reconnect can send an authoritative snapshot.
-static NOTIFICATION_TX: OnceLock<Mutex<Option<broadcast::Sender<transport::phone::NotificationEvent>>>> = OnceLock::new();
-static NOTIFICATION_CACHE: OnceLock<Mutex<HashMap<String, protocol::NotificationPostedData>>> = OnceLock::new();
+static NOTIFICATION_TX: OnceLock<
+    Mutex<Option<broadcast::Sender<transport::phone::NotificationEvent>>>,
+> = OnceLock::new();
+static NOTIFICATION_CACHE: OnceLock<Mutex<HashMap<String, protocol::NotificationPostedData>>> =
+    OnceLock::new();
+static DEVICE_EVENT_TX: OnceLock<
+    Mutex<Option<broadcast::Sender<transport::phone::DeviceLiveEvent>>>,
+> = OnceLock::new();
 
 fn pairing_mode() -> &'static Mutex<Option<Arc<PairingMode>>> {
     PAIRING_MODE.get_or_init(|| Mutex::new(None))
 }
 
-fn notification_tx() -> &'static Mutex<Option<broadcast::Sender<transport::phone::NotificationEvent>>> {
+fn notification_tx(
+) -> &'static Mutex<Option<broadcast::Sender<transport::phone::NotificationEvent>>> {
     NOTIFICATION_TX.get_or_init(|| Mutex::new(None))
 }
 
 fn notification_cache() -> &'static Mutex<HashMap<String, protocol::NotificationPostedData>> {
     NOTIFICATION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn device_event_tx() -> &'static Mutex<Option<broadcast::Sender<transport::phone::DeviceLiveEvent>>>
+{
+    DEVICE_EVENT_TX.get_or_init(|| Mutex::new(None))
 }
 
 /// Device identity persisted inside app-private storage (Milestone 9).
@@ -158,12 +170,7 @@ fn maybe_emit(vm: &JavaVM, callback: &GlobalRef, line: &str) {
         };
         if let Ok(class) = env.get_object_class(callback) {
             let args = [JValue::Object(&msg)];
-            let _ = env.call_method(
-                callback,
-                "onStatus",
-                "(Ljava/lang/String;)V",
-                &args,
-            );
+            let _ = env.call_method(callback, "onStatus", "(Ljava/lang/String;)V", &args);
             let _ = env.exception_clear();
             let _ = class;
         }
@@ -251,7 +258,11 @@ fn android_video_thumbnail(
             &thumbnail,
             "compress",
             "(Landroid/graphics/Bitmap$CompressFormat;ILjava/io/OutputStream;)Z",
-            &[JValue::Object(&jpeg), JValue::Int(75), JValue::Object(&output)],
+            &[
+                JValue::Object(&jpeg),
+                JValue::Int(75),
+                JValue::Object(&output),
+            ],
         )
         .map_err(jni_error)?
         .z()
@@ -267,7 +278,8 @@ fn android_video_thumbnail(
         .map_err(jni_error)?
         .l()
         .map_err(jni_error)?;
-    env.convert_byte_array(JByteArray::from(bytes)).map_err(jni_error)
+    env.convert_byte_array(JByteArray::from(bytes))
+        .map_err(jni_error)
 }
 
 fn jni_error(error: jni::errors::Error) -> std::io::Error {
@@ -296,7 +308,15 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_postNotification<'local>
     can_reply: jboolean,
     actions_json: JString<'local>,
 ) {
-    let (Some(id), Some(package_name), Some(app_name), Some(title), Some(body), Some(icon_base64), Some(actions_json)) = (
+    let (
+        Some(id),
+        Some(package_name),
+        Some(app_name),
+        Some(title),
+        Some(body),
+        Some(icon_base64),
+        Some(actions_json),
+    ) = (
         owned_jstring(&mut env, id),
         owned_jstring(&mut env, package_name),
         owned_jstring(&mut env, app_name),
@@ -304,7 +324,8 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_postNotification<'local>
         owned_jstring(&mut env, body),
         owned_jstring(&mut env, icon_base64),
         owned_jstring(&mut env, actions_json),
-    ) else {
+    )
+    else {
         tracing::warn!("notification callback contained an invalid Java string");
         return;
     };
@@ -320,17 +341,20 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_postNotification<'local>
         })
         .collect::<Vec<_>>();
     let notification = protocol::NotificationPostedData {
-            id: id.clone(),
-            package_name: package_name.clone(),
-            app_name: app_name.clone(),
-            title: title.clone(),
-            body: body.clone(),
-            timestamp_unix: timestamp_unix.max(0) as u64,
-            app_icon_base64: (!icon_base64.is_empty()).then_some(icon_base64),
-            can_reply: can_reply != 0,
-            actions,
+        id: id.clone(),
+        package_name: package_name.clone(),
+        app_name: app_name.clone(),
+        title: title.clone(),
+        body: body.clone(),
+        timestamp_unix: timestamp_unix.max(0) as u64,
+        app_icon_base64: (!icon_base64.is_empty()).then_some(icon_base64),
+        can_reply: can_reply != 0,
+        actions,
     };
-    notification_cache().lock().unwrap().insert(id.clone(), notification.clone());
+    notification_cache()
+        .lock()
+        .unwrap()
+        .insert(id.clone(), notification.clone());
     if let Some(sender) = notification_tx().lock().unwrap().as_ref().cloned() {
         let _ = sender.send(transport::phone::NotificationEvent {
             id,
@@ -372,6 +396,39 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_dismissNotification<'loc
             actions: Vec::new(),
             dismissed: true,
         });
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_echo_android_EchoBridge_pushDeviceTelemetry<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    telemetry_json: JString<'local>,
+) {
+    let Some(json) = owned_jstring(&mut env, telemetry_json) else {
+        return;
+    };
+    match serde_json::from_str::<protocol::DeviceTelemetry>(&json) {
+        Ok(telemetry) => {
+            if let Some(sender) = device_event_tx().lock().unwrap().as_ref().cloned() {
+                let _ = sender.send(transport::phone::DeviceLiveEvent::Telemetry(telemetry));
+            }
+        }
+        Err(error) => tracing::warn!(%error, "invalid Android telemetry payload"),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_echo_android_EchoBridge_pushClipboardText<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    text: JString<'local>,
+) {
+    let Some(text) = owned_jstring(&mut env, text) else {
+        return;
+    };
+    if let Some(sender) = device_event_tx().lock().unwrap().as_ref().cloned() {
+        let _ = sender.send(transport::phone::DeviceLiveEvent::ClipboardText(text));
     }
 }
 
@@ -433,6 +490,12 @@ fn build_productivity_provider(
     let send_sms_context = context.clone();
     let call_log_vm = vm.clone();
     let call_log_context = context.clone();
+    let telemetry_vm = vm.clone();
+    let telemetry_context = context.clone();
+    let quick_action_vm = vm.clone();
+    let quick_action_context = context.clone();
+    let clipboard_vm = vm.clone();
+    let clipboard_context = context.clone();
     let notification_action_vm = vm;
     let notification_action_context = context;
     Some(Arc::new(transport::phone::ProductivityProvider {
@@ -564,34 +627,143 @@ fn build_productivity_provider(
                 .into_owned();
             serde_json::from_str(&json).map_err(|error| error.to_string())
         }),
+        device_telemetry: Arc::new(move || {
+            let mut env = telemetry_vm
+                .attach_current_thread_as_daemon()
+                .map_err(jni_error_text)?;
+            let provider = app_class(
+                &mut env,
+                telemetry_context.as_obj(),
+                "com.echo.android.DeviceIntegration",
+            )
+            .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            let json = env
+                .call_static_method(
+                    provider,
+                    "collectTelemetry",
+                    "(Landroid/content/Context;)Ljava/lang/String;",
+                    &[JValue::Object(telemetry_context.as_obj())],
+                )
+                .map_err(|error| jni_error_text_clear(&mut env, error))?
+                .l()
+                .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            let json = env
+                .get_string(&JString::from(json))
+                .map_err(jni_error_text)?
+                .to_string_lossy()
+                .into_owned();
+            serde_json::from_str(&json).map_err(|error| error.to_string())
+        }),
+        quick_action: Arc::new(move |action| {
+            let mut env = quick_action_vm
+                .attach_current_thread_as_daemon()
+                .map_err(jni_error_text)?;
+            let provider = app_class(
+                &mut env,
+                quick_action_context.as_obj(),
+                "com.echo.android.DeviceIntegration",
+            )
+            .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            let action = env
+                .new_string(match action {
+                    protocol::QuickActionType::ToggleDoNotDisturb => "toggle_do_not_disturb",
+                    protocol::QuickActionType::CycleSoundProfile => "cycle_sound_profile",
+                    protocol::QuickActionType::ToggleMediaControls => "toggle_media_controls",
+                    protocol::QuickActionType::FindMyPhone => "find_my_phone",
+                })
+                .map_err(jni_error_text)?;
+            let message = env
+                .call_static_method(
+                    provider,
+                    "performQuickAction",
+                    "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
+                    &[
+                        JValue::Object(quick_action_context.as_obj()),
+                        JValue::Object(&action),
+                    ],
+                )
+                .map_err(|error| jni_error_text_clear(&mut env, error))?
+                .l()
+                .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            Ok(env
+                .get_string(&JString::from(message))
+                .map_err(jni_error_text)?
+                .to_string_lossy()
+                .into_owned())
+        }),
+        set_clipboard_text: Arc::new(move |text| {
+            let mut env = clipboard_vm
+                .attach_current_thread_as_daemon()
+                .map_err(jni_error_text)?;
+            let provider = app_class(
+                &mut env,
+                clipboard_context.as_obj(),
+                "com.echo.android.DeviceIntegration",
+            )
+            .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            let text = env.new_string(text).map_err(jni_error_text)?;
+            env.call_static_method(
+                provider,
+                "setClipboardText",
+                "(Landroid/content/Context;Ljava/lang/String;)V",
+                &[
+                    JValue::Object(clipboard_context.as_obj()),
+                    JValue::Object(&text),
+                ],
+            )
+            .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            Ok(())
+        }),
+        device_events: device_event_tx().lock().unwrap().clone(),
         notification_events: notification_tx().lock().unwrap().clone(),
         notification_snapshot: Some(Arc::new(|| {
-            Ok(notification_cache().lock().unwrap().values().cloned().collect())
+            Ok(notification_cache()
+                .lock()
+                .unwrap()
+                .values()
+                .cloned()
+                .collect())
         })),
         notification_action: Some(Arc::new(move |id, action_type| {
             let (kind, payload) = match action_type {
                 protocol::NotificationActionType::Dismiss => ("DISMISS", String::new()),
                 protocol::NotificationActionType::DismissAll => ("DISMISS_ALL", String::new()),
                 protocol::NotificationActionType::Reply { text } => ("REPLY", text),
-                protocol::NotificationActionType::ExecuteAction { action_id } => ("ACTION", action_id),
+                protocol::NotificationActionType::ExecuteAction { action_id } => {
+                    ("ACTION", action_id)
+                }
             };
-            let mut env = notification_action_vm.attach_current_thread_as_daemon().map_err(jni_error_text)?;
+            let mut env = notification_action_vm
+                .attach_current_thread_as_daemon()
+                .map_err(jni_error_text)?;
             let class = app_class(
                 &mut env,
                 notification_action_context.as_obj(),
                 "com.echo.android.EchoNotificationListenerService",
-            ).map_err(|error| jni_error_text_clear(&mut env, error))?;
+            )
+            .map_err(|error| jni_error_text_clear(&mut env, error))?;
             let id = env.new_string(id).map_err(jni_error_text)?;
             let kind = env.new_string(kind).map_err(jni_error_text)?;
             let payload = env.new_string(payload).map_err(jni_error_text)?;
-            let handled = env.call_static_method(
-                class,
-                "handleRemoteAction",
-                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z",
-                &[JValue::Object(&id), JValue::Object(&kind), JValue::Object(&payload)],
-            ).map_err(|error| jni_error_text_clear(&mut env, error))?
-                .z().map_err(jni_error_text)?;
-            if handled { Ok(()) } else { Err("phone could not execute notification action".to_owned()) }
+            let handled = env
+                .call_static_method(
+                    class,
+                    "handleRemoteAction",
+                    "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z",
+                    &[
+                        JValue::Object(&id),
+                        JValue::Object(&kind),
+                        JValue::Object(&payload),
+                    ],
+                )
+                .map_err(|error| jni_error_text_clear(&mut env, error))?
+                .z()
+                .map_err(jni_error_text)?;
+            if handled {
+                Ok(())
+            } else {
+                Err("phone could not execute notification action".to_owned())
+            }
         })),
     }))
 }
@@ -649,6 +821,8 @@ fn start_phone_role(
     *guard = Some(tx);
     let (notification_sender, _) = broadcast::channel(128);
     *notification_tx().lock().unwrap() = Some(notification_sender);
+    let (device_event_sender, _) = broadcast::channel(32);
+    *device_event_tx().lock().unwrap() = Some(device_event_sender);
 
     let identity = AndroidIdentityStore::new(PathBuf::from(&storage_path).join("echo_device_id"));
 
@@ -700,16 +874,16 @@ fn start_phone_role(
     // so discovery/connect gate on it.
     let mode = Arc::new(transport::pairing_mode::PairingMode::new());
     *pairing_mode().lock().unwrap() = Some(mode.clone());
-    let thumbnail_provider: Option<transport::phone::ThumbnailProvider> = thumbnail_vm.clone().map(|vm| {
-        let provider: transport::phone::ThumbnailProvider = Arc::new(move |path: &str, max_dimension: u32| {
-            android_video_thumbnail(&vm, path, max_dimension)
+    let thumbnail_provider: Option<transport::phone::ThumbnailProvider> =
+        thumbnail_vm.clone().map(|vm| {
+            let provider: transport::phone::ThumbnailProvider =
+                Arc::new(move |path: &str, max_dimension: u32| {
+                    android_video_thumbnail(&vm, path, max_dimension)
+                });
+            provider
         });
-        provider
-    });
-    let productivity_provider = build_productivity_provider(
-        thumbnail_vm.clone(),
-        productivity_context,
-    );
+    let productivity_provider =
+        build_productivity_provider(thumbnail_vm.clone(), productivity_context);
 
     std::thread::Builder::new()
         .name("echo-phone-role".to_string())
@@ -739,6 +913,7 @@ fn start_phone_role(
             *pairing_control().lock().unwrap() = None;
             *pairing_mode().lock().unwrap() = None;
             *notification_tx().lock().unwrap() = None;
+            *device_event_tx().lock().unwrap() = None;
         })
         .ok();
 }

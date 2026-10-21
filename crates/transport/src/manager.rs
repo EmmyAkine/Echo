@@ -140,10 +140,10 @@ fn directory_entries(path: &str) -> std::io::Result<Vec<protocol::DirEntry>> {
     Ok(entries)
 }
 
-    fn incoming_transfer_paths(path: &str) -> std::io::Result<(PathBuf, PathBuf)> {
-        let base = std::env::var_os("ECHO_RECEIVE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(default_receive_dir);
+fn incoming_transfer_paths(path: &str) -> std::io::Result<(PathBuf, PathBuf)> {
+    let base = std::env::var_os("ECHO_RECEIVE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_receive_dir);
     std::fs::create_dir_all(&base)?;
     let name = PathBuf::from(path)
         .file_name()
@@ -152,15 +152,15 @@ fn directory_entries(path: &str) -> std::io::Result<Vec<protocol::DirEntry>> {
         .unwrap_or_else(|| "received.bin".to_string());
     let final_path = base.join(name);
     let temp_path = final_path.with_extension("echo-part");
-        Ok((final_path, temp_path))
-    }
+    Ok((final_path, temp_path))
+}
 
-    fn default_receive_dir() -> PathBuf {
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            return PathBuf::from(local_app_data).join("Echo").join("received");
-        }
-        std::env::temp_dir().join("Echo").join("received")
+fn default_receive_dir() -> PathBuf {
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local_app_data).join("Echo").join("received");
     }
+    std::env::temp_dir().join("Echo").join("received")
+}
 
 /// Owns the full connect lifecycle and reports transitions as events.
 ///
@@ -184,7 +184,11 @@ async fn run_transfer_channel(conn: Connection, event_tx: broadcast::Sender<Even
     let mut incoming: HashMap<Uuid, IncomingTransfer> = HashMap::new();
     loop {
         match events.recv().await {
-            Ok(Event::FileOfferReceived { transfer_id, path, size_bytes }) => {
+            Ok(Event::FileOfferReceived {
+                transfer_id,
+                path,
+                size_bytes,
+            }) => {
                 let _ = event_tx.send(Event::FileOfferReceived {
                     transfer_id,
                     path: path.clone(),
@@ -195,47 +199,81 @@ async fn run_transfer_channel(conn: Connection, event_tx: broadcast::Sender<Even
                 }) {
                     Ok((final_path, temp_path, file)) => {
                         tracing::info!(%transfer_id, ?final_path, size_bytes, "accepting incoming file on transfer channel");
-                        incoming.insert(transfer_id, IncomingTransfer {
-                            final_path,
-                            temp_path,
-                            file,
-                            next_sequence: 0,
-                            bytes_done: 0,
-                            bytes_total: size_bytes,
-                        });
+                        incoming.insert(
+                            transfer_id,
+                            IncomingTransfer {
+                                final_path,
+                                temp_path,
+                                file,
+                                next_sequence: 0,
+                                bytes_done: 0,
+                                bytes_total: size_bytes,
+                            },
+                        );
                         let _ = conn.send(Packet::FileAccept { transfer_id });
                     }
                     Err(error) => {
                         let reason = format!("failed to prepare receive path: {error}");
-                        let _ = conn.send(Packet::FileReject { transfer_id, reason: reason.clone() });
-                        let _ = event_tx.send(Event::TransferFailed { transfer_id, reason });
+                        let _ = conn.send(Packet::FileReject {
+                            transfer_id,
+                            reason: reason.clone(),
+                        });
+                        let _ = event_tx.send(Event::TransferFailed {
+                            transfer_id,
+                            reason,
+                        });
                     }
                 }
             }
-            Ok(Event::FileChunkReceived { transfer_id, sequence, data }) => {
+            Ok(Event::FileChunkReceived {
+                transfer_id,
+                sequence,
+                data,
+            }) => {
                 let Some(transfer) = incoming.get_mut(&transfer_id) else {
-                    let _ = conn.send(Packet::FileCancel { transfer_id, reason: "chunk for unknown transfer".to_owned() });
+                    let _ = conn.send(Packet::FileCancel {
+                        transfer_id,
+                        reason: "chunk for unknown transfer".to_owned(),
+                    });
                     continue;
                 };
                 if sequence != transfer.next_sequence {
-                    let reason = format!("unexpected sequence {sequence}, expected {}", transfer.next_sequence);
+                    let reason = format!(
+                        "unexpected sequence {sequence}, expected {}",
+                        transfer.next_sequence
+                    );
                     let failed = incoming.remove(&transfer_id).expect("entry exists");
                     let _ = std::fs::remove_file(failed.temp_path);
-                    let _ = conn.send(Packet::FileCancel { transfer_id, reason: reason.clone() });
-                    let _ = event_tx.send(Event::TransferFailed { transfer_id, reason });
+                    let _ = conn.send(Packet::FileCancel {
+                        transfer_id,
+                        reason: reason.clone(),
+                    });
+                    let _ = event_tx.send(Event::TransferFailed {
+                        transfer_id,
+                        reason,
+                    });
                     continue;
                 }
                 if let Err(error) = transfer.file.write_all(&data) {
                     let reason = format!("failed to write chunk: {error}");
                     let failed = incoming.remove(&transfer_id).expect("entry exists");
                     let _ = std::fs::remove_file(failed.temp_path);
-                    let _ = conn.send(Packet::FileCancel { transfer_id, reason: reason.clone() });
-                    let _ = event_tx.send(Event::TransferFailed { transfer_id, reason });
+                    let _ = conn.send(Packet::FileCancel {
+                        transfer_id,
+                        reason: reason.clone(),
+                    });
+                    let _ = event_tx.send(Event::TransferFailed {
+                        transfer_id,
+                        reason,
+                    });
                     continue;
                 }
                 transfer.next_sequence += 1;
                 transfer.bytes_done += data.len() as u64;
-                let _ = conn.send(Packet::FileChunkAck { transfer_id, sequence });
+                let _ = conn.send(Packet::FileChunkAck {
+                    transfer_id,
+                    sequence,
+                });
                 let _ = event_tx.send(Event::TransferProgress {
                     transfer_id,
                     bytes_done: transfer.bytes_done,
@@ -247,7 +285,9 @@ async fn run_transfer_channel(conn: Connection, event_tx: broadcast::Sender<Even
                     let _ = event_tx.send(Event::TransferComplete { transfer_id });
                     continue;
                 };
-                let result = transfer.file.flush()
+                let result = transfer
+                    .file
+                    .flush()
                     .and_then(|_| transfer.file.seek(SeekFrom::End(0)).map(|_| ()))
                     .and_then(|_| std::fs::rename(&transfer.temp_path, &transfer.final_path));
                 match result {
@@ -257,17 +297,22 @@ async fn run_transfer_channel(conn: Connection, event_tx: broadcast::Sender<Even
                     }
                     Err(error) => {
                         let _ = std::fs::remove_file(transfer.temp_path);
-                        let _ = event_tx.send(Event::TransferFailed { transfer_id, reason: format!("failed to finalize incoming file: {error}") });
+                        let _ = event_tx.send(Event::TransferFailed {
+                            transfer_id,
+                            reason: format!("failed to finalize incoming file: {error}"),
+                        });
                     }
                 }
             }
-            Ok(event @ (Event::FileRequestReceived { .. }
-            | Event::FileAcceptReceived { .. }
-            | Event::FileRejectReceived { .. }
-            | Event::FileChunkAckReceived { .. }
-            | Event::FilePauseReceived { .. }
-            | Event::FileResumeReceived { .. }
-            | Event::FileCancelReceived { .. })) => {
+            Ok(
+                event @ (Event::FileRequestReceived { .. }
+                | Event::FileAcceptReceived { .. }
+                | Event::FileRejectReceived { .. }
+                | Event::FileChunkAckReceived { .. }
+                | Event::FilePauseReceived { .. }
+                | Event::FileResumeReceived { .. }
+                | Event::FileCancelReceived { .. }),
+            ) => {
                 let _ = event_tx.send(event);
             }
             Ok(Event::ErrorReceived { message }) => {
@@ -721,7 +766,8 @@ impl ConnectionManager {
                     if conn.send(Packet::NotificationSyncRequest).is_err() {
                         tracing::warn!("notification sync request could not be queued");
                     }
-                    let Some(transfer) = self.connect_transfer(event_tx, requester, &info).await else {
+                    let Some(transfer) = self.connect_transfer(event_tx, requester, &info).await
+                    else {
                         return ConnectOutcome::Failed;
                     };
                     return ConnectOutcome::Connected {
@@ -783,6 +829,10 @@ impl ConnectionManager {
                 | Ok(Ok(Event::SmsThreadsSyncRequested { .. }))
                 | Ok(Ok(Event::SmsMessagesSyncRequested { .. }))
                 | Ok(Ok(Event::CallLogSyncRequested { .. }))
+                | Ok(Ok(Event::DeviceTelemetryRequested))
+                | Ok(Ok(Event::DeviceTelemetryReceived { .. }))
+                | Ok(Ok(Event::DeviceActionRequested { .. }))
+                | Ok(Ok(Event::DeviceActionResultReceived { .. }))
                 | Ok(Ok(Event::ClipboardUpdateReceived { .. }))
                 | Ok(Ok(Event::MediaStateChanged { .. }))
                 | Ok(Ok(Event::MediaCommandReceived { .. })) => {}
@@ -1017,6 +1067,12 @@ impl ConnectionManager {
                                 .to_string(),
                         });
                     }
+                    Event::DeviceTelemetryRequested | Event::DeviceActionRequested { .. } => {
+                        let _ = conn.send(Packet::Error {
+                            message: "device telemetry and quick actions are only available from the phone endpoint"
+                                .to_string(),
+                        });
+                    }
                     Event::NotificationDismissed { id } => {
                         let _ = event_tx.send(Event::NotificationDismissed { id });
                     }
@@ -1040,39 +1096,39 @@ impl ConnectionManager {
                             size_bytes,
                         });
                         match incoming_transfer_paths(&path).and_then(|(final_path, temp_path)| {
-                        File::create(&temp_path).map(|file| (final_path, temp_path, file))
+                            File::create(&temp_path).map(|file| (final_path, temp_path, file))
                         }) {
-                        Ok((final_path, temp_path, file)) => {
-                            tracing::info!(
-                                %transfer_id,
-                                ?final_path,
-                                size_bytes,
-                                "accepting incoming file"
-                            );
-                            incoming.insert(
-                                transfer_id,
-                                IncomingTransfer {
-                                    final_path,
-                                    temp_path,
-                                    file,
-                                    next_sequence: 0,
-                                    bytes_done: 0,
-                                    bytes_total: size_bytes,
-                                },
-                            );
-                            let _ = conn.send(Packet::FileAccept { transfer_id });
-                        }
-                        Err(e) => {
-                            let reason = format!("failed to prepare receive path: {e}");
-                            let _ = conn.send(Packet::FileReject {
-                                transfer_id,
-                                reason: reason.clone(),
-                            });
-                            let _ = event_tx.send(Event::TransferFailed {
-                                transfer_id,
-                                reason,
-                            });
-                        }
+                            Ok((final_path, temp_path, file)) => {
+                                tracing::info!(
+                                    %transfer_id,
+                                    ?final_path,
+                                    size_bytes,
+                                    "accepting incoming file"
+                                );
+                                incoming.insert(
+                                    transfer_id,
+                                    IncomingTransfer {
+                                        final_path,
+                                        temp_path,
+                                        file,
+                                        next_sequence: 0,
+                                        bytes_done: 0,
+                                        bytes_total: size_bytes,
+                                    },
+                                );
+                                let _ = conn.send(Packet::FileAccept { transfer_id });
+                            }
+                            Err(e) => {
+                                let reason = format!("failed to prepare receive path: {e}");
+                                let _ = conn.send(Packet::FileReject {
+                                    transfer_id,
+                                    reason: reason.clone(),
+                                });
+                                let _ = event_tx.send(Event::TransferFailed {
+                                    transfer_id,
+                                    reason,
+                                });
+                            }
                         }
                     }
                     Event::FileChunkReceived {
@@ -1188,6 +1244,8 @@ impl ConnectionManager {
                     | Event::SmsReceived { .. }
                     | Event::CallLogEntriesReceived { .. }
                     | Event::CallLogEntryAdded { .. }
+                    | Event::DeviceTelemetryReceived { .. }
+                    | Event::DeviceActionResultReceived { .. }
                     | Event::ClipboardUpdateReceived { .. }
                     | Event::MediaStateChanged { .. }) => {
                         let _ = event_tx.send(event);

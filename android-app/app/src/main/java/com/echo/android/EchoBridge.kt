@@ -86,6 +86,12 @@ object EchoBridge {
     /** Forward notification removal to the connected desktop. */
     external fun dismissNotification(id: String)
 
+    /** Publish a device telemetry snapshot to the active desktop connection. */
+    external fun pushDeviceTelemetry(telemetryJson: String)
+
+    /** Publish newly copied phone text to the active desktop connection. */
+    external fun pushClipboardText(text: String)
+
     /** Queue an SMS through the selected subscription, or Android's default when absent. */
     @Suppress("DEPRECATION")
     @JvmStatic

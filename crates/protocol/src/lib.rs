@@ -70,6 +70,32 @@ pub struct SmsSubscription {
     pub is_default: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimSignal {
+    pub subscription_id: i32,
+    pub slot_index: i32,
+    pub carrier_name: String,
+    pub signal_level: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceTelemetry {
+    pub battery_level: u8,
+    pub is_charging: bool,
+    pub wifi_connected: bool,
+    pub bluetooth_enabled: bool,
+    pub sim_signals: Vec<SimSignal>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickActionType {
+    ToggleDoNotDisturb,
+    CycleSoundProfile,
+    ToggleMediaControls,
+    FindMyPhone,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CallDirection {
@@ -313,6 +339,18 @@ pub enum Packet {
         body: String,
         subscription_id: Option<i32>,
     },
+    RequestDeviceTelemetry,
+    DeviceTelemetryUpdate {
+        telemetry: DeviceTelemetry,
+    },
+    DeviceActionRequest {
+        action: QuickActionType,
+    },
+    DeviceActionResult {
+        action: QuickActionType,
+        success: bool,
+        message: String,
+    },
 }
 
 /// Error raised while decoding a frame from raw bytes.
@@ -428,6 +466,10 @@ impl Packet {
     pub const TYPE_REQUEST_SMS_SUBSCRIPTIONS: u8 = 0x2C;
     pub const TYPE_SMS_SUBSCRIPTIONS: u8 = 0x2D;
     pub const TYPE_SEND_SMS_VIA_SUBSCRIPTION: u8 = 0x2E;
+    pub const TYPE_REQUEST_DEVICE_TELEMETRY: u8 = 0x2F;
+    pub const TYPE_DEVICE_TELEMETRY_UPDATE: u8 = 0x30;
+    pub const TYPE_DEVICE_ACTION_REQUEST: u8 = 0x31;
+    pub const TYPE_DEVICE_ACTION_RESULT: u8 = 0x32;
 
     /// The stable [`u8`] discriminant this variant is serialized with.
     pub fn packet_type_id(&self) -> u8 {
@@ -478,6 +520,10 @@ impl Packet {
             Packet::RequestSmsSubscriptions => Self::TYPE_REQUEST_SMS_SUBSCRIPTIONS,
             Packet::SmsSubscriptions { .. } => Self::TYPE_SMS_SUBSCRIPTIONS,
             Packet::SendSmsViaSubscription { .. } => Self::TYPE_SEND_SMS_VIA_SUBSCRIPTION,
+            Packet::RequestDeviceTelemetry => Self::TYPE_REQUEST_DEVICE_TELEMETRY,
+            Packet::DeviceTelemetryUpdate { .. } => Self::TYPE_DEVICE_TELEMETRY_UPDATE,
+            Packet::DeviceActionRequest { .. } => Self::TYPE_DEVICE_ACTION_REQUEST,
+            Packet::DeviceActionResult { .. } => Self::TYPE_DEVICE_ACTION_RESULT,
         }
     }
 
@@ -530,6 +576,10 @@ impl Packet {
                 | Self::TYPE_REQUEST_SMS_SUBSCRIPTIONS
                 | Self::TYPE_SMS_SUBSCRIPTIONS
                 | Self::TYPE_SEND_SMS_VIA_SUBSCRIPTION
+                | Self::TYPE_REQUEST_DEVICE_TELEMETRY
+                | Self::TYPE_DEVICE_TELEMETRY_UPDATE
+                | Self::TYPE_DEVICE_ACTION_REQUEST
+                | Self::TYPE_DEVICE_ACTION_RESULT
         )
     }
 }
@@ -875,6 +925,29 @@ mod tests {
                 body: "on my way".to_string(),
                 subscription_id: Some(7),
             },
+            Packet::RequestDeviceTelemetry,
+            Packet::DeviceTelemetryUpdate {
+                telemetry: DeviceTelemetry {
+                    battery_level: 73,
+                    is_charging: true,
+                    wifi_connected: true,
+                    bluetooth_enabled: false,
+                    sim_signals: vec![SimSignal {
+                        subscription_id: 7,
+                        slot_index: 0,
+                        carrier_name: "Carrier".to_string(),
+                        signal_level: 3,
+                    }],
+                },
+            },
+            Packet::DeviceActionRequest {
+                action: QuickActionType::FindMyPhone,
+            },
+            Packet::DeviceActionResult {
+                action: QuickActionType::FindMyPhone,
+                success: true,
+                message: "Phone is ringing".to_string(),
+            },
         ]
     }
 
@@ -1215,6 +1288,39 @@ mod tests {
             }
             .packet_type_id(),
             Packet::TYPE_SEND_SMS_VIA_SUBSCRIPTION
+        );
+        assert_eq!(
+            Packet::RequestDeviceTelemetry.packet_type_id(),
+            Packet::TYPE_REQUEST_DEVICE_TELEMETRY
+        );
+        assert_eq!(
+            Packet::DeviceTelemetryUpdate {
+                telemetry: DeviceTelemetry {
+                    battery_level: 0,
+                    is_charging: false,
+                    wifi_connected: false,
+                    bluetooth_enabled: false,
+                    sim_signals: Vec::new(),
+                }
+            }
+            .packet_type_id(),
+            Packet::TYPE_DEVICE_TELEMETRY_UPDATE
+        );
+        assert_eq!(
+            Packet::DeviceActionRequest {
+                action: QuickActionType::ToggleDoNotDisturb
+            }
+            .packet_type_id(),
+            Packet::TYPE_DEVICE_ACTION_REQUEST
+        );
+        assert_eq!(
+            Packet::DeviceActionResult {
+                action: QuickActionType::ToggleDoNotDisturb,
+                success: false,
+                message: String::new()
+            }
+            .packet_type_id(),
+            Packet::TYPE_DEVICE_ACTION_RESULT
         );
     }
 

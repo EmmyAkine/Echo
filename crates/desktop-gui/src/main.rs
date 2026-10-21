@@ -5,16 +5,17 @@
 
 mod db;
 
+use db::ProductivityStore;
 use desktop_core::identity::{FileIdentityStore, FileKeyStore};
 use desktop_core::local_control::{self, ControlCommand};
 use desktop_core::EchoApp;
-use db::ProductivityStore;
 use protocol::{Packet, MAX_CHUNK_SIZE};
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::fs::File;
 use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::thread;
 use tauri::{Emitter, Manager};
@@ -30,6 +31,7 @@ struct AppState {
     pending_pairing: Arc<Mutex<Option<UiEvent>>>,
     notifications: Arc<NotificationStore>,
     productivity: Arc<ProductivityStore>,
+    clipboard_enabled: Arc<AtomicBool>,
 }
 
 struct NotificationStore {
@@ -49,8 +51,9 @@ impl NotificationStore {
     }
 
     fn from_connection(connection: Connection) -> Result<Self, String> {
-        connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS notifications (
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS notifications (
                 id TEXT PRIMARY KEY,
                 package_name TEXT NOT NULL,
                 app_name TEXT NOT NULL,
@@ -62,12 +65,16 @@ impl NotificationStore {
                 actions_json TEXT NOT NULL,
                 created_at INTEGER NOT NULL DEFAULT (unixepoch())
             );",
-        ).map_err(|error| error.to_string())?;
-        Ok(Self { connection: Mutex::new(connection) })
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            connection: Mutex::new(connection),
+        })
     }
 
     fn upsert(&self, notification: &protocol::NotificationPostedData) -> Result<(), String> {
-        let actions = serde_json::to_string(&notification.actions).map_err(|error| error.to_string())?;
+        let actions =
+            serde_json::to_string(&notification.actions).map_err(|error| error.to_string())?;
         self.connection.lock().map_err(|_| "notification database lock poisoned".to_owned())?
             .execute(
                 "INSERT INTO notifications (id, package_name, app_name, title, body, timestamp_unix, icon_base64, can_reply, actions_json)
@@ -83,25 +90,40 @@ impl NotificationStore {
     }
 
     fn remove(&self, id: &str) -> Result<(), String> {
-        self.connection.lock().map_err(|_| "notification database lock poisoned".to_owned())?
+        self.connection
+            .lock()
+            .map_err(|_| "notification database lock poisoned".to_owned())?
             .execute("DELETE FROM notifications WHERE id=?1", params![id])
             .map_err(|error| error.to_string())?;
         Ok(())
     }
 
     fn clear(&self) -> Result<(), String> {
-        self.connection.lock().map_err(|_| "notification database lock poisoned".to_owned())?
+        self.connection
+            .lock()
+            .map_err(|_| "notification database lock poisoned".to_owned())?
             .execute("DELETE FROM notifications", [])
             .map_err(|error| error.to_string())?;
         Ok(())
     }
 
-    fn replace_snapshot(&self, notifications: &[protocol::NotificationPostedData]) -> Result<(), String> {
-        let mut connection = self.connection.lock().map_err(|_| "notification database lock poisoned".to_owned())?;
-        let transaction = connection.transaction().map_err(|error| error.to_string())?;
-        transaction.execute("DELETE FROM notifications", []).map_err(|error| error.to_string())?;
+    fn replace_snapshot(
+        &self,
+        notifications: &[protocol::NotificationPostedData],
+    ) -> Result<(), String> {
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| "notification database lock poisoned".to_owned())?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute("DELETE FROM notifications", [])
+            .map_err(|error| error.to_string())?;
         for notification in notifications {
-            let actions = serde_json::to_string(&notification.actions).map_err(|error| error.to_string())?;
+            let actions =
+                serde_json::to_string(&notification.actions).map_err(|error| error.to_string())?;
             transaction.execute(
                 "INSERT INTO notifications (id, package_name, app_name, title, body, timestamp_unix, icon_base64, can_reply, actions_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -114,21 +136,32 @@ impl NotificationStore {
     }
 
     fn list(&self) -> Result<Vec<protocol::NotificationPostedData>, String> {
-        let connection = self.connection.lock().map_err(|_| "notification database lock poisoned".to_owned())?;
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| "notification database lock poisoned".to_owned())?;
         let mut statement = connection.prepare(
             "SELECT id, package_name, app_name, title, body, timestamp_unix, icon_base64, can_reply, actions_json
              FROM notifications ORDER BY timestamp_unix DESC",
         ).map_err(|error| error.to_string())?;
-        let rows = statement.query_map([], |row| {
-            let actions_json: String = row.get(8)?;
-            Ok(protocol::NotificationPostedData {
-                id: row.get(0)?, package_name: row.get(1)?, app_name: row.get(2)?, title: row.get(3)?,
-                body: row.get(4)?, timestamp_unix: row.get::<_, i64>(5)?.max(0) as u64,
-                app_icon_base64: row.get(6)?, can_reply: row.get(7)?,
-                actions: serde_json::from_str(&actions_json).unwrap_or_default(),
+        let rows = statement
+            .query_map([], |row| {
+                let actions_json: String = row.get(8)?;
+                Ok(protocol::NotificationPostedData {
+                    id: row.get(0)?,
+                    package_name: row.get(1)?,
+                    app_name: row.get(2)?,
+                    title: row.get(3)?,
+                    body: row.get(4)?,
+                    timestamp_unix: row.get::<_, i64>(5)?.max(0) as u64,
+                    app_icon_base64: row.get(6)?,
+                    can_reply: row.get(7)?,
+                    actions: serde_json::from_str(&actions_json).unwrap_or_default(),
+                })
             })
-        }).map_err(|error| error.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -208,6 +241,9 @@ struct UiEvent {
     app_icon_base64: Option<String>,
     can_reply: Option<bool>,
     notification_actions: Option<Vec<protocol::NotificationAction>>,
+    telemetry: Option<protocol::DeviceTelemetry>,
+    quick_action: Option<protocol::QuickActionType>,
+    action_success: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -277,6 +313,8 @@ fn main() {
             return;
         }
     };
+    let clipboard_enabled = Arc::new(AtomicBool::new(false));
+    let clipboard_suppression = Arc::new(Mutex::new(None));
     let state = AppState {
         core: core.clone(),
         command_tx,
@@ -284,6 +322,7 @@ fn main() {
         pending_pairing: pending_pairing_state.clone(),
         notifications: notifications.clone(),
         productivity: productivity.clone(),
+        clipboard_enabled: clipboard_enabled.clone(),
     };
 
     tauri::Builder::default()
@@ -303,6 +342,10 @@ fn main() {
             send_sms,
             request_call_log,
             get_call_logs,
+            request_device_telemetry,
+            trigger_quick_action,
+            set_clipboard_sync,
+            clipboard_sync_enabled,
             cached_notifications,
             dismiss_notification,
             clear_notifications,
@@ -330,6 +373,12 @@ fn main() {
             let core = core.clone();
             let command_tx = app.state::<AppState>().command_tx.clone();
             let pending_pairing = app.state::<AppState>().pending_pairing.clone();
+            start_clipboard_watcher(
+                command_tx.clone(),
+                status.clone(),
+                clipboard_enabled.clone(),
+                clipboard_suppression.clone(),
+            );
             thread::Builder::new()
                 .name("echo-tauri-runtime".to_owned())
                 .spawn(move || {
@@ -341,6 +390,7 @@ fn main() {
                         pending_pairing,
                         notifications,
                         productivity,
+                        clipboard_suppression,
                         command_tx,
                         command_rx,
                         app_handle,
@@ -408,12 +458,25 @@ fn request_thumbnail(
 
 #[tauri::command]
 fn request_sms_threads(state: tauri::State<'_, AppState>) -> Result<String, String> {
-    dispatch_control(&state.command_tx, ControlCommand::SendPacket { packet: Packet::RequestSmsThreads })
+    dispatch_control(
+        &state.command_tx,
+        ControlCommand::SendPacket {
+            packet: Packet::RequestSmsThreads,
+        },
+    )
 }
 
 #[tauri::command]
-fn request_sms_messages(thread_id: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
-    dispatch_control(&state.command_tx, ControlCommand::SendPacket { packet: Packet::RequestSmsMessages { thread_id } })
+fn request_sms_messages(
+    thread_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    dispatch_control(
+        &state.command_tx,
+        ControlCommand::SendPacket {
+            packet: Packet::RequestSmsMessages { thread_id },
+        },
+    )
 }
 
 #[tauri::command]
@@ -441,9 +504,7 @@ fn get_sms_messages(
         return Err("SMS thread is required".to_owned());
     }
     let messages = state.productivity.sms_messages(thread_id)?;
-    let latest = state
-        .productivity
-        .latest_sms_message_timestamp(thread_id)?;
+    let latest = state.productivity.latest_sms_message_timestamp(thread_id)?;
     queue_sync_packet(
         &state,
         Packet::SyncSmsMessagesRequest {
@@ -495,13 +556,16 @@ fn request_sms_subscriptions(state: tauri::State<'_, AppState>) -> Result<String
 
 #[tauri::command]
 fn request_call_log(state: tauri::State<'_, AppState>) -> Result<String, String> {
-    dispatch_control(&state.command_tx, ControlCommand::SendPacket { packet: Packet::RequestCallLog })
+    dispatch_control(
+        &state.command_tx,
+        ControlCommand::SendPacket {
+            packet: Packet::RequestCallLog,
+        },
+    )
 }
 
 #[tauri::command]
-fn get_call_logs(
-    state: tauri::State<'_, AppState>,
-) -> Result<Vec<protocol::CallLogEntry>, String> {
+fn get_call_logs(state: tauri::State<'_, AppState>) -> Result<Vec<protocol::CallLogEntry>, String> {
     let entries = state.productivity.call_logs()?;
     let latest = state.productivity.latest_call_timestamp()?;
     queue_sync_packet(
@@ -511,6 +575,92 @@ fn get_call_logs(
         },
     )?;
     Ok(entries)
+}
+
+#[tauri::command]
+fn request_device_telemetry(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    queue_sync_packet(&state, Packet::RequestDeviceTelemetry)
+}
+
+#[tauri::command]
+fn trigger_quick_action(
+    action: protocol::QuickActionType,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    queue_sync_packet(&state, Packet::DeviceActionRequest { action })
+}
+
+#[tauri::command]
+fn set_clipboard_sync(enabled: bool, state: tauri::State<'_, AppState>) {
+    state.clipboard_enabled.store(enabled, Ordering::Relaxed);
+}
+
+#[tauri::command]
+fn clipboard_sync_enabled(state: tauri::State<'_, AppState>) -> bool {
+    state.clipboard_enabled.load(Ordering::Relaxed)
+}
+
+fn start_clipboard_watcher(
+    command_tx: tokio::sync::mpsc::UnboundedSender<GuiCommand>,
+    status: Arc<Mutex<ConnectionState>>,
+    enabled: Arc<AtomicBool>,
+    suppression: Arc<Mutex<Option<String>>>,
+) {
+    let _ = thread::Builder::new()
+        .name("echo-clipboard".to_owned())
+        .spawn(move || {
+            let Ok(mut clipboard) = arboard::Clipboard::new() else {
+                tracing::warn!("Windows clipboard integration is unavailable");
+                return;
+            };
+            let mut last_seen: Option<String> = None;
+            let mut was_enabled = false;
+            loop {
+                let is_enabled = enabled.load(Ordering::Relaxed);
+                if !is_enabled {
+                    was_enabled = false;
+                    last_seen = None;
+                    thread::sleep(std::time::Duration::from_millis(500));
+                    continue;
+                }
+                let connected = status
+                    .lock()
+                    .map(|value| matches!(*value, ConnectionState::Connected))
+                    .unwrap_or(false);
+                if !connected {
+                    thread::sleep(std::time::Duration::from_millis(500));
+                    continue;
+                }
+                if let Ok(text) = clipboard.get_text() {
+                    if !was_enabled {
+                        last_seen = Some(text);
+                        was_enabled = true;
+                    } else if last_seen.as_deref() != Some(text.as_str()) {
+                        let suppressed = suppression
+                            .lock()
+                            .ok()
+                            .and_then(|mut value| value.take())
+                            .as_deref()
+                            == Some(text.as_str());
+                        last_seen = Some(text.clone());
+                        if !suppressed {
+                            let (response, _ignored) = std_mpsc::channel();
+                            let _ = command_tx.send(GuiCommand::Control {
+                                command: ControlCommand::SendPacket {
+                                    packet: Packet::ClipboardUpdate {
+                                        content_type: protocol::ClipboardType::Text,
+                                        text: Some(text),
+                                        image_jpeg: None,
+                                    },
+                                },
+                                response,
+                            });
+                        }
+                    }
+                }
+                thread::sleep(std::time::Duration::from_millis(500));
+            }
+        });
 }
 
 fn overlap_timestamp(timestamp: u64) -> u64 {
@@ -537,7 +687,9 @@ fn queue_sync_packet(state: &AppState, packet: Packet) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn cached_notifications(state: tauri::State<'_, AppState>) -> Result<Vec<protocol::NotificationPostedData>, String> {
+fn cached_notifications(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<protocol::NotificationPostedData>, String> {
     state.notifications.list()
 }
 
@@ -546,34 +698,59 @@ fn send_notification_action(
     action_type: protocol::NotificationActionType,
     state: &tauri::State<'_, AppState>,
 ) -> Result<String, String> {
-    dispatch_control(&state.command_tx, ControlCommand::SendPacket {
-        packet: Packet::NotificationActionRequest { id, action_type },
-    })
+    dispatch_control(
+        &state.command_tx,
+        ControlCommand::SendPacket {
+            packet: Packet::NotificationActionRequest { id, action_type },
+        },
+    )
 }
 
 #[tauri::command]
 fn dismiss_notification(id: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
-    let response = send_notification_action(id.clone(), protocol::NotificationActionType::Dismiss, &state)?;
+    let response = send_notification_action(
+        id.clone(),
+        protocol::NotificationActionType::Dismiss,
+        &state,
+    )?;
     state.notifications.remove(&id)?;
     Ok(response)
 }
 
 #[tauri::command]
 fn clear_notifications(state: tauri::State<'_, AppState>) -> Result<String, String> {
-    let response = send_notification_action(String::new(), protocol::NotificationActionType::DismissAll, &state)?;
+    let response = send_notification_action(
+        String::new(),
+        protocol::NotificationActionType::DismissAll,
+        &state,
+    )?;
     state.notifications.clear()?;
     Ok(response)
 }
 
 #[tauri::command]
-fn reply_notification(id: String, text: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
-    if text.trim().is_empty() { return Err("reply cannot be empty".to_owned()); }
+fn reply_notification(
+    id: String,
+    text: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    if text.trim().is_empty() {
+        return Err("reply cannot be empty".to_owned());
+    }
     send_notification_action(id, protocol::NotificationActionType::Reply { text }, &state)
 }
 
 #[tauri::command]
-fn execute_notification_action(id: String, action_id: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
-    send_notification_action(id, protocol::NotificationActionType::ExecuteAction { action_id }, &state)
+fn execute_notification_action(
+    id: String,
+    action_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    send_notification_action(
+        id,
+        protocol::NotificationActionType::ExecuteAction { action_id },
+        &state,
+    )
 }
 
 #[tauri::command]
@@ -669,7 +846,10 @@ fn dispatch_transfer_control(
 ) -> Result<String, String> {
     let (response_tx, response_rx) = std_mpsc::channel();
     command_tx
-        .send(GuiCommand::TransferControl { action, response: response_tx })
+        .send(GuiCommand::TransferControl {
+            action,
+            response: response_tx,
+        })
         .map_err(|_| "desktop GUI command loop is unavailable".to_owned())?;
     response_rx
         .recv_timeout(std::time::Duration::from_secs(5))
@@ -722,6 +902,7 @@ async fn run_runtime(
     pending_pairing: Arc<Mutex<Option<UiEvent>>>,
     notifications: Arc<NotificationStore>,
     productivity: Arc<ProductivityStore>,
+    clipboard_suppression: Arc<Mutex<Option<String>>>,
     command_tx: tokio::sync::mpsc::UnboundedSender<GuiCommand>,
     mut command_rx: tokio::sync::mpsc::UnboundedReceiver<GuiCommand>,
     app_handle: tauri::AppHandle,
@@ -835,6 +1016,34 @@ async fn run_runtime(
                                     "echo://call-logs-updated",
                                     vec![entry.clone()],
                                 );
+                            }
+                        }
+                        Event::DeviceTelemetryReceived { telemetry } => {
+                            let _ = app_handle.emit("echo://device-telemetry", telemetry);
+                        }
+                        Event::DeviceActionResultReceived { action, success, message } => {
+                            let _ = app_handle.emit(
+                                "echo://quick-action-result",
+                                serde_json::json!({
+                                    "action": action,
+                                    "success": success,
+                                    "message": message,
+                                }),
+                            );
+                        }
+                        Event::ClipboardUpdateReceived {
+                            content_type: protocol::ClipboardType::Text,
+                            text: Some(text),
+                            ..
+                        } => {
+                            if let Ok(mut value) = clipboard_suppression.lock() {
+                                *value = Some(text.clone());
+                            }
+                            match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text.clone())) {
+                                Ok(()) => {
+                                    let _ = app_handle.emit("echo://clipboard-received", ());
+                                }
+                                Err(error) => tracing::warn!(%error, "could not update Windows clipboard"),
                             }
                         }
                         _ => {}
@@ -977,17 +1186,22 @@ fn handle_command(
             | GuiCommand::TransferControl { response, .. } => response,
         };
         let _ = response.send(local_control::response_err(&format!(
-            "phone is not actively connected; state={}", state_text(status)
+            "phone is not actively connected; state={}",
+            state_text(status)
         )));
         return;
     }
     match command {
-        GuiCommand::PushBytes { bytes, remote_path, response } => {
-            start_push_bytes(core, remote_path, bytes, response, push_state)
-        }
-        GuiCommand::StartPull { remote_path, local_path, response } => {
-            start_pull(core, remote_path, local_path, response, pull_state, false)
-        }
+        GuiCommand::PushBytes {
+            bytes,
+            remote_path,
+            response,
+        } => start_push_bytes(core, remote_path, bytes, response, push_state),
+        GuiCommand::StartPull {
+            remote_path,
+            local_path,
+            response,
+        } => start_pull(core, remote_path, local_path, response, pull_state, false),
         GuiCommand::TransferControl { action, response } => {
             control_transfer(core, action, push_state, pull_state, response)
         }
@@ -1000,11 +1214,20 @@ fn handle_command(
                 )));
             }
             ControlCommand::List { path } => send_packet_response(
-                core, Packet::ListDirectory { path }, response, "list requested",
-            ),
-            ControlCommand::Thumbnail { path, max_dimension } => send_packet_response(
                 core,
-                Packet::RequestThumbnail { path, max_dimension },
+                Packet::ListDirectory { path },
+                response,
+                "list requested",
+            ),
+            ControlCommand::Thumbnail {
+                path,
+                max_dimension,
+            } => send_packet_response(
+                core,
+                Packet::RequestThumbnail {
+                    path,
+                    max_dimension,
+                },
                 response,
                 "thumbnail requested",
             ),
@@ -1014,9 +1237,10 @@ fn handle_command(
             ControlCommand::Push { path, remote_path } => {
                 start_push(core, &path, remote_path, response, push_state)
             }
-            ControlCommand::Pull { remote_path, local_path } => {
-                start_pull(core, remote_path, local_path, response, pull_state, true)
-            }
+            ControlCommand::Pull {
+                remote_path,
+                local_path,
+            } => start_pull(core, remote_path, local_path, response, pull_state, true),
             ControlCommand::PairConfirm => {
                 core.confirm_pairing();
                 let _ = response.send(local_control::response_ok("pairing confirmed"));
@@ -1029,7 +1253,9 @@ fn handle_command(
                 let _ = response.send(local_control::response_ok("desktop-gui"));
             }
             ControlCommand::Subscribe => {
-                let _ = response.send(local_control::response_err("subscribe is a streaming command"));
+                let _ = response.send(local_control::response_err(
+                    "subscribe is a streaming command",
+                ));
             }
             ControlCommand::Shutdown => {
                 let _ = response.send(local_control::response_err("close the GUI to stop Echo"));
@@ -1245,13 +1471,17 @@ fn control_transfer(
                 state.paused = true;
                 let _ = response.send(local_control::response_ok("transfer paused"));
             } else if let Some(state) = pull_state.as_mut() {
-                match core.send_transfer_packet(Packet::FilePause { transfer_id: state.transfer_id }) {
+                match core.send_transfer_packet(Packet::FilePause {
+                    transfer_id: state.transfer_id,
+                }) {
                     Ok(()) => {
                         state.paused = true;
                         let _ = response.send(local_control::response_ok("transfer paused"));
                     }
                     Err(error) => {
-                        let _ = response.send(local_control::response_err(&format!("pause failed: {error}")));
+                        let _ = response.send(local_control::response_err(&format!(
+                            "pause failed: {error}"
+                        )));
                     }
                 }
             } else {
@@ -1262,17 +1492,25 @@ fn control_transfer(
             if let Some(state) = push_state.as_mut() {
                 state.paused = false;
                 match pump_push(core, state) {
-                    Ok(()) => { let _ = response.send(local_control::response_ok("transfer resumed")); }
-                    Err(error) => { let _ = response.send(local_control::response_err(&error)); }
+                    Ok(()) => {
+                        let _ = response.send(local_control::response_ok("transfer resumed"));
+                    }
+                    Err(error) => {
+                        let _ = response.send(local_control::response_err(&error));
+                    }
                 }
             } else if let Some(state) = pull_state.as_mut() {
-                match core.send_transfer_packet(Packet::FileResume { transfer_id: state.transfer_id }) {
+                match core.send_transfer_packet(Packet::FileResume {
+                    transfer_id: state.transfer_id,
+                }) {
                     Ok(()) => {
                         state.paused = false;
                         let _ = response.send(local_control::response_ok("transfer resumed"));
                     }
                     Err(error) => {
-                        let _ = response.send(local_control::response_err(&format!("resume failed: {error}")));
+                        let _ = response.send(local_control::response_err(&format!(
+                            "resume failed: {error}"
+                        )));
                     }
                 }
             } else {
@@ -1292,7 +1530,9 @@ fn control_transfer(
                     transfer_id: state.transfer_id,
                     reason: "canceled by desktop user".to_owned(),
                 });
-                if let Some(source_path) = &state.source_path { cleanup_pull_source(source_path); }
+                if let Some(source_path) = &state.source_path {
+                    cleanup_pull_source(source_path);
+                }
                 respond_pull(&mut state, local_control::response_err("transfer canceled"));
                 let _ = response.send(local_control::response_ok("transfer canceled"));
             } else {
@@ -1395,18 +1635,25 @@ fn apply_pull_event(event: &Event, pull_state: &mut Option<PullState>) {
                     Ok(metadata) if metadata.len() == expected_size => {}
                     Ok(metadata) => {
                         cleanup_pull_source(&source_path);
-                        respond_pull(state, local_control::response_err(&format!(
-                            "pull received {} bytes, expected {}",
-                            metadata.len(), expected_size
-                        )));
+                        respond_pull(
+                            state,
+                            local_control::response_err(&format!(
+                                "pull received {} bytes, expected {}",
+                                metadata.len(),
+                                expected_size
+                            )),
+                        );
                         *pull_state = None;
                         return;
                     }
                     Err(error) => {
                         cleanup_pull_source(&source_path);
-                        respond_pull(state, local_control::response_err(&format!(
-                            "pull could not verify received file: {error}"
-                        )));
+                        respond_pull(
+                            state,
+                            local_control::response_err(&format!(
+                                "pull could not verify received file: {error}"
+                            )),
+                        );
                         *pull_state = None;
                         return;
                     }
@@ -1414,30 +1661,46 @@ fn apply_pull_event(event: &Event, pull_state: &mut Option<PullState>) {
             }
             let Some(name) = source_path.file_name().map(|value| value.to_owned()) else {
                 cleanup_pull_source(&source_path);
-                respond_pull(state, local_control::response_err("pull received an invalid filename"));
+                respond_pull(
+                    state,
+                    local_control::response_err("pull received an invalid filename"),
+                );
                 *pull_state = None;
                 return;
             };
             let destination = state.local_dir.join(name);
             match std::fs::rename(&source_path, &destination) {
                 Ok(()) => match std::fs::metadata(&destination) {
-                    Ok(metadata) if state.expected_size.map_or(true, |size| metadata.len() == size) => {
+                    Ok(metadata)
+                        if state
+                            .expected_size
+                            .map_or(true, |size| metadata.len() == size) =>
+                    {
                         let _ = std::fs::remove_dir(incoming_receive_dir());
-                        respond_pull(state, local_control::response_ok(&format!(
-                            "pull complete: {}",
-                            destination.display()
-                        )));
+                        respond_pull(
+                            state,
+                            local_control::response_ok(&format!(
+                                "pull complete: {}",
+                                destination.display()
+                            )),
+                        );
                     }
                     Ok(metadata) => {
                         let _ = std::fs::remove_file(&destination);
-                        respond_pull(state, local_control::response_err(&format!(
-                            "pull destination verification failed: {} bytes",
-                            metadata.len()
-                        )));
+                        respond_pull(
+                            state,
+                            local_control::response_err(&format!(
+                                "pull destination verification failed: {} bytes",
+                                metadata.len()
+                            )),
+                        );
                     }
-                    Err(error) => respond_pull(state, local_control::response_err(&format!(
-                        "pull destination verification failed: {error}"
-                    ))),
+                    Err(error) => respond_pull(
+                        state,
+                        local_control::response_err(&format!(
+                            "pull destination verification failed: {error}"
+                        )),
+                    ),
                 },
                 Err(error) => {
                     cleanup_pull_source(&source_path);
@@ -1452,10 +1715,14 @@ fn apply_pull_event(event: &Event, pull_state: &mut Option<PullState>) {
             }
             *pull_state = None;
         }
-        Event::FileRejectReceived { transfer_id, reason }
-        | Event::FileCancelReceived { transfer_id, reason }
-            if *transfer_id == state.transfer_id =>
-        {
+        Event::FileRejectReceived {
+            transfer_id,
+            reason,
+        }
+        | Event::FileCancelReceived {
+            transfer_id,
+            reason,
+        } if *transfer_id == state.transfer_id => {
             if let Some(source_path) = &state.source_path {
                 cleanup_pull_source(source_path);
             }
@@ -1465,7 +1732,10 @@ fn apply_pull_event(event: &Event, pull_state: &mut Option<PullState>) {
             );
             *pull_state = None;
         }
-        Event::TransferFailed { transfer_id, reason } if *transfer_id == state.transfer_id => {
+        Event::TransferFailed {
+            transfer_id,
+            reason,
+        } if *transfer_id == state.transfer_id => {
             if let Some(source_path) = &state.source_path {
                 cleanup_pull_source(source_path);
             }
@@ -1554,11 +1824,9 @@ fn respond_push(state: &mut PushState, response: String) {
 }
 
 fn native_notification_id(id: &str) -> i32 {
-    let hash = id
-        .bytes()
-        .fold(2_166_136_261_u32, |hash, byte| {
-            (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
-        });
+    let hash = id.bytes().fold(2_166_136_261_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
+    });
     (hash & i32::MAX as u32) as i32
 }
 
@@ -1592,12 +1860,7 @@ fn show_native_notification(
     }
 }
 
-fn emit_transfer_started(
-    app: &tauri::AppHandle,
-    transfer_id: Uuid,
-    path: &str,
-    bytes_total: u64,
-) {
+fn emit_transfer_started(app: &tauri::AppHandle, transfer_id: Uuid, path: &str, bytes_total: u64) {
     let _ = app.emit(
         "echo://event",
         UiEvent {
@@ -1622,6 +1885,9 @@ fn emit_transfer_started(
             app_icon_base64: None,
             can_reply: None,
             notification_actions: None,
+            telemetry: None,
+            quick_action: None,
+            action_success: None,
         },
     );
 }
@@ -1651,14 +1917,15 @@ fn emit_event(
         Event::SmsThreadListReceived { .. } => ("sms-threads".to_owned(), None, None),
         Event::SmsMessagesReceived { .. } => ("sms-messages".to_owned(), None, None),
         Event::SmsReceived { .. } => ("sms-received".to_owned(), None, None),
-        Event::SmsSubscriptionsReceived { .. } => {
-            ("sms-subscriptions".to_owned(), None, None)
-        }
+        Event::SmsSubscriptionsReceived { .. } => ("sms-subscriptions".to_owned(), None, None),
         Event::CallLogEntriesReceived { .. } => ("call-log".to_owned(), None, None),
         Event::CallLogEntryAdded { .. } => ("call-log-entry".to_owned(), None, None),
         Event::NotificationPosted { .. } => ("notification-posted".to_owned(), None, None),
         Event::NotificationDismissed { .. } => ("notification-dismissed".to_owned(), None, None),
         Event::NotificationSyncResponse { .. } => ("notification-sync".to_owned(), None, None),
+        Event::DeviceTelemetryReceived { .. } => ("device-telemetry".to_owned(), None, None),
+        Event::DeviceActionResultReceived { .. } => ("quick-action-result".to_owned(), None, None),
+        Event::ClipboardUpdateReceived { .. } => ("clipboard-updated".to_owned(), None, None),
         Event::ErrorReceived { .. } => ("error".to_owned(), None, None),
         _ => ("event".to_owned(), None, None),
     };
@@ -1706,7 +1973,9 @@ fn emit_event(
             _ => None,
         },
         notification_id: match event {
-            Event::NotificationPosted { id, .. } | Event::NotificationDismissed { id } => Some(id.clone()),
+            Event::NotificationPosted { id, .. } | Event::NotificationDismissed { id } => {
+                Some(id.clone())
+            }
             _ => None,
         },
         package_name: match event {
@@ -1730,7 +1999,9 @@ fn emit_event(
             _ => None,
         },
         app_icon_base64: match event {
-            Event::NotificationPosted { app_icon_base64, .. } => app_icon_base64.clone(),
+            Event::NotificationPosted {
+                app_icon_base64, ..
+            } => app_icon_base64.clone(),
             _ => None,
         },
         can_reply: match event {
@@ -1743,6 +2014,18 @@ fn emit_event(
         },
         notifications: match event {
             Event::NotificationSyncResponse { notifications } => Some(notifications.clone()),
+            _ => None,
+        },
+        telemetry: match event {
+            Event::DeviceTelemetryReceived { telemetry } => Some(telemetry.clone()),
+            _ => None,
+        },
+        quick_action: match event {
+            Event::DeviceActionResultReceived { action, .. } => Some(*action),
+            _ => None,
+        },
+        action_success: match event {
+            Event::DeviceActionResultReceived { success, .. } => Some(*success),
             _ => None,
         },
     };
@@ -1781,6 +2064,9 @@ fn emit_log(app: &tauri::AppHandle, message: String) {
             app_icon_base64: None,
             can_reply: None,
             notification_actions: None,
+            telemetry: None,
+            quick_action: None,
+            action_success: None,
         },
     );
 }
@@ -1795,8 +2081,14 @@ fn broadcast_event(subscribers: &Subscribers, event: &Event) {
 fn event_message(event: &Event) -> String {
     match event {
         Event::ErrorReceived { message } => message.clone(),
-        Event::NotificationPosted { app_name, title, .. } => {
-            let summary = if title.is_empty() { "New notification" } else { title };
+        Event::NotificationPosted {
+            app_name, title, ..
+        } => {
+            let summary = if title.is_empty() {
+                "New notification"
+            } else {
+                title
+            };
             format!("Notification from {app_name}: {summary}")
         }
         Event::NotificationDismissed { .. } => "Notification dismissed".to_owned(),
@@ -1835,6 +2127,18 @@ fn event_message(event: &Event) -> String {
         Event::CallLogSyncRequested {
             since_timestamp_unix,
         } => format!("Call-log sync requested since {since_timestamp_unix}"),
+        Event::DeviceTelemetryReceived { telemetry } => format!(
+            "Device telemetry updated: battery {}%, {} SIM{}",
+            telemetry.battery_level,
+            telemetry.sim_signals.len(),
+            if telemetry.sim_signals.len() == 1 {
+                ""
+            } else {
+                "s"
+            }
+        ),
+        Event::DeviceActionResultReceived { message, .. } => message.clone(),
+        Event::ClipboardUpdateReceived { .. } => "Cross-device clipboard updated".to_owned(),
         _ => format!("{event:?}"),
     }
 }
@@ -1887,7 +2191,8 @@ mod tests {
 
     #[test]
     fn notification_store_upserts_reconciles_and_clears() {
-        let store = NotificationStore::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let store =
+            NotificationStore::from_connection(Connection::open_in_memory().unwrap()).unwrap();
         let mut first = notification("one", 10);
         store.upsert(&first).unwrap();
         first.body = "Updated".to_owned();
@@ -1895,7 +2200,9 @@ mod tests {
         assert_eq!(store.list().unwrap(), vec![first.clone()]);
 
         let second = notification("two", 20);
-        store.replace_snapshot(std::slice::from_ref(&second)).unwrap();
+        store
+            .replace_snapshot(std::slice::from_ref(&second))
+            .unwrap();
         assert_eq!(store.list().unwrap(), vec![second.clone()]);
 
         store.remove(&second.id).unwrap();
@@ -1907,9 +2214,18 @@ mod tests {
 
     #[test]
     fn native_notification_metadata_is_stable_and_readable() {
-        assert_eq!(native_notification_id("android-key"), native_notification_id("android-key"));
-        assert_ne!(native_notification_id("android-key"), native_notification_id("other-key"));
-        assert_eq!(native_notification_title("WhatsApp", "Ada"), "WhatsApp \u{2022} Ada");
+        assert_eq!(
+            native_notification_id("android-key"),
+            native_notification_id("android-key")
+        );
+        assert_ne!(
+            native_notification_id("android-key"),
+            native_notification_id("other-key")
+        );
+        assert_eq!(
+            native_notification_title("WhatsApp", "Ada"),
+            "WhatsApp \u{2022} Ada"
+        );
         assert_eq!(native_notification_title("", ""), "Echo Phone");
     }
 }

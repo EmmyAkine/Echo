@@ -10,7 +10,9 @@ use crate::keys;
 use crate::pairing_mode::PairingMode;
 use crate::trust::{self, PairingContext, PairingOutcome};
 use crate::{Connection, Event, IdentityStore, DISCOVERY_PORT, FILE_TRANSFER_PORT, TCP_PORT};
-use protocol::{Capabilities, Packet, Platform, MAX_CHUNK_SIZE, MAX_THUMBNAIL_SIZE, PROTOCOL_VERSION};
+use protocol::{
+    Capabilities, Packet, Platform, MAX_CHUNK_SIZE, MAX_THUMBNAIL_SIZE, PROTOCOL_VERSION,
+};
 use rustls::ServerConfig;
 use std::collections::HashMap;
 use std::fs::File;
@@ -53,6 +55,12 @@ pub struct NotificationEvent {
     pub dismissed: bool,
 }
 
+#[derive(Debug, Clone)]
+pub enum DeviceLiveEvent {
+    Telemetry(protocol::DeviceTelemetry),
+    ClipboardText(String),
+}
+
 pub struct ProductivityProvider {
     pub sms_threads:
         Arc<dyn Fn(u64) -> Result<Vec<protocol::SmsThreadSummary>, String> + Send + Sync>,
@@ -62,10 +70,18 @@ pub struct ProductivityProvider {
         Arc<dyn Fn() -> Result<Vec<protocol::SmsSubscription>, String> + Send + Sync>,
     pub send_sms: Arc<dyn Fn(String, String, Option<i32>) -> Result<(), String> + Send + Sync>,
     pub call_log: Arc<dyn Fn(u64) -> Result<Vec<protocol::CallLogEntry>, String> + Send + Sync>,
+    pub device_telemetry: Arc<dyn Fn() -> Result<protocol::DeviceTelemetry, String> + Send + Sync>,
+    pub quick_action:
+        Arc<dyn Fn(protocol::QuickActionType) -> Result<String, String> + Send + Sync>,
+    pub set_clipboard_text: Arc<dyn Fn(String) -> Result<(), String> + Send + Sync>,
+    pub device_events: Option<broadcast::Sender<DeviceLiveEvent>>,
     pub notification_events: Option<broadcast::Sender<NotificationEvent>>,
-    pub notification_snapshot:
-        Option<Arc<dyn Fn() -> Result<Vec<protocol::NotificationPostedData>, String> + Send + Sync>>,
-    pub notification_action: Option<Arc<dyn Fn(String, protocol::NotificationActionType) -> Result<(), String> + Send + Sync>>,
+    pub notification_snapshot: Option<
+        Arc<dyn Fn() -> Result<Vec<protocol::NotificationPostedData>, String> + Send + Sync>,
+    >,
+    pub notification_action: Option<
+        Arc<dyn Fn(String, protocol::NotificationActionType) -> Result<(), String> + Send + Sync>,
+    >,
 }
 
 struct IncomingTransfer {
@@ -152,7 +168,10 @@ fn pump_outgoing(conn: &Connection, transfer: &mut OutgoingTransfer) -> Result<(
     }
     let total = transfer.bytes_total.div_ceil(MAX_CHUNK_SIZE as u64) as u32;
     while transfer.next_sequence < total
-        && transfer.next_sequence.saturating_sub(transfer.acked_sequence) < 8
+        && transfer
+            .next_sequence
+            .saturating_sub(transfer.acked_sequence)
+            < 8
     {
         let start = transfer.next_sequence as usize * MAX_CHUNK_SIZE;
         let remaining = transfer.bytes_total.saturating_sub(start as u64) as usize;
@@ -323,7 +342,9 @@ pub async fn run_phone_with_providers(
             return;
         }
     };
-    let transfer_listener = match tokio::net::TcpListener::bind(("0.0.0.0", FILE_TRANSFER_PORT)).await {
+    let transfer_listener = match tokio::net::TcpListener::bind(("0.0.0.0", FILE_TRANSFER_PORT))
+        .await
+    {
         Ok(listener) => listener,
         Err(error) => {
             tracing::error!(error = %error, "failed to bind file transfer port; phone role cannot start");
@@ -575,6 +596,14 @@ async fn handle_phone_connection(
             productivity_provider
                 .as_ref()
                 .and_then(|provider| provider.notification_events.as_ref())
+                .map(broadcast::Sender::subscribe)
+        })
+        .flatten();
+    let mut device_events = is_control
+        .then(|| {
+            productivity_provider
+                .as_ref()
+                .and_then(|provider| provider.device_events.as_ref())
                 .map(broadcast::Sender::subscribe)
         })
         .flatten();
@@ -985,20 +1014,54 @@ async fn handle_phone_connection(
                         "Call-log delta sent"
                     );
                 }
+                Ok(Event::DeviceTelemetryRequested) => {
+                    let result = productivity_provider
+                        .as_ref()
+                        .ok_or_else(|| "device telemetry provider is unavailable".to_owned())
+                        .and_then(|provider| (provider.device_telemetry)());
+                    match result {
+                        Ok(telemetry) => {
+                            let _ = conn.send(Packet::DeviceTelemetryUpdate { telemetry });
+                        }
+                        Err(message) => {
+                            let _ = conn.send(Packet::Error { message });
+                        }
+                    }
+                }
+                Ok(Event::DeviceActionRequested { action }) => {
+                    let result = productivity_provider
+                        .as_ref()
+                        .ok_or_else(|| "quick actions are unavailable".to_owned())
+                        .and_then(|provider| (provider.quick_action)(action));
+                    let (success, message) = match result {
+                        Ok(message) => (true, message),
+                        Err(message) => (false, message),
+                    };
+                    let _ = conn.send(Packet::DeviceActionResult {
+                        action,
+                        success,
+                        message,
+                    });
+                }
                 Ok(Event::ClipboardUpdateReceived {
                     content_type,
                     text,
                     image_jpeg,
                 }) => {
-                    report(
-                        status,
-                        &format!(
-                            "CLIPBOARD_UPDATE {:?} text={} image_bytes={}",
-                            content_type,
-                            text.as_ref().map(|s| s.len()).unwrap_or(0),
-                            image_jpeg.as_ref().map(|b| b.len()).unwrap_or(0)
-                        ),
-                    );
+                    if matches!(content_type, protocol::ClipboardType::Text) {
+                        if let Some(text) = text {
+                            if let Some(provider) = productivity_provider.as_ref() {
+                                if let Err(message) = (provider.set_clipboard_text)(text) {
+                                    let _ = conn.send(Packet::Error { message });
+                                }
+                            }
+                        }
+                    } else {
+                        report(
+                            status,
+                            &format!("clipboard image received ({} bytes)", image_jpeg.as_ref().map(|b| b.len()).unwrap_or(0)),
+                        );
+                    }
                 }
                 Ok(Event::MediaCommandReceived { action }) => {
                     report(status, &format!("MEDIA_COMMAND {:?}", action));
@@ -1148,6 +1211,8 @@ async fn handle_phone_connection(
                 | Ok(Event::SmsReceived { .. })
                 | Ok(Event::CallLogEntriesReceived { .. })
                 | Ok(Event::CallLogEntryAdded { .. })
+                | Ok(Event::DeviceTelemetryReceived { .. })
+                | Ok(Event::DeviceActionResultReceived { .. })
                 | Ok(Event::MediaStateChanged { .. }) => {}
                 Ok(Event::DeviceInfoReceived { device_id, name, .. }) => {
                     tracing::info!(%device_id, %name, "received DeviceInfo");
@@ -1188,7 +1253,39 @@ async fn handle_phone_connection(
                     None => notification_events = None,
                 }
             }
+            device_event = next_device_event(&mut device_events) => {
+                match device_event {
+                    Some(DeviceLiveEvent::Telemetry(telemetry)) => {
+                        let _ = conn.send(Packet::DeviceTelemetryUpdate { telemetry });
+                    }
+                    Some(DeviceLiveEvent::ClipboardText(text)) => {
+                        let _ = conn.send(Packet::ClipboardUpdate {
+                            content_type: protocol::ClipboardType::Text,
+                            text: Some(text),
+                            image_jpeg: None,
+                        });
+                    }
+                    None => device_events = None,
+                }
+            }
         }
+    }
+}
+
+async fn next_device_event(
+    receiver: &mut Option<broadcast::Receiver<DeviceLiveEvent>>,
+) -> Option<DeviceLiveEvent> {
+    match receiver {
+        Some(receiver) => loop {
+            match receiver.recv().await {
+                Ok(event) => break Some(event),
+                Err(broadcast::error::RecvError::Lagged(count)) => {
+                    tracing::warn!(count, "device event stream lagged; dropped old updates");
+                }
+                Err(broadcast::error::RecvError::Closed) => break None,
+            }
+        },
+        None => std::future::pending().await,
     }
 }
 
@@ -1200,7 +1297,10 @@ async fn next_notification(
             match receiver.recv().await {
                 Ok(notification) => break Some(notification),
                 Err(broadcast::error::RecvError::Lagged(count)) => {
-                    tracing::warn!(count, "notification stream lagged; dropped old notifications");
+                    tracing::warn!(
+                        count,
+                        "notification stream lagged; dropped old notifications"
+                    );
                 }
                 Err(broadcast::error::RecvError::Closed) => break None,
             }
