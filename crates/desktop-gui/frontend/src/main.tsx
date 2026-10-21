@@ -568,6 +568,7 @@ function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyl
   const [inputText, setInputText] = useState("");
   const [error, setError] = useState<string | null>(null);
   const selectedThreadId = useRef<string | null>(null);
+  const messageList = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -607,6 +608,14 @@ function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyl
       .catch((reason) => { if (!cancelled) setError(String(reason)); });
     return () => { cancelled = true; };
   }, [connected, selectedThread?.thread_id]);
+
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      const list = messageList.current;
+      if (list) list.scrollTop = list.scrollHeight;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [messages, selectedThread?.thread_id]);
 
   function openThread(thread: SmsThreadSummary) {
     selectedThreadId.current = thread.thread_id;
@@ -656,7 +665,7 @@ function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyl
         {threads.length === 0 && <div className="file-empty">No SMS conversations.</div>}
       </div>
       <div className="conversation-pane">
-        <div className="message-list">
+        <div className="message-list" ref={messageList}>
           {messages.map((message) => <div className={`sms-row${message.outgoing ? " outgoing" : ""}`} key={message.id}><span>{message.body}</span><small>{formatDate(message.timestamp_unix)}</small></div>)}
           {selectedThread && messages.length === 0 && <div className="file-empty">No messages in this conversation.</div>}
           {!selectedThread && <div className="file-empty">Select a conversation.</div>}
@@ -696,17 +705,17 @@ function CallsView({ styles, connected }: { styles: ReturnType<typeof useStyles>
     <div className="productivity-header"><div><h2 className={styles.panelTitle}>Calls</h2><Text className={styles.muted}>Call history from Echo Phone.</Text></div></div>
     {error && <MessageBar intent="error" className="message"><MessageBarBody>{error}</MessageBarBody></MessageBar>}
     <div className="calls-layout">
-      <Card className="dialer-skeleton">
-        <Call24Filled className="dialer-icon" />
-        <Text weight="semibold">Dialing and answering calls coming soon.</Text>
-        <Button disabled>Make a call</Button>
-      </Card>
       <div className="call-log-container">
         <div className="call-list calls-list-scroll" onScroll={(event) => setCallScrollTop(event.currentTarget.scrollTop)}>
           <div className="call-list-inner" style={{ height: `${Math.max(calls.length * callRowHeight, 1)}px` }}>{calls.slice(firstVisibleCall, lastVisibleCall).map((call, offset) => { const index = firstVisibleCall + offset; return <div className={`call-row${call.direction === "missed" ? " missed" : ""}`} style={{ top: `${index * callRowHeight}px` }} key={`${call.number}-${call.timestamp_unix}-${index}`}><div><strong>{call.contact_name || call.number || "Unknown number"}</strong>{call.contact_name && <span className="call-number">{call.number}</span>}<span>{call.direction === "missed" ? "Missed call" : call.direction === "outgoing" ? `Outgoing call · ${call.duration_seconds}s` : `Incoming call · ${call.duration_seconds}s`}</span></div><small>{formatDate(call.timestamp_unix)}</small></div>; })}</div>
           {calls.length === 0 && <div className="file-empty">No call history.</div>}
         </div>
       </div>
+      <Card className="dialer-skeleton">
+        <Call24Filled className="dialer-icon" />
+        <Text weight="semibold">Dialing and answering calls coming soon.</Text>
+        <Button disabled>Make a call</Button>
+      </Card>
     </div>
   </section></div>;
 }
