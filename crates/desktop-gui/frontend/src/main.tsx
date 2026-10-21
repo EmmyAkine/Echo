@@ -597,6 +597,8 @@ function mergeCallLogs(current: CallLogEntry[], incoming: CallLogEntry[]) {
   return [...merged.values()].sort((left, right) => right.timestamp_unix - left.timestamp_unix);
 }
 
+const PRODUCTIVITY_REFRESH_INTERVAL_MS = 3_000;
+
 function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyles>; connected: boolean }) {
   const [threads, setThreads] = useState<SmsThreadSummary[]>([]);
   const [messages, setMessages] = useState<SmsMessage[]>([]);
@@ -613,10 +615,30 @@ function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyl
 
   useEffect(() => {
     let cancelled = false;
-    invoke<SmsThreadSummary[]>("get_sms_threads")
-      .then((cached) => { if (!cancelled) { setThreads(cached); setError(null); } })
-      .catch((reason) => { if (!cancelled) setError(String(reason)); });
-    return () => { cancelled = true; };
+    let refreshInFlight = false;
+    const refreshThreads = async () => {
+      if (refreshInFlight) return;
+      refreshInFlight = true;
+      try {
+        const cached = await invoke<SmsThreadSummary[]>("get_sms_threads");
+        if (!cancelled) {
+          setThreads((current) => mergeSmsThreads(current, cached));
+          setError(null);
+        }
+      } catch (reason) {
+        if (!cancelled) setError(String(reason));
+      } finally {
+        refreshInFlight = false;
+      }
+    };
+    void refreshThreads();
+    const refreshTimer = connected
+      ? window.setInterval(() => void refreshThreads(), PRODUCTIVITY_REFRESH_INTERVAL_MS)
+      : undefined;
+    return () => {
+      cancelled = true;
+      if (refreshTimer !== undefined) window.clearInterval(refreshTimer);
+    };
   }, [connected]);
 
   useEffect(() => {
@@ -673,10 +695,30 @@ function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyl
     selectedThreadId.current = threadId ?? null;
     if (!threadId) return;
     let cancelled = false;
-    invoke<SmsMessage[]>("get_sms_messages", { threadId })
-      .then((cached) => { if (!cancelled && selectedThreadId.current === threadId) setMessages(cached); })
-      .catch((reason) => { if (!cancelled) setError(String(reason)); });
-    return () => { cancelled = true; };
+    let refreshInFlight = false;
+    const refreshMessages = async () => {
+      if (refreshInFlight) return;
+      refreshInFlight = true;
+      try {
+        const cached = await invoke<SmsMessage[]>("get_sms_messages", { threadId });
+        if (!cancelled && selectedThreadId.current === threadId) {
+          setMessages((current) => mergeSmsMessages(current, cached));
+          setError(null);
+        }
+      } catch (reason) {
+        if (!cancelled) setError(String(reason));
+      } finally {
+        refreshInFlight = false;
+      }
+    };
+    void refreshMessages();
+    const refreshTimer = connected
+      ? window.setInterval(() => void refreshMessages(), PRODUCTIVITY_REFRESH_INTERVAL_MS)
+      : undefined;
+    return () => {
+      cancelled = true;
+      if (refreshTimer !== undefined) window.clearInterval(refreshTimer);
+    };
   }, [connected, selectedThread?.thread_id]);
 
   useEffect(() => {
@@ -799,10 +841,30 @@ function CallsView({ styles, connected }: { styles: ReturnType<typeof useStyles>
   const lastVisibleCall = Math.min(calls.length, firstVisibleCall + visibleRows + overscan * 2);
   useEffect(() => {
     let cancelled = false;
-    invoke<CallLogEntry[]>("get_call_logs")
-      .then((cached) => { if (!cancelled) { setCalls(cached); setError(null); } })
-      .catch((reason) => { if (!cancelled) setError(String(reason)); });
-    return () => { cancelled = true; };
+    let refreshInFlight = false;
+    const refreshCalls = async () => {
+      if (refreshInFlight) return;
+      refreshInFlight = true;
+      try {
+        const cached = await invoke<CallLogEntry[]>("get_call_logs");
+        if (!cancelled) {
+          setCalls((current) => mergeCallLogs(current, cached));
+          setError(null);
+        }
+      } catch (reason) {
+        if (!cancelled) setError(String(reason));
+      } finally {
+        refreshInFlight = false;
+      }
+    };
+    void refreshCalls();
+    const refreshTimer = connected
+      ? window.setInterval(() => void refreshCalls(), PRODUCTIVITY_REFRESH_INTERVAL_MS)
+      : undefined;
+    return () => {
+      cancelled = true;
+      if (refreshTimer !== undefined) window.clearInterval(refreshTimer);
+    };
   }, [connected]);
   useEffect(() => {
     const unlisten = listen<CallLogEntry[]>("echo://call-logs-updated", (event) => {
