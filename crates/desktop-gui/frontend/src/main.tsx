@@ -584,8 +584,7 @@ function smsSubscriptionLabel(subscription: SmsSubscription) {
 }
 
 function smsSubscriptionCompactLabel(subscription: SmsSubscription) {
-  const name = subscription.display_name || subscription.carrier_name;
-  return name ? `SIM ${subscription.slot_index + 1} · ${name}` : `SIM ${subscription.slot_index + 1}`;
+  return `SIM ${subscription.slot_index + 1}`;
 }
 
 function callIdentity(call: CallLogEntry) {
