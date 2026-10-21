@@ -583,6 +583,11 @@ function smsSubscriptionLabel(subscription: SmsSubscription) {
   return `SIM ${subscription.slot_index + 1} · ${name}${carrier}`;
 }
 
+function smsSubscriptionCompactLabel(subscription: SmsSubscription) {
+  const name = subscription.display_name || subscription.carrier_name;
+  return name ? `SIM ${subscription.slot_index + 1} · ${name}` : `SIM ${subscription.slot_index + 1}`;
+}
+
 function callIdentity(call: CallLogEntry) {
   return `${call.number}\u001f${call.timestamp_unix}\u001f${call.direction}\u001f${call.duration_seconds}`;
 }
@@ -775,7 +780,7 @@ function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyl
           {!selectedThread && !composingNew && <div className="file-empty">Select a conversation.</div>}
         </div>
         <div className="message-input-container">
-          {subscriptions.length > 0 && <Dropdown className="sim-selector" aria-label="SIM for SMS" value={selectedSubscription ? smsSubscriptionLabel(selectedSubscription) : "Select SIM"} selectedOptions={selectedSubscriptionId === null ? [] : [String(selectedSubscriptionId)]} onOptionSelect={(_, data) => setSelectedSubscriptionId(data.optionValue ? Number(data.optionValue) : null)}>{subscriptions.map((subscription) => <Option key={subscription.subscription_id} value={String(subscription.subscription_id)}>{smsSubscriptionLabel(subscription)}</Option>)}</Dropdown>}
+          {subscriptions.length > 1 && <Dropdown inlinePopup appearance="outline" size="small" className="sim-selector" aria-label="SIM for SMS" title={selectedSubscription ? smsSubscriptionLabel(selectedSubscription) : "Select SIM"} value={selectedSubscription ? smsSubscriptionCompactLabel(selectedSubscription) : "Select SIM"} selectedOptions={selectedSubscriptionId === null ? [] : [String(selectedSubscriptionId)]} onOptionSelect={(_, data) => setSelectedSubscriptionId(data.optionValue ? Number(data.optionValue) : null)}>{subscriptions.map((subscription) => <Option key={subscription.subscription_id} value={String(subscription.subscription_id)}>{smsSubscriptionLabel(subscription)}</Option>)}</Dropdown>}
           <Input className="message-input" placeholder={composerPlaceholder} value={inputText} disabled={!connected || (!selectedThread && !composingNew) || !canReply} onChange={(_, data) => setInputText(data.value)} onKeyDown={(event) => { if (event.key === "Enter") void sendMessage(); }} />
           <Button appearance="subtle" icon={<Send20Filled />} aria-label="Send SMS" title="Send SMS" disabled={!connected || (!selectedThread && !composingNew) || !canReply || !inputText.trim()} onClick={() => void sendMessage()} />
         </div>
