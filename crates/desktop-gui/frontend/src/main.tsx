@@ -169,6 +169,7 @@ function App() {
   const [clipboardSync, setClipboardSyncState] = useState(
     () => window.localStorage.getItem("echo.clipboardSync") === "true",
   );
+  const [clipboardSyncReady, setClipboardSyncReady] = useState(false);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -234,9 +235,20 @@ function App() {
   }, []);
 
   useEffect(() => {
+    const legacyValue = window.localStorage.getItem("echo.clipboardSync") === "true";
+    void invoke<boolean | null>("clipboard_sync_enabled")
+      .then((persistedValue) => {
+        setClipboardSyncState(persistedValue ?? legacyValue);
+        setClipboardSyncReady(true);
+      })
+      .catch((reason) => setError(String(reason)));
+  }, []);
+
+  useEffect(() => {
+    if (!clipboardSyncReady) return;
     window.localStorage.setItem("echo.clipboardSync", String(clipboardSync));
     void invoke("set_clipboard_sync", { enabled: clipboardSync }).catch((reason) => setError(String(reason)));
-  }, [clipboardSync]);
+  }, [clipboardSync, clipboardSyncReady]);
 
   async function pair(action: "confirm_pairing" | "reject_pairing") {
     try { await invoke(action); setPairing(null); } catch (reason) { setError(String(reason)); }

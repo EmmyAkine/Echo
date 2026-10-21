@@ -32,6 +32,46 @@ struct AppState {
     notifications: Arc<NotificationStore>,
     productivity: Arc<ProductivityStore>,
     clipboard_enabled: Arc<AtomicBool>,
+    clipboard_configured: Arc<AtomicBool>,
+}
+
+fn echo_data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Echo")
+}
+
+fn clipboard_sync_setting_path() -> PathBuf {
+    echo_data_dir().join("clipboard-sync.enabled")
+}
+
+fn load_clipboard_sync_setting() -> Option<bool> {
+    let path = clipboard_sync_setting_path();
+    match std::fs::read_to_string(&path) {
+        Ok(value) => match value.trim() {
+            "true" => Some(true),
+            "false" => Some(false),
+            value => {
+                tracing::warn!(path = %path.display(), value, "clipboard sync setting is invalid");
+                None
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "clipboard sync setting could not be loaded");
+            None
+        }
+    }
+}
+
+fn persist_clipboard_sync_setting(enabled: bool) -> Result<(), String> {
+    let path = clipboard_sync_setting_path();
+    let directory = path
+        .parent()
+        .ok_or_else(|| "clipboard setting path has no parent directory".to_owned())?;
+    std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    std::fs::write(&path, enabled.to_string()).map_err(|error| error.to_string())
 }
 
 struct NotificationStore {
@@ -40,10 +80,7 @@ struct NotificationStore {
 
 impl NotificationStore {
     fn open() -> Result<Self, String> {
-        let directory = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("Echo");
+        let directory = echo_data_dir();
         std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         let connection = Connection::open(directory.join("notifications.sqlite3"))
             .map_err(|error| error.to_string())?;
@@ -316,7 +353,14 @@ fn main() {
             return;
         }
     };
-    let clipboard_enabled = Arc::new(AtomicBool::new(false));
+    let clipboard_setting = load_clipboard_sync_setting();
+    let clipboard_enabled = Arc::new(AtomicBool::new(clipboard_setting.unwrap_or(false)));
+    let clipboard_configured = Arc::new(AtomicBool::new(clipboard_setting.is_some()));
+    tracing::info!(
+        enabled = clipboard_setting.unwrap_or(false),
+        configured = clipboard_setting.is_some(),
+        "clipboard sync setting loaded"
+    );
     let clipboard_suppression = Arc::new(Mutex::new(None));
     let state = AppState {
         core: core.clone(),
@@ -326,6 +370,7 @@ fn main() {
         notifications: notifications.clone(),
         productivity: productivity.clone(),
         clipboard_enabled: clipboard_enabled.clone(),
+        clipboard_configured,
     };
 
     tauri::Builder::default()
@@ -617,14 +662,20 @@ fn restart_connection(state: tauri::State<'_, AppState>) -> Result<String, Strin
 }
 
 #[tauri::command]
-fn set_clipboard_sync(enabled: bool, state: tauri::State<'_, AppState>) {
+fn set_clipboard_sync(enabled: bool, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    persist_clipboard_sync_setting(enabled)?;
     state.clipboard_enabled.store(enabled, Ordering::Relaxed);
+    state.clipboard_configured.store(true, Ordering::Relaxed);
     tracing::info!(enabled, "clipboard sync setting changed");
+    Ok(())
 }
 
 #[tauri::command]
-fn clipboard_sync_enabled(state: tauri::State<'_, AppState>) -> bool {
-    state.clipboard_enabled.load(Ordering::Relaxed)
+fn clipboard_sync_enabled(state: tauri::State<'_, AppState>) -> Option<bool> {
+    state
+        .clipboard_configured
+        .load(Ordering::Relaxed)
+        .then(|| state.clipboard_enabled.load(Ordering::Relaxed))
 }
 
 fn start_clipboard_watcher(
