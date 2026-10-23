@@ -22,6 +22,16 @@ struct ShellLogBuffer {
 impl ShellLogBuffer {
     fn push(&self, line: String) {
         if let Ok(mut lines) = self.lines.lock() {
+            if let Some(key) = transfer_progress_key(&line) {
+                if let Some(previous) = lines
+                    .iter_mut()
+                    .rev()
+                    .find(|previous| transfer_progress_key(previous) == Some(key))
+                {
+                    *previous = line;
+                    return;
+                }
+            }
             // Keep terminal output bounded if the GUI emits a burst while the
             // user is composing a command.
             if lines.len() >= 256 {
@@ -76,9 +86,9 @@ async fn main() {
             simulate_phone(&app).await;
             0
         }
-        Some("--status") | None => dispatch(ControlCommand::Status, json_output),
+        Some("--status") | None => dispatch(ControlCommand::Status, json_output, true),
         Some("--list") => match args.get(1) {
-            Some(path) => dispatch(ControlCommand::List { path: path.clone() }, json_output),
+            Some(path) => dispatch(ControlCommand::List { path: path.clone() }, json_output, true),
             None => {
                 eprintln!("usage: desktop-cli --list <remote-path>");
                 2
@@ -88,7 +98,7 @@ async fn main() {
             Some(path) => dispatch(ControlCommand::Push {
                 path: PathBuf::from(path),
                 remote_path: args.get(2).cloned().unwrap_or_default(),
-            }, json_output),
+            }, json_output, true),
             None => {
                 eprintln!("usage: desktop-cli --push <local-file>");
                 2
@@ -98,7 +108,7 @@ async fn main() {
             Some(remote_path) => dispatch(ControlCommand::Pull {
                 remote_path: remote_path.clone(),
                 local_path: args.get(2).map(PathBuf::from),
-            }, json_output),
+            }, json_output, true),
             None => {
                 eprintln!("usage: desktop-cli --pull <remote-path> [local-path]");
                 2
@@ -116,7 +126,7 @@ async fn main() {
                         "--transfer-resume" => ControlCommand::TransferResume { transfer_id },
                         "--transfer-cancel" => ControlCommand::TransferCancel { transfer_id },
                         _ => unreachable!(),
-                    }, json_output),
+                    }, json_output, true),
                     Err(error) => {
                         eprintln!("invalid transfer id: {error}");
                         2
@@ -186,9 +196,9 @@ fn init_tracing(shell_mode: bool) -> Option<ShellLogBuffer> {
     }
 }
 
-fn dispatch(command: ControlCommand, json_output: bool) -> i32 {
+fn dispatch(command: ControlCommand, json_output: bool, show_progress: bool) -> i32 {
     let command_name = command_name(&command);
-    if matches!(command, ControlCommand::Push { .. } | ControlCommand::Pull { .. }) {
+    if show_progress && matches!(command, ControlCommand::Push { .. } | ControlCommand::Pull { .. }) {
         start_one_shot_event_monitor(json_output);
     }
     match local_control::send_command(&command) {
@@ -251,7 +261,9 @@ fn start_one_shot_event_monitor(json_output: bool) {
                 let mut line = String::new();
                 match std::io::BufRead::read_line(&mut reader, &mut line) {
                     Ok(0) | Err(_) => return,
-                    Ok(_) if !json_output => println!("{}", format_event_line(&line)),
+                    Ok(_) if !json_output && should_display_event(&line) => {
+                        println!("{}", format_event_line(&line))
+                    }
                     Ok(_) => {}
                 }
             }
@@ -510,15 +522,18 @@ async fn run_shell(logs: ShellLogBuffer) {
     print_prompt();
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        logs.drain_to_stdout();
+        if line.trim().is_empty() {
+            continue;
+        }
         match parse_shell_command(&line) {
             Ok(ShellCommand::Command(command)) => {
-                let _ = dispatch(command, false);
+                let _ = dispatch(command, false, false);
             }
             Ok(ShellCommand::Help) => print_shell_help(),
             Ok(ShellCommand::Quit) => break,
             Err(error) => println!("{}", colorize_shell_line(&error, colors_enabled())),
         }
+        logs.drain_to_stdout();
         print_prompt();
     }
 }
@@ -538,7 +553,8 @@ fn start_event_monitor(logs: ShellLogBuffer) {
                 let mut line = String::new();
                 match std::io::BufRead::read_line(&mut reader, &mut line) {
                     Ok(0) => return,
-                    Ok(_) => logs.push(format_event_line(&line)),
+                    Ok(_) if should_display_event(&line) => logs.push(format_event_line(&line)),
+                    Ok(_) => {}
                     Err(error) => {
                         logs.push(format!("event monitor stopped: {error}"));
                         return;
@@ -556,10 +572,16 @@ fn format_event_line(line: &str) -> String {
     match kind.as_str() {
         "STATE_CHANGED" => format!("state: {}", fields.first().cloned().unwrap_or_default()),
         "TRANSFER_PROGRESS" if fields.len() >= 3 => {
-            format!(
-                "transfer {}: {} / {} bytes",
-                fields[0], fields[1], fields[2]
-            )
+            match (fields[1].parse::<u64>(), fields[2].parse::<u64>()) {
+                (Ok(done), Ok(total)) if total > 0 => format!(
+                    "transfer {}: {} / {} ({:.1}%)",
+                    fields[0],
+                    format_size(done),
+                    format_size(total),
+                    (done as f64 / total as f64 * 100.0).min(100.0)
+                ),
+                _ => format!("transfer {}: {} / {}", fields[0], fields[1], fields[2]),
+            }
         }
         "TRANSFER_COMPLETE" => format!(
             "transfer {} complete",
@@ -575,6 +597,18 @@ fn format_event_line(line: &str) -> String {
         }
         _ => format!("event {kind}: {}", fields.join(" | ")),
     }
+}
+
+fn should_display_event(line: &str) -> bool {
+    let Some((kind, _)) = local_control::decode_event_fields(line) else {
+        return true;
+    };
+    !matches!(kind.as_str(), "LOG" | "DIRECTORY_LISTING")
+}
+
+fn transfer_progress_key(line: &str) -> Option<&str> {
+    let line = line.strip_prefix("transfer ")?;
+    line.split_once(": ").map(|(transfer_id, _)| transfer_id)
 }
 
 fn parse_shell_command(line: &str) -> Result<ShellCommand, String> {
@@ -808,5 +842,28 @@ mod tests {
         let response = local_control::response_ok("request_id=test state=Connected control=3");
         let output = format_response(&response, "status", true);
         assert!(!output.contains('\x1b'));
+    }
+
+    #[test]
+    fn shell_hides_background_telemetry_and_raw_listing_events() {
+        assert!(!should_display_event("EVENT\tLOG\ttelemetry"));
+        assert!(!should_display_event("EVENT\tDIRECTORY_LISTING\t/path\t[]"));
+        assert!(should_display_event("EVENT\tTRANSFER_COMPLETE\tid"));
+    }
+
+    #[test]
+    fn shell_progress_key_identifies_one_transfer() {
+        assert_eq!(
+            transfer_progress_key("transfer abc: 65536 / 100000 bytes"),
+            Some("abc")
+        );
+        assert_eq!(transfer_progress_key("transfer abc complete"), None);
+    }
+
+    #[test]
+    fn transfer_progress_is_human_readable() {
+        let output = format_event_line("EVENT\tTRANSFER_PROGRESS\tabc\t5242880\t10485760");
+        assert!(output.contains("5.0 MB / 10.0 MB (50.0%)"));
+        assert!(!output.contains("5242880 / 10485760 bytes"));
     }
 }
