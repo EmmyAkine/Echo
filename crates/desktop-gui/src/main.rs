@@ -1719,6 +1719,29 @@ fn incoming_receive_dir() -> PathBuf {
         })
 }
 
+fn collision_free_destination(directory: &Path, name: &Path) -> PathBuf {
+    let stem = name
+        .file_stem()
+        .map(|value| value.to_string_lossy().into_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "download".to_owned());
+    let extension = name
+        .extension()
+        .map(|value| format!(".{}", value.to_string_lossy()))
+        .unwrap_or_default();
+    let candidate = directory.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    for index in 1..=10_000 {
+        let candidate = directory.join(format!("{stem} ({index}){extension}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    directory.join(format!("{stem} ({}){extension}", Uuid::new_v4()))
+}
+
 fn start_pull(
     core: &EchoApp,
     remote_path: String,
@@ -1982,7 +2005,7 @@ fn apply_pull_event(event: &Event, pull_state: &mut Option<PullState>) {
                 *pull_state = None;
                 return;
             };
-            let destination = state.local_dir.join(name);
+            let destination = collision_free_destination(&state.local_dir, Path::new(&name));
             match std::fs::rename(&source_path, &destination) {
                 Ok(()) => match std::fs::metadata(&destination) {
                     Ok(metadata)
@@ -2593,5 +2616,19 @@ mod tests {
             "WhatsApp \u{2022} Ada"
         );
         assert_eq!(native_notification_title("", ""), "Echo Phone");
+    }
+
+    #[test]
+    fn download_collision_gets_numbered_name() {
+        let directory = std::env::temp_dir().join(format!("echo-cli-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("photo.jpg"), b"existing").unwrap();
+        std::fs::write(directory.join("photo (1).jpg"), b"existing").unwrap();
+
+        assert_eq!(
+            collision_free_destination(&directory, Path::new("photo.jpg")),
+            directory.join("photo (2).jpg")
+        );
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

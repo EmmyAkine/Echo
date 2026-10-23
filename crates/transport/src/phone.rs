@@ -15,7 +15,7 @@ use protocol::{
 };
 use rustls::ServerConfig;
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Cursor;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -132,6 +132,31 @@ fn directory_entries(path: &str) -> std::io::Result<Vec<protocol::DirEntry>> {
     Ok(entries)
 }
 
+fn collision_free_path(directory: &std::path::Path, name: &str) -> PathBuf {
+    let source = PathBuf::from(name);
+    let stem = source
+        .file_stem()
+        .map(|value| value.to_string_lossy().into_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "received".to_owned());
+    let extension = source
+        .extension()
+        .map(|value| format!(".{}", value.to_string_lossy()))
+        .unwrap_or_default();
+
+    let candidate = directory.join(name);
+    if !candidate.exists() && !candidate.with_extension("echo-part").exists() {
+        return candidate;
+    }
+    for index in 1..=10_000 {
+        let candidate = directory.join(format!("{stem} ({index}){extension}"));
+        if !candidate.exists() && !candidate.with_extension("echo-part").exists() {
+            return candidate;
+        }
+    }
+    directory.join(format!("{stem} ({}){extension}", uuid::Uuid::new_v4()))
+}
+
 fn incoming_transfer_paths(path: &str) -> std::io::Result<(PathBuf, PathBuf)> {
     let configured_base = std::env::var_os("ECHO_PHONE_RECEIVE_DIR").map(PathBuf::from);
     let base = configured_base.clone().unwrap_or_else(default_receive_dir);
@@ -157,7 +182,7 @@ fn incoming_transfer_paths(path: &str) -> std::io::Result<(PathBuf, PathBuf)> {
         base
     };
     std::fs::create_dir_all(&final_dir)?;
-    let final_path = final_dir.join(name);
+    let final_path = collision_free_path(&final_dir, &name);
     let temp_path = final_path.with_extension("echo-part");
     Ok((final_path, temp_path))
 }
@@ -1090,7 +1115,11 @@ async fn handle_phone_connection(
                     path,
                     size_bytes,
                 }) => match incoming_transfer_paths(&path).and_then(|(final_path, temp_path)| {
-                    File::create(&temp_path).map(|file| (final_path, temp_path, file))
+                    OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&temp_path)
+                        .map(|file| (final_path, temp_path, file))
                 }) {
                     Ok((final_path, temp_path, file)) => {
                         tracing::info!(
@@ -1357,4 +1386,24 @@ async fn reply_to_discovery(
         tracing::warn!(error = %e, "failed to send DeviceInfo broadcast reply");
     }
     tracing::info!("sent DeviceInfo reply (unicast + LAN broadcast fallback)");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incoming_path_avoids_existing_file_and_temp_file() {
+        let directory =
+            std::env::temp_dir().join(format!("echo-phone-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("photo.jpg"), b"existing").unwrap();
+        std::fs::write(directory.join("photo (1).echo-part"), b"partial").unwrap();
+
+        assert_eq!(
+            collision_free_path(&directory, "photo.jpg"),
+            directory.join("photo (2).jpg")
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
 }
