@@ -51,8 +51,12 @@ file remain within the local-user trust boundary.
 ## Exit codes
 
 Human mode renders status and directory listings as readable summaries and
-tables. Add `--json` to emit a versioned machine-readable envelope. Progress is
-never written to stdout in JSON mode.
+tables, with colored headings, success states, warnings, and failures when the
+output is an interactive terminal. Add `--json` to emit a versioned
+machine-readable envelope. Progress is never written to stdout in JSON mode.
+Color is automatically disabled for redirected output; set `NO_COLOR=1` (or
+`ECHO_NO_COLOR=1`) to disable it explicitly. The interactive shell uses an
+`echo>` prompt and colored event lines.
 
 | Code | Meaning |
 | ---: | --- |

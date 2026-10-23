@@ -7,7 +7,7 @@
 use desktop_core::identity::{FileIdentityStore, FileKeyStore};
 use desktop_core::local_control::{self, ControlCommand};
 use desktop_core::EchoApp;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,7 +36,7 @@ impl ShellLogBuffer {
             return;
         };
         for line in lines.drain(..) {
-            print!("{line}");
+            print!("{}", colorize_shell_line(&line, colors_enabled()));
             if !line.ends_with('\n') {
                 println!();
             }
@@ -276,7 +276,7 @@ fn classify_response_error(response: &str) -> i32 {
 }
 
 fn format_response(response: &str, command: &str, json_output: bool) -> String {
-    if let Some(message) = local_control::decode_response_message(response) {
+    let rendered = if let Some(message) = local_control::decode_response_message(response) {
         if response.starts_with("OK\t") {
             render_success(command, &message, json_output)
         } else {
@@ -285,6 +285,73 @@ fn format_response(response: &str, command: &str, json_output: bool) -> String {
         }
     } else {
         render_error(command, "INVALID_RESPONSE", "The GUI returned an invalid response.", json_output)
+    };
+    if json_output {
+        rendered
+    } else {
+        colorize_human_output(&rendered, colors_enabled())
+    }
+}
+
+const RESET: &str = "\x1b[0m";
+const BOLD: &str = "\x1b[1m";
+const CYAN: &str = "\x1b[36m";
+const GREEN: &str = "\x1b[32m";
+const YELLOW: &str = "\x1b[33m";
+const RED: &str = "\x1b[31m";
+const DIM: &str = "\x1b[2m";
+
+fn colors_enabled() -> bool {
+    io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none()
+        && std::env::var_os("ECHO_NO_COLOR").is_none()
+}
+
+fn colorize_human_output(output: &str, enabled: bool) -> String {
+    if !enabled {
+        return output.to_owned();
+    }
+    output
+        .lines()
+        .map(|line| {
+            if line.starts_with("Error [") {
+                format!("{RED}{BOLD}{line}{RESET}")
+            } else if line.starts_with("Next step:") {
+                format!("{YELLOW}{line}{RESET}")
+            } else if line.starts_with("Echo Status") || line.starts_with("Remote directory") {
+                format!("{CYAN}{BOLD}{line}{RESET}")
+            } else if line.starts_with("Upload complete") || line.starts_with("Download complete") {
+                format!("{GREEN}{BOLD}{line}{RESET}")
+            } else if line.starts_with("TYPE") {
+                format!("{BOLD}{line}{RESET}")
+            } else if line.contains("Connected") || line.contains("ready") {
+                format!("{GREEN}{line}{RESET}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn colorize_shell_line(line: &str, enabled: bool) -> String {
+    if !enabled {
+        return line.to_owned();
+    }
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let styled = if trimmed.contains("failed") || trimmed.contains("unavailable") {
+        format!("{RED}{trimmed}{RESET}")
+    } else if trimmed.contains("complete") || trimmed.contains("Connected") {
+        format!("{GREEN}{trimmed}{RESET}")
+    } else if trimmed.starts_with("state:") {
+        format!("{CYAN}{trimmed}{RESET}")
+    } else {
+        format!("{DIM}{trimmed}{RESET}")
+    };
+    if line.ends_with('\n') {
+        format!("{styled}\n")
+    } else {
+        styled
     }
 }
 
@@ -434,7 +501,10 @@ enum ShellCommand {
 }
 
 async fn run_shell(logs: ShellLogBuffer) {
-    println!("Echo dev shell connected to the running desktop GUI.");
+    println!("{}", colorize_human_output(
+        "Echo dev shell connected to the running desktop GUI.",
+        colors_enabled(),
+    ));
     start_event_monitor(logs.clone());
     print_shell_help();
     print_prompt();
@@ -447,7 +517,7 @@ async fn run_shell(logs: ShellLogBuffer) {
             }
             Ok(ShellCommand::Help) => print_shell_help(),
             Ok(ShellCommand::Quit) => break,
-            Err(error) => println!("{error}"),
+            Err(error) => println!("{}", colorize_shell_line(&error, colors_enabled())),
         }
         print_prompt();
     }
@@ -593,18 +663,16 @@ fn shell_words(line: &str) -> Result<Vec<String>, String> {
 }
 
 fn print_shell_help() {
-    println!("commands:");
-    println!("  list <remote-path>");
-    println!("  pull <remote-path> [local-path]");
-    println!("  push <local-path> [remote-path]");
-    println!("  status");
-    println!("  transfer <status|pause|resume|cancel> <transfer-id>");
-    println!("  help");
-    println!("  quit");
+    let help = "commands:\n  list <remote-path>\n  pull <remote-path> [local-path]\n  push <local-path> [remote-path]\n  status\n  transfer <status|pause|resume|cancel> <transfer-id>\n  help\n  quit";
+    println!("{}", colorize_human_output(help, colors_enabled()));
 }
 
 fn print_prompt() {
-    print!("$ ");
+    if colors_enabled() {
+        print!("{GREEN}echo>{RESET} ");
+    } else {
+        print!("echo> ");
+    }
     let _ = io::stdout().flush();
 }
 
@@ -724,5 +792,21 @@ mod tests {
         assert!(output.contains("Transfer ID"));
         assert!(output.contains("550e8400-e29b-41d4-a716-446655440000"));
         assert!(!output.contains("request_id="));
+    }
+
+    #[test]
+    fn human_output_can_be_colored_without_changing_no_color_text() {
+        let plain = "Echo Status\n\nAndroid       Connected\n\nAndroid is ready.";
+        let colored = colorize_human_output(plain, true);
+        assert!(colored.contains("\x1b[1mEcho Status\x1b[0m"));
+        assert!(colored.contains("\x1b[32mAndroid       Connected\x1b[0m"));
+        assert_eq!(colorize_human_output(plain, false), plain);
+    }
+
+    #[test]
+    fn json_output_never_contains_terminal_escape_codes() {
+        let response = local_control::response_ok("request_id=test state=Connected control=3");
+        let output = format_response(&response, "status", true);
+        assert!(!output.contains('\x1b'));
     }
 }
