@@ -665,23 +665,37 @@ fn shell_words(line: &str) -> Result<Vec<String>, String> {
     let mut current = String::new();
     let mut quote = None;
     let mut escaped = false;
-    for ch in line.chars() {
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
         if escaped {
             current.push(ch);
             escaped = false;
             continue;
         }
-        match (quote, ch) {
-            (_, '\\') => escaped = true,
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), c) => current.push(c),
-            (None, '\'' | '"') => quote = Some(ch),
-            (None, c) if c.is_whitespace() => {
-                if !current.is_empty() {
-                    words.push(std::mem::take(&mut current));
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some('"') if ch == '\\' => {
+                if matches!(chars.peek(), Some('"') | Some('\\')) {
+                    escaped = true;
+                } else {
+                    current.push('\\');
                 }
             }
-            (None, c) => current.push(c),
+            Some(_) => current.push(ch),
+            None => match ch {
+                '\\' if matches!(
+                    chars.peek(),
+                    Some(' ') | Some('\t') | Some('\\') | Some('"') | Some('\'')
+                ) => escaped = true,
+                '\\' => current.push('\\'),
+                '\'' | '"' => quote = Some(ch),
+                c if c.is_whitespace() => {
+                    if !current.is_empty() {
+                        words.push(std::mem::take(&mut current));
+                    }
+                }
+                c => current.push(c),
+            },
         }
     }
     if escaped {
@@ -778,6 +792,18 @@ mod tests {
                 "push",
                 r#"C:\Users\Ada Lovelace\photo.jpg"#,
                 "/Download/My Photos/photo.jpg",
+            ]
+        );
+    }
+
+    #[test]
+    fn shell_words_preserves_single_backslashes_in_windows_paths() {
+        assert_eq!(
+            shell_words(r#"push "C:\Users\Emmy2\Downloads\Echo Phone Downloads\HS\_Tools\_3.5.1.exe""#)
+                .unwrap(),
+            vec![
+                "push",
+                r#"C:\Users\Emmy2\Downloads\Echo Phone Downloads\HS\_Tools\_3.5.1.exe"#
             ]
         );
     }
