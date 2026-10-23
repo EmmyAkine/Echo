@@ -12,6 +12,7 @@ cargo run -p desktop-cli -- --status
 cargo run -p desktop-cli -- --list "/storage/emulated/0"
 cargo run -p desktop-cli -- --push "C:\Users\Ada Lovelace\photo.jpg"
 cargo run -p desktop-cli -- --pull "/storage/emulated/0/photo.jpg"
+cargo run -p desktop-cli -- --pull "/storage/emulated/0/photo.jpg" --background
 cargo run -p desktop-cli -- --shell
 cargo run -p desktop-cli -- --status --json
 ```
@@ -33,6 +34,12 @@ desktop-cli --transfer-pause <transfer-id>
 desktop-cli --transfer-resume <transfer-id>
 desktop-cli --transfer-cancel <transfer-id>
 ```
+
+`push` and `pull` wait for completion by default and show live progress. Add
+`--background` (or `--async`) to return immediately with a transfer ID. The
+interactive shell starts transfers in the background so `transfer status`,
+`transfer pause`, `transfer resume`, and `transfer cancel` remain available at
+the prompt.
 
 ## Control protocol
 

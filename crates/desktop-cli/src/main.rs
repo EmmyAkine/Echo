@@ -95,20 +95,28 @@ async fn main() {
             }
         },
         Some("--push") | Some("--send-to-phone") => match args.get(1) {
-            Some(path) => dispatch(ControlCommand::Push {
-                path: PathBuf::from(path),
-                remote_path: args.get(2).cloned().unwrap_or_default(),
-            }, json_output, true),
+            Some(path) => {
+                let extra: Vec<&String> = args.iter().skip(2).filter(|arg| !is_background_arg(arg)).collect();
+                dispatch(ControlCommand::Push {
+                    path: PathBuf::from(path),
+                    remote_path: extra.first().map(|value| (*value).clone()).unwrap_or_default(),
+                    wait_for_completion: !args.iter().any(is_background_arg),
+                }, json_output, true)
+            }
             None => {
                 eprintln!("usage: desktop-cli --push <local-file>");
                 2
             }
         },
         Some("--pull") => match args.get(1) {
-            Some(remote_path) => dispatch(ControlCommand::Pull {
-                remote_path: remote_path.clone(),
-                local_path: args.get(2).map(PathBuf::from),
-            }, json_output, true),
+            Some(remote_path) => {
+                let extra: Vec<&String> = args.iter().skip(2).filter(|arg| !is_background_arg(arg)).collect();
+                dispatch(ControlCommand::Pull {
+                    remote_path: remote_path.clone(),
+                    local_path: extra.first().map(|value| PathBuf::from((*value).clone())),
+                    wait_for_completion: !args.iter().any(is_background_arg),
+                }, json_output, true)
+            }
             None => {
                 eprintln!("usage: desktop-cli --pull <remote-path> [local-path]");
                 2
@@ -198,7 +206,7 @@ fn init_tracing(shell_mode: bool) -> Option<ShellLogBuffer> {
 
 fn dispatch(command: ControlCommand, json_output: bool, show_progress: bool) -> i32 {
     let command_name = command_name(&command);
-    if show_progress && matches!(command, ControlCommand::Push { .. } | ControlCommand::Pull { .. }) {
+    if show_progress && transfer_waits(&command) {
         start_one_shot_event_monitor(json_output);
     }
     match local_control::send_command(&command) {
@@ -225,6 +233,24 @@ fn dispatch(command: ControlCommand, json_output: bool, show_progress: bool) -> 
             println!("{}", render_error(command_name, "INTERNAL_ERROR", &format!("Desktop command failed: {e}"), json_output));
             1
         }
+    }
+}
+
+fn is_background_arg(arg: &String) -> bool {
+    matches!(arg.as_str(), "--background" | "--async")
+}
+
+fn transfer_waits(command: &ControlCommand) -> bool {
+    match command {
+        ControlCommand::Push {
+            wait_for_completion,
+            ..
+        }
+        | ControlCommand::Pull {
+            wait_for_completion,
+            ..
+        } => *wait_for_completion,
+        _ => false,
     }
 }
 
@@ -279,7 +305,7 @@ fn classify_response_error(response: &str) -> i32 {
     match error_code(&message) {
         "DEVICE_DISCONNECTED" => 4,
         "PERMISSION_DENIED" => 5,
-        "LOCAL_NOT_FOUND" | "REMOTE_NOT_FOUND" | "INVALID_PATH" => 6,
+        "LOCAL_NOT_FOUND" | "REMOTE_NOT_FOUND" | "NOT_A_FILE" | "INVALID_PATH" => 6,
         "TRANSFER_FAILED" | "TRANSFER_NOT_FOUND" => 7,
         "PROTOCOL_ERROR" => 8,
         "TRANSFER_CANCELED" => 9,
@@ -418,8 +444,9 @@ fn render_success(command: &str, message: &str, json_output: bool) -> String {
                 }).to_string();
             }
             return format!(
-                "{} complete\n\nTransfer ID   {transfer_id}\nState         {state}\nDetails       {details}",
-                if command == "push" { "Upload" } else { "Download" }
+                "{} {}\n\nTransfer ID   {transfer_id}\nState         {state}\nDetails       {details}",
+                if command == "push" { "Upload" } else { "Download" },
+                if state == "running" { "started" } else { "complete" }
             );
         }
     }
@@ -486,7 +513,8 @@ fn error_code(message: &str) -> &'static str {
     let message = message.to_ascii_lowercase();
     if message.contains("not actively connected") || message.contains("phone disconnected") { "DEVICE_DISCONNECTED" }
     else if message.contains("permission denied") || message.contains("access is denied") { "PERMISSION_DENIED" }
-    else if message.contains("not found") || message.contains("cannot find") || message.contains("no such file") { if message.contains("remote") || message.contains("pull") { "REMOTE_NOT_FOUND" } else { "LOCAL_NOT_FOUND" } }
+    else if message.contains("is a directory") || message.contains("not a file") { "NOT_A_FILE" }
+    else if message.contains("not found") || message.contains("cannot find") || message.contains("no such file") { if message.contains("remote") || message.contains("pull") || message.contains("list directory") { "REMOTE_NOT_FOUND" } else { "LOCAL_NOT_FOUND" } }
     else if message.contains("path") || message.contains("directory") { "INVALID_PATH" }
     else if message.contains("canceled") || message.contains("cancelled") { "TRANSFER_CANCELED" }
     else if message.contains("transfer") || message.contains("push") || message.contains("pull") { "TRANSFER_FAILED" }
@@ -503,7 +531,7 @@ fn render_error(command: &str, code: &str, message: &str, json_output: bool) -> 
 }
 
 fn error_next_step(code: &str) -> &'static str {
-    match code { "GUI_UNAVAILABLE" => "Start Echo Desktop and try again.", "REMOTE_NOT_FOUND" | "LOCAL_NOT_FOUND" => "Check the path and try again.", "DEVICE_DISCONNECTED" => "Check Android connectivity and retry.", "PERMISSION_DENIED" => "Check Echo and filesystem permissions.", "TRANSFER_CANCELED" => "Start the transfer again if needed.", _ => "Check the command output and retry if appropriate." }
+    match code { "GUI_UNAVAILABLE" => "Start Echo Desktop and try again.", "REMOTE_NOT_FOUND" | "LOCAL_NOT_FOUND" => "Check the path and try again.", "NOT_A_FILE" => "Specify a file path, not a directory.", "DEVICE_DISCONNECTED" => "Check Android connectivity and retry.", "PERMISSION_DENIED" => "Check Echo and filesystem permissions.", "TRANSFER_CANCELED" => "Start the transfer again if needed.", _ => "Check the command output and retry if appropriate." }
 }
 
 enum ShellCommand {
@@ -631,6 +659,7 @@ fn parse_shell_command(line: &str) -> Result<ShellCommand, String> {
             Ok(ShellCommand::Command(ControlCommand::Push {
                 path: PathBuf::from(local_path),
                 remote_path,
+                wait_for_completion: false,
             }))
         }
         "pull" if args.len() >= 2 => {
@@ -639,6 +668,7 @@ fn parse_shell_command(line: &str) -> Result<ShellCommand, String> {
             Ok(ShellCommand::Command(ControlCommand::Pull {
                 remote_path: remote_path.clone(),
                 local_path: (!local_path.is_empty()).then_some(PathBuf::from(local_path)),
+                wait_for_completion: false,
             }))
         }
         "transfer" if args.len() == 3 => {
@@ -729,6 +759,7 @@ fn print_help() {
     println!("       desktop-cli --list <remote-path>");
     println!("       desktop-cli --pull <remote-path> [local-path]");
     println!("       desktop-cli --push <local-path> [remote-path]");
+    println!("       add --background for non-blocking transfers");
     println!("       desktop-cli --json <command> ...");
     println!("       desktop-cli --transfer-status <transfer-id>");
     println!("       desktop-cli --transfer-pause <transfer-id>");

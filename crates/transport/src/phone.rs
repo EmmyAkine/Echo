@@ -702,7 +702,16 @@ async fn handle_phone_connection(
                 }
                 Ok(Event::FileRequestReceived { transfer_id, path }) => {
                     match std::fs::File::open(&path).and_then(|file| {
-                        file.metadata().map(|metadata| (file, metadata.len()))
+                        file.metadata().and_then(|metadata| {
+                            if metadata.is_file() {
+                                Ok((file, metadata.len()))
+                            } else {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::IsADirectory,
+                                    "remote path is not a file",
+                                ))
+                            }
+                        })
                     }) {
                         Ok((file, size_bytes)) => {
                             let offer_path = path.clone();

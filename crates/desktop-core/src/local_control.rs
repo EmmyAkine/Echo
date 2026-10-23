@@ -33,10 +33,12 @@ pub enum ControlCommand {
     Push {
         path: PathBuf,
         remote_path: String,
+        wait_for_completion: bool,
     },
     Pull {
         remote_path: String,
         local_path: Option<PathBuf>,
+        wait_for_completion: bool,
     },
     TransferStatus { transfer_id: uuid::Uuid },
     TransferPause { transfer_id: uuid::Uuid },
@@ -61,25 +63,32 @@ impl ControlCommand {
                 path,
                 max_dimension,
             } => format!("THUMBNAIL\t{max_dimension}\t{}\n", escape(path)),
-            ControlCommand::Push { path, remote_path } => {
+            ControlCommand::Push {
+                path,
+                remote_path,
+                wait_for_completion,
+            } => {
                 format!(
-                    "PUSH\t{}\t{}\n",
+                    "PUSH\t{}\t{}\t{}\n",
                     escape(&path.to_string_lossy()),
-                    escape(remote_path)
+                    escape(remote_path),
+                    if *wait_for_completion { "wait" } else { "background" }
                 )
             }
             ControlCommand::Pull {
                 remote_path,
                 local_path,
+                wait_for_completion,
             } => format!(
-                "PULL\t{}\t{}\n",
+                "PULL\t{}\t{}\t{}\n",
                 escape(remote_path),
                 escape(
                     &local_path
                         .as_ref()
                         .map(|path| path.to_string_lossy().into_owned())
                         .unwrap_or_default(),
-                )
+                ),
+                if *wait_for_completion { "wait" } else { "background" },
             ),
             ControlCommand::TransferStatus { transfer_id } => {
                 format!("TRANSFER_STATUS\t{transfer_id}\n")
@@ -110,13 +119,18 @@ impl ControlCommand {
             Some("PING" | "STATUS" | "SUBSCRIBE" | "SHUTDOWN" | "PAIR_CONFIRM" | "PAIR_REJECT") => 1,
             Some("LIST") => 2,
             Some("THUMBNAIL") => 3,
-            Some("PUSH" | "PULL") => 3,
+            Some("PUSH" | "PULL") => 0,
             Some("TRANSFER_STATUS" | "TRANSFER_PAUSE" | "TRANSFER_RESUME" | "TRANSFER_CANCEL") => 2,
             Some("PACKET") => 2,
             Some(_) => return Err("invalid control command shape".to_owned()),
             None => return Err("empty command".to_owned()),
         };
-        if fields.len() != expected {
+        let valid_shape = if matches!(fields.first().copied(), Some("PUSH" | "PULL")) {
+            matches!(fields.len(), 3 | 4)
+        } else {
+            fields.len() == expected
+        };
+        if !valid_shape {
             return Err("invalid control command field count".to_owned());
         }
         let mut parts = fields.into_iter();
@@ -141,6 +155,7 @@ impl ControlCommand {
             Some("PUSH") => Ok(ControlCommand::Push {
                 path: PathBuf::from(unescape(parts.next().ok_or("PUSH missing local path")?)?),
                 remote_path: unescape(parts.next().ok_or("PUSH missing remote path")?)?,
+                wait_for_completion: parse_wait_mode(parts.next())?,
             }),
             Some("PULL") => {
                 let remote_path = unescape(parts.next().ok_or("PULL missing remote path")?)?;
@@ -148,6 +163,7 @@ impl ControlCommand {
                 Ok(ControlCommand::Pull {
                     remote_path,
                     local_path: (!local_path.is_empty()).then_some(PathBuf::from(local_path)),
+                    wait_for_completion: parse_wait_mode(parts.next())?,
                 })
             }
             Some("TRANSFER_STATUS") => Ok(ControlCommand::TransferStatus {
@@ -419,6 +435,14 @@ fn parse_transfer_id(value: &str) -> Result<uuid::Uuid, String> {
     uuid::Uuid::parse_str(value).map_err(|error| format!("invalid transfer id: {error}"))
 }
 
+fn parse_wait_mode(value: Option<&str>) -> Result<bool, String> {
+    match value {
+        None | Some("wait") => Ok(true),
+        Some("background") => Ok(false),
+        Some(other) => Err(format!("invalid transfer mode {other}")),
+    }
+}
+
 fn decode_prefixed_payload(line: &str, prefix: &str) -> Option<String> {
     line.trim_end_matches(['\r', '\n'])
         .strip_prefix(prefix)
@@ -528,5 +552,30 @@ mod tests {
     #[test]
     fn extra_command_fields_are_rejected() {
         assert!(ControlCommand::parse("STATUS\tunexpected\n").is_err());
+    }
+
+    #[test]
+    fn background_transfer_mode_round_trips() {
+        let command = ControlCommand::Pull {
+            remote_path: "/storage/emulated/0/Download/file.bin".to_owned(),
+            local_path: None,
+            wait_for_completion: false,
+        };
+        let parsed = ControlCommand::parse(&command.to_line()).unwrap();
+        assert!(matches!(
+            parsed,
+            ControlCommand::Pull {
+                wait_for_completion: false,
+                ..
+            }
+        ));
+        let legacy = ControlCommand::parse("PULL\t/remote/file\t\n").unwrap();
+        assert!(matches!(
+            legacy,
+            ControlCommand::Pull {
+                wait_for_completion: true,
+                ..
+            }
+        ));
     }
 }

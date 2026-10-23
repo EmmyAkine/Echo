@@ -870,6 +870,7 @@ fn push_file(
         ControlCommand::Push {
             path: PathBuf::from(path),
             remote_path: remote_path.unwrap_or_default(),
+            wait_for_completion: true,
         },
     )
 }
@@ -1410,13 +1411,32 @@ fn handle_command(
             ControlCommand::SendPacket { packet } => {
                 send_packet_response(core, packet, response, "packet sent")
             }
-            ControlCommand::Push { path, remote_path } => {
-                start_push(core, &path, remote_path, response, push_state)
+            ControlCommand::Push {
+                path,
+                remote_path,
+                wait_for_completion,
+            } => {
+                start_push(
+                    core,
+                    &path,
+                    remote_path,
+                    response,
+                    push_state,
+                    wait_for_completion,
+                )
             }
             ControlCommand::Pull {
                 remote_path,
                 local_path,
-            } => start_pull(core, remote_path, local_path, response, pull_state, true),
+                wait_for_completion,
+            } => start_pull(
+                core,
+                remote_path,
+                local_path,
+                response,
+                pull_state,
+                wait_for_completion,
+            ),
             ControlCommand::TransferStatus { transfer_id } => {
                 report_transfer_status(transfer_id, push_state, pull_state, response)
             }
@@ -1597,9 +1617,16 @@ fn start_push(
     remote_path: String,
     response: std_mpsc::Sender<String>,
     push_state: &mut Option<PushState>,
+    wait_for_completion: bool,
 ) {
     let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => {
+            let _ = response.send(local_control::response_err(
+                "push source is not a file; specify a local file path",
+            ));
+            return;
+        }
         Err(error) => {
             let _ = response.send(local_control::response_err(&format!(
                 "push failed to read local file: {error}"
@@ -1634,6 +1661,7 @@ fn start_push(
         metadata.len(),
         response,
         push_state,
+        wait_for_completion,
     );
 }
 
@@ -1653,6 +1681,7 @@ fn start_push_bytes(
         bytes_total,
         response,
         push_state,
+        true,
     );
 }
 
@@ -1664,6 +1693,7 @@ fn start_push_source(
     bytes_total: u64,
     response: std_mpsc::Sender<String>,
     push_state: &mut Option<PushState>,
+    wait_for_completion: bool,
 ) {
     if push_state.is_some() {
         let _ = response.send(local_control::response_err(
@@ -1671,6 +1701,7 @@ fn start_push_source(
         ));
         return;
     }
+    let mut response = Some(response);
     let mut state = PushState {
         transfer_id: Uuid::new_v4(),
         display_path,
@@ -1682,16 +1713,28 @@ fn start_push_source(
         accepted: false,
         complete_sent: false,
         paused: false,
-        owner_response: Some(response),
+        owner_response: if wait_for_completion {
+            response.take()
+        } else {
+            None
+        },
     };
     match core.send_transfer_packet(Packet::FileOffer {
         transfer_id: state.transfer_id,
         path: state.display_path.clone(),
         size_bytes: state.bytes_total,
     }) {
-        Ok(()) => *push_state = Some(state),
+        Ok(()) => {
+            if !wait_for_completion {
+                let _ = response.take().expect("background response sender").send(local_control::response_ok(&format!(
+                    "transfer_id={} state=running push started",
+                    state.transfer_id
+                )));
+            }
+            *push_state = Some(state);
+        }
         Err(error) => {
-            if let Some(sender) = state.owner_response.take() {
+            if let Some(sender) = state.owner_response.take().or_else(|| response.take()) {
                 let _ = sender.send(local_control::response_err(&format!(
                     "push offer failed: {error}"
                 )));
@@ -1782,7 +1825,9 @@ fn start_pull(
                 owner_response: if wait_for_completion {
                     Some(response)
                 } else {
-                    let _ = response.send(local_control::response_ok("pull started"));
+                    let _ = response.send(local_control::response_ok(&format!(
+                        "transfer_id={transfer_id} state=running pull started"
+                    )));
                     None
                 },
             });
