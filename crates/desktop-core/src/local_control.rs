@@ -253,6 +253,17 @@ fn send_command_to_addr(addr: &str, command: &ControlCommand) -> std::io::Result
 
     let mut response = String::new();
     BufReader::new(stream).read_line(&mut response)?;
+    let response_id = decode_response_message(&response).and_then(|message| {
+        message
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("request_id=").map(str::to_owned))
+    });
+    if response_id.as_deref() != Some(request_id.as_str()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "control response request id does not match request",
+        ));
+    }
     Ok(response.trim_end_matches(['\r', '\n']).to_string())
 }
 
@@ -413,5 +424,17 @@ mod tests {
         let (request_id, command) = ControlCommand::parse_request("STATUS\n").unwrap();
         assert!(request_id.is_none());
         assert!(matches!(command, ControlCommand::Status));
+    }
+
+    #[test]
+    fn response_request_id_is_extractable() {
+        let response = response_ok("request_id=abc state=Connected");
+        let message = decode_response_message(&response).unwrap();
+        assert_eq!(
+            message
+                .split_whitespace()
+                .find_map(|field| field.strip_prefix("request_id=")),
+            Some("abc")
+        );
     }
 }
