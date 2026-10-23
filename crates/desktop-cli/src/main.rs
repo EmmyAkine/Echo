@@ -185,6 +185,9 @@ fn init_tracing(shell_mode: bool) -> Option<ShellLogBuffer> {
 }
 
 fn dispatch(command: ControlCommand) -> i32 {
+    if matches!(command, ControlCommand::Push { .. } | ControlCommand::Pull { .. }) {
+        start_one_shot_event_monitor();
+    }
     match local_control::send_command(&command) {
         Ok(response) => {
             println!("{}", format_response(&response));
@@ -210,6 +213,33 @@ fn dispatch(command: ControlCommand) -> i32 {
             1
         }
     }
+}
+
+fn start_one_shot_event_monitor() {
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("echo-cli-transfer-events".to_owned())
+        .spawn(move || {
+            let mut reader = match local_control::subscribe_events() {
+                Ok(reader) => {
+                    let _ = ready_tx.send(true);
+                    reader
+                }
+                Err(_) => {
+                    let _ = ready_tx.send(false);
+                    return;
+                }
+            };
+            loop {
+                let mut line = String::new();
+                match std::io::BufRead::read_line(&mut reader, &mut line) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => println!("{}", format_event_line(&line)),
+                }
+            }
+        })
+        .ok();
+    let _ = ready_rx.recv_timeout(Duration::from_secs(2));
 }
 
 fn classify_response_error(response: &str) -> i32 {
