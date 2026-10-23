@@ -102,6 +102,33 @@ async fn main() {
                 2
             }
         },
+        Some("--transfer-status")
+        | Some("--transfer-pause")
+        | Some("--transfer-resume")
+        | Some("--transfer-cancel") => {
+            match (args.first().map(String::as_str), args.get(1)) {
+                (Some(command), Some(value)) => match uuid::Uuid::parse_str(value) {
+                    Ok(transfer_id) => dispatch(match command {
+                        "--transfer-status" => ControlCommand::TransferStatus { transfer_id },
+                        "--transfer-pause" => ControlCommand::TransferPause { transfer_id },
+                        "--transfer-resume" => ControlCommand::TransferResume { transfer_id },
+                        "--transfer-cancel" => ControlCommand::TransferCancel { transfer_id },
+                        _ => unreachable!(),
+                    }),
+                    Err(error) => {
+                        eprintln!("invalid transfer id: {error}");
+                        2
+                    }
+                },
+                _ => {
+                    eprintln!(
+                        "usage: desktop-cli {} <transfer-id>",
+                        args.first().map(String::as_str).unwrap_or("--transfer-status")
+                    );
+                    2
+                }
+            }
+        }
         Some("--shell") => {
             run_shell(shell_logs.expect("shell logs initialized")).await;
             0
@@ -337,6 +364,18 @@ fn parse_shell_command(line: &str) -> Result<ShellCommand, String> {
                 local_path: (!local_path.is_empty()).then_some(PathBuf::from(local_path)),
             }))
         }
+        "transfer" if args.len() == 3 => {
+            let transfer_id = uuid::Uuid::parse_str(&args[2])
+                .map_err(|error| format!("invalid transfer id: {error}"))?;
+            let command = match args[1].as_str() {
+                "status" => ControlCommand::TransferStatus { transfer_id },
+                "pause" => ControlCommand::TransferPause { transfer_id },
+                "resume" => ControlCommand::TransferResume { transfer_id },
+                "cancel" => ControlCommand::TransferCancel { transfer_id },
+                action => return Err(format!("unknown transfer action `{action}`")),
+            };
+            Ok(ShellCommand::Command(command))
+        }
         "list" | "ls" => Err("usage: list <remote-path>".to_owned()),
         "push" | "send" => Err("usage: push <local-path> [remote-path]".to_owned()),
         "pull" => Err("usage: pull <remote-path> [local-path]".to_owned()),
@@ -386,6 +425,7 @@ fn print_shell_help() {
     println!("  pull <remote-path> [local-path]");
     println!("  push <local-path> [remote-path]");
     println!("  status");
+    println!("  transfer <status|pause|resume|cancel> <transfer-id>");
     println!("  help");
     println!("  quit");
 }
@@ -400,6 +440,10 @@ fn print_help() {
     println!("       desktop-cli --list <remote-path>");
     println!("       desktop-cli --pull <remote-path> [local-path]");
     println!("       desktop-cli --push <local-path> [remote-path]");
+    println!("       desktop-cli --transfer-status <transfer-id>");
+    println!("       desktop-cli --transfer-pause <transfer-id>");
+    println!("       desktop-cli --transfer-resume <transfer-id>");
+    println!("       desktop-cli --transfer-cancel <transfer-id>");
     println!("       desktop-cli --shell");
     println!("       desktop-cli --simulate-phone");
 }

@@ -37,6 +37,10 @@ pub enum ControlCommand {
         remote_path: String,
         local_path: Option<PathBuf>,
     },
+    TransferStatus { transfer_id: uuid::Uuid },
+    TransferPause { transfer_id: uuid::Uuid },
+    TransferResume { transfer_id: uuid::Uuid },
+    TransferCancel { transfer_id: uuid::Uuid },
     SendPacket {
         packet: Packet,
     },
@@ -76,6 +80,18 @@ impl ControlCommand {
                         .unwrap_or_default(),
                 )
             ),
+            ControlCommand::TransferStatus { transfer_id } => {
+                format!("TRANSFER_STATUS\t{transfer_id}\n")
+            }
+            ControlCommand::TransferPause { transfer_id } => {
+                format!("TRANSFER_PAUSE\t{transfer_id}\n")
+            }
+            ControlCommand::TransferResume { transfer_id } => {
+                format!("TRANSFER_RESUME\t{transfer_id}\n")
+            }
+            ControlCommand::TransferCancel { transfer_id } => {
+                format!("TRANSFER_CANCEL\t{transfer_id}\n")
+            }
             ControlCommand::SendPacket { packet } => match bincode::serialize(packet) {
                 Ok(bytes) => format!("PACKET\t{}\n", bytes_to_hex(&bytes)),
                 Err(e) => response_err(&format!("packet serialization failed: {e}")),
@@ -119,6 +135,18 @@ impl ControlCommand {
                     local_path: (!local_path.is_empty()).then_some(PathBuf::from(local_path)),
                 })
             }
+            Some("TRANSFER_STATUS") => Ok(ControlCommand::TransferStatus {
+                transfer_id: parse_transfer_id(parts.next().ok_or("TRANSFER_STATUS missing id")?)?,
+            }),
+            Some("TRANSFER_PAUSE") => Ok(ControlCommand::TransferPause {
+                transfer_id: parse_transfer_id(parts.next().ok_or("TRANSFER_PAUSE missing id")?)?,
+            }),
+            Some("TRANSFER_RESUME") => Ok(ControlCommand::TransferResume {
+                transfer_id: parse_transfer_id(parts.next().ok_or("TRANSFER_RESUME missing id")?)?,
+            }),
+            Some("TRANSFER_CANCEL") => Ok(ControlCommand::TransferCancel {
+                transfer_id: parse_transfer_id(parts.next().ok_or("TRANSFER_CANCEL missing id")?)?,
+            }),
             Some("PACKET") => {
                 let bytes = hex_to_bytes(parts.next().ok_or("PACKET missing payload")?)?;
                 let packet = bincode::deserialize::<Packet>(&bytes)
@@ -360,6 +388,10 @@ fn hex_value(byte: u8) -> Result<u8, String> {
         b'A'..=b'F' => Ok(byte - b'A' + 10),
         _ => Err(format!("bad hex byte {byte}")),
     }
+}
+
+fn parse_transfer_id(value: &str) -> Result<uuid::Uuid, String> {
+    uuid::Uuid::parse_str(value).map_err(|error| format!("invalid transfer id: {error}"))
 }
 
 fn decode_prefixed_payload(line: &str, prefix: &str) -> Option<String> {

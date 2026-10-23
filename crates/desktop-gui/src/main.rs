@@ -1334,6 +1334,9 @@ fn handle_command(
                 | ControlCommand::Thumbnail { .. }
                 | ControlCommand::Push { .. }
                 | ControlCommand::Pull { .. }
+                | ControlCommand::TransferPause { .. }
+                | ControlCommand::TransferResume { .. }
+                | ControlCommand::TransferCancel { .. }
                 | ControlCommand::SendPacket { .. }
         ),
         GuiCommand::PushBytes { .. } => true,
@@ -1405,6 +1408,39 @@ fn handle_command(
                 remote_path,
                 local_path,
             } => start_pull(core, remote_path, local_path, response, pull_state, true),
+            ControlCommand::TransferStatus { transfer_id } => {
+                report_transfer_status(transfer_id, push_state, pull_state, response)
+            }
+            ControlCommand::TransferPause { transfer_id } => {
+                control_transfer_for_id(
+                    core,
+                    transfer_id,
+                    TransferAction::Pause,
+                    push_state,
+                    pull_state,
+                    response,
+                )
+            }
+            ControlCommand::TransferResume { transfer_id } => {
+                control_transfer_for_id(
+                    core,
+                    transfer_id,
+                    TransferAction::Resume,
+                    push_state,
+                    pull_state,
+                    response,
+                )
+            }
+            ControlCommand::TransferCancel { transfer_id } => {
+                control_transfer_for_id(
+                    core,
+                    transfer_id,
+                    TransferAction::Cancel,
+                    push_state,
+                    pull_state,
+                    response,
+                )
+            }
             ControlCommand::PairConfirm => {
                 core.confirm_pairing();
                 let _ = response.send(local_control::response_ok("pairing confirmed"));
@@ -1439,6 +1475,47 @@ fn send_packet_response(
         Ok(()) => local_control::response_ok(label),
         Err(error) => local_control::response_err(&format!("command failed: {error}")),
     });
+}
+
+fn report_transfer_status(
+    transfer_id: Uuid,
+    push_state: &Option<PushState>,
+    pull_state: &Option<PullState>,
+    response: std_mpsc::Sender<String>,
+) {
+    if let Some(state) = push_state.as_ref().filter(|state| state.transfer_id == transfer_id) {
+        let phase = if state.paused { "paused" } else { "active" };
+        let _ = response.send(local_control::response_ok(&format!(
+            "transfer_id={transfer_id} kind=push state={phase} bytes_done={} bytes_total={}",
+            (state.acked_sequence as u64 * MAX_CHUNK_SIZE as u64).min(state.bytes_total),
+            state.bytes_total
+        )));
+    } else if let Some(state) = pull_state.as_ref().filter(|state| state.transfer_id == transfer_id) {
+        let phase = if state.paused { "paused" } else { "active" };
+        let _ = response.send(local_control::response_ok(&format!(
+            "transfer_id={transfer_id} kind=pull state={phase} bytes_total={}",
+            state.expected_size.unwrap_or(0)
+        )));
+    } else {
+        let _ = response.send(local_control::response_err("transfer not found or already terminal"));
+    }
+}
+
+fn control_transfer_for_id(
+    core: &EchoApp,
+    transfer_id: Uuid,
+    action: TransferAction,
+    push_state: &mut Option<PushState>,
+    pull_state: &mut Option<PullState>,
+    response: std_mpsc::Sender<String>,
+) {
+    let matches_push = push_state.as_ref().is_some_and(|state| state.transfer_id == transfer_id);
+    let matches_pull = pull_state.as_ref().is_some_and(|state| state.transfer_id == transfer_id);
+    if !matches_push && !matches_pull {
+        let _ = response.send(local_control::response_err("transfer not found or already terminal"));
+        return;
+    }
+    control_transfer(core, action, push_state, pull_state, response);
 }
 
 fn start_list(
