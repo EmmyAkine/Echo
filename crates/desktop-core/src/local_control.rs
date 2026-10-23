@@ -15,6 +15,7 @@ pub struct OwnerRecord {
     pub pid: u32,
     pub kind: String,
     pub addr: String,
+    pub token: String,
 }
 
 #[derive(Debug, Clone)]
@@ -183,25 +184,26 @@ impl ControlCommand {
 
 pub fn send_command(command: &ControlCommand) -> std::io::Result<String> {
     let addr = active_owner_record()
-        .map(|owner| owner.addr)
+        .map(|owner| (owner.addr, owner.token))
         .ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "no running desktop GUI is registered",
             )
         })?;
-    send_command_to_addr(&addr, command)
+    send_command_to_addr(&addr.0, &addr.1, command)
 }
 
 pub fn subscribe_events() -> std::io::Result<BufReader<TcpStream>> {
     let addr = active_owner_record()
-        .map(|owner| owner.addr)
+        .map(|owner| (owner.addr, owner.token))
         .ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "no running desktop GUI is registered",
             )
         })?;
+    let (addr, token) = addr;
     let addr: SocketAddr = addr.parse().map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -211,7 +213,7 @@ pub fn subscribe_events() -> std::io::Result<BufReader<TcpStream>> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    stream.write_all(ControlCommand::Subscribe.to_line().as_bytes())?;
+    stream.write_all(authenticated_line(&token, &ControlCommand::Subscribe.to_line()).as_bytes())?;
     stream.flush()?;
 
     let mut reader = BufReader::new(stream);
@@ -259,7 +261,11 @@ pub fn decode_response_message(line: &str) -> Option<String> {
     decode_prefixed_payload(line, "OK\t").or_else(|| decode_prefixed_payload(line, "ERR\t"))
 }
 
-fn send_command_to_addr(addr: &str, command: &ControlCommand) -> std::io::Result<String> {
+fn send_command_to_addr(
+    addr: &str,
+    token: &str,
+    command: &ControlCommand,
+) -> std::io::Result<String> {
     let addr: SocketAddr = addr.parse().map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -276,7 +282,8 @@ fn send_command_to_addr(addr: &str, command: &ControlCommand) -> std::io::Result
     stream.set_read_timeout(read_timeout)?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let request_id = uuid::Uuid::new_v4().to_string();
-    stream.write_all(command.to_request_line(&request_id).as_bytes())?;
+    let request = command.to_request_line(&request_id);
+    stream.write_all(authenticated_line(token, &request).as_bytes())?;
     stream.flush()?;
 
     let mut response = String::new();
@@ -295,21 +302,24 @@ fn send_command_to_addr(addr: &str, command: &ControlCommand) -> std::io::Result
     Ok(response.trim_end_matches(['\r', '\n']).to_string())
 }
 
-pub fn register_owner(kind: &str) -> std::io::Result<()> {
+pub fn register_owner(kind: &str) -> std::io::Result<String> {
     let record = OwnerRecord {
         pid: std::process::id(),
         kind: kind.to_owned(),
         addr: CONTROL_ADDR.to_owned(),
+        token: uuid::Uuid::new_v4().to_string(),
     };
     std::fs::write(
         owner_record_path(),
         format!(
-            "{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\n",
             record.pid,
             escape(&record.kind),
-            escape(&record.addr)
+            escape(&record.addr),
+            escape(&record.token)
         ),
-    )
+    )?;
+    Ok(record.token)
 }
 
 pub fn active_owner_record() -> Option<OwnerRecord> {
@@ -317,7 +327,7 @@ pub fn active_owner_record() -> Option<OwnerRecord> {
     if record.kind != "desktop-gui" {
         return None;
     }
-    match send_command_to_addr(&record.addr, &ControlCommand::Status) {
+    match send_command_to_addr(&record.addr, &record.token, &ControlCommand::Status) {
         Ok(response) if is_current_gui_status(&response) => Some(record),
         _ => None,
     }
@@ -338,7 +348,8 @@ fn read_owner_record() -> Option<OwnerRecord> {
     let pid = parts.next()?.parse::<u32>().ok()?;
     let kind = unescape(parts.next()?).ok()?;
     let addr = unescape(parts.next()?).ok()?;
-    Some(OwnerRecord { pid, kind, addr })
+    let token = unescape(parts.next()?).ok()?;
+    Some(OwnerRecord { pid, kind, addr, token })
 }
 
 fn owner_record_path() -> PathBuf {
@@ -434,6 +445,23 @@ fn unescape(s: &str) -> Result<String, String> {
     Ok(out)
 }
 
+pub fn authenticated_line(token: &str, command_line: &str) -> String {
+    format!("AUTH\t{}\t{}", escape(token), command_line)
+}
+
+pub fn parse_authenticated_line(line: &str) -> Result<(String, &str), String> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let rest = trimmed
+        .strip_prefix("AUTH\t")
+        .ok_or("missing control authentication")?;
+    let (token, command) = rest.split_once('\t').ok_or("AUTH missing command")?;
+    let token = unescape(token)?;
+    if token.is_empty() || token.len() > 128 {
+        return Err("invalid control authentication token".to_owned());
+    }
+    Ok((token, command))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,5 +496,18 @@ mod tests {
                 .find_map(|field| field.strip_prefix("request_id=")),
             Some("abc")
         );
+    }
+
+    #[test]
+    fn authentication_framing_round_trips() {
+        let line = authenticated_line("secret-token", "STATUS\n");
+        let (token, command) = parse_authenticated_line(&line).unwrap();
+        assert_eq!(token, "secret-token");
+        assert_eq!(command, "STATUS");
+    }
+
+    #[test]
+    fn unauthenticated_lines_are_rejected() {
+        assert!(parse_authenticated_line("STATUS\n").is_err());
     }
 }

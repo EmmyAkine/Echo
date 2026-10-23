@@ -1219,15 +1219,17 @@ fn start_control_server(
     subscribers: Subscribers,
 ) -> std::io::Result<thread::JoinHandle<()>> {
     let listener = std::net::TcpListener::bind(local_control::CONTROL_ADDR)?;
-    local_control::register_owner("desktop-gui")?;
+    let auth_token = local_control::register_owner("desktop-gui")?;
     Ok(thread::Builder::new()
         .name("echo-gui-control".to_owned())
         .spawn(move || {
             for stream in listener.incoming().flatten() {
                 let command_tx = command_tx.clone();
                 let subscribers = subscribers.clone();
-                let _ =
-                    thread::spawn(move || handle_control_stream(stream, command_tx, subscribers));
+                let auth_token = auth_token.clone();
+                let _ = thread::spawn(move || {
+                    handle_control_stream(stream, command_tx, subscribers, &auth_token)
+                });
             }
         })?)
 }
@@ -1236,6 +1238,7 @@ fn handle_control_stream(
     mut stream: std::net::TcpStream,
     command_tx: tokio::sync::mpsc::UnboundedSender<GuiCommand>,
     subscribers: Subscribers,
+    auth_token: &str,
 ) {
     let mut line = String::new();
     let response = match stream.try_clone() {
@@ -1247,7 +1250,11 @@ fn handle_control_stream(
             Ok(_) if line.len() > local_control::MAX_CONTROL_LINE_BYTES => {
                 local_control::response_err("control command exceeds maximum size")
             }
-            Ok(_) => match ControlCommand::parse_request(&line) {
+            Ok(_) => match local_control::parse_authenticated_line(&line) {
+                Ok((token, _command_line)) if token != auth_token => {
+                    local_control::response_err("control authentication failed")
+                }
+                Ok((_token, command_line)) => match ControlCommand::parse_request(command_line) {
                 Ok((_request_id, ControlCommand::Subscribe)) => {
                     handle_subscription(stream, subscribers);
                     return;
@@ -1278,6 +1285,8 @@ fn handle_control_stream(
                     };
                     request_id.map_or(response.clone(), |id| correlate_response(&response, &id))
                 }
+                Err(error) => local_control::response_err(&error),
+            },
                 Err(error) => local_control::response_err(&error),
             },
             Err(error) => local_control::response_err(&format!("read failed: {error}")),
