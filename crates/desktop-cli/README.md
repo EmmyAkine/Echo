@@ -13,6 +13,7 @@ cargo run -p desktop-cli -- --list "/storage/emulated/0"
 cargo run -p desktop-cli -- --push "C:\Users\Ada Lovelace\photo.jpg"
 cargo run -p desktop-cli -- --pull "/storage/emulated/0/photo.jpg"
 cargo run -p desktop-cli -- --shell
+cargo run -p desktop-cli -- --status --json
 ```
 
 The interactive shell accepts quoted and Unicode paths:
@@ -48,6 +49,10 @@ casual local spoofing; same-user processes that can read the temporary owner
 file remain within the local-user trust boundary.
 
 ## Exit codes
+
+Human mode renders status and directory listings as readable summaries and
+tables. Add `--json` to emit a versioned machine-readable envelope. Progress is
+never written to stdout in JSON mode.
 
 | Code | Meaning |
 | ---: | --- |

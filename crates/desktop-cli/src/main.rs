@@ -63,7 +63,9 @@ impl Write for ShellLogWriter {
 
 #[tokio::main]
 async fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let json_output = raw_args.iter().any(|arg| arg == "--json");
+    let args: Vec<String> = raw_args.into_iter().filter(|arg| arg != "--json").collect();
     let shell_logs = init_tracing(args.first().map(String::as_str) == Some("--shell"));
 
     let exit_code = match args.first().map(String::as_str) {
@@ -74,9 +76,9 @@ async fn main() {
             simulate_phone(&app).await;
             0
         }
-        Some("--status") | None => dispatch(ControlCommand::Status),
+        Some("--status") | None => dispatch(ControlCommand::Status, json_output),
         Some("--list") => match args.get(1) {
-            Some(path) => dispatch(ControlCommand::List { path: path.clone() }),
+            Some(path) => dispatch(ControlCommand::List { path: path.clone() }, json_output),
             None => {
                 eprintln!("usage: desktop-cli --list <remote-path>");
                 2
@@ -86,7 +88,7 @@ async fn main() {
             Some(path) => dispatch(ControlCommand::Push {
                 path: PathBuf::from(path),
                 remote_path: args.get(2).cloned().unwrap_or_default(),
-            }),
+            }, json_output),
             None => {
                 eprintln!("usage: desktop-cli --push <local-file>");
                 2
@@ -96,7 +98,7 @@ async fn main() {
             Some(remote_path) => dispatch(ControlCommand::Pull {
                 remote_path: remote_path.clone(),
                 local_path: args.get(2).map(PathBuf::from),
-            }),
+            }, json_output),
             None => {
                 eprintln!("usage: desktop-cli --pull <remote-path> [local-path]");
                 2
@@ -114,7 +116,7 @@ async fn main() {
                         "--transfer-resume" => ControlCommand::TransferResume { transfer_id },
                         "--transfer-cancel" => ControlCommand::TransferCancel { transfer_id },
                         _ => unreachable!(),
-                    }),
+                    }, json_output),
                     Err(error) => {
                         eprintln!("invalid transfer id: {error}");
                         2
@@ -184,13 +186,14 @@ fn init_tracing(shell_mode: bool) -> Option<ShellLogBuffer> {
     }
 }
 
-fn dispatch(command: ControlCommand) -> i32 {
+fn dispatch(command: ControlCommand, json_output: bool) -> i32 {
+    let command_name = command_name(&command);
     if matches!(command, ControlCommand::Push { .. } | ControlCommand::Pull { .. }) {
-        start_one_shot_event_monitor();
+        start_one_shot_event_monitor(json_output);
     }
     match local_control::send_command(&command) {
         Ok(response) => {
-            println!("{}", format_response(&response));
+            println!("{}", format_response(&response, command_name, json_output));
             if response.starts_with("OK") {
                 0
             } else {
@@ -205,17 +208,31 @@ fn dispatch(command: ControlCommand) -> i32 {
                     | io::ErrorKind::TimedOut
             ) =>
         {
-            println!("desktop GUI unavailable: no running desktop GUI owns the connection");
+            println!("{}", render_error(command_name, "GUI_UNAVAILABLE", "Echo Desktop is not running.", json_output));
             3
         }
         Err(e) => {
-            println!("desktop GUI command failed: {e}");
+            println!("{}", render_error(command_name, "INTERNAL_ERROR", &format!("Desktop command failed: {e}"), json_output));
             1
         }
     }
 }
 
-fn start_one_shot_event_monitor() {
+fn command_name(command: &ControlCommand) -> &'static str {
+    match command {
+        ControlCommand::Status => "status",
+        ControlCommand::List { .. } => "list",
+        ControlCommand::Push { .. } => "push",
+        ControlCommand::Pull { .. } => "pull",
+        ControlCommand::TransferStatus { .. } => "transfer status",
+        ControlCommand::TransferPause { .. } => "transfer pause",
+        ControlCommand::TransferResume { .. } => "transfer resume",
+        ControlCommand::TransferCancel { .. } => "transfer cancel",
+        _ => "command",
+    }
+}
+
+fn start_one_shot_event_monitor(json_output: bool) {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("echo-cli-transfer-events".to_owned())
@@ -234,7 +251,8 @@ fn start_one_shot_event_monitor() {
                 let mut line = String::new();
                 match std::io::BufRead::read_line(&mut reader, &mut line) {
                     Ok(0) | Err(_) => return,
-                    Ok(_) => println!("{}", format_event_line(&line)),
+                    Ok(_) if !json_output => println!("{}", format_event_line(&line)),
+                    Ok(_) => {}
                 }
             }
         })
@@ -246,42 +264,135 @@ fn classify_response_error(response: &str) -> i32 {
     let message = local_control::decode_response_message(response)
         .unwrap_or_else(|| response.to_owned())
         .to_ascii_lowercase();
-    if message.contains("not actively connected") || message.contains("phone disconnected") {
-        4
-    } else if message.contains("permission denied") || message.contains("access is denied") {
-        5
-    } else if message.contains("path")
-        || message.contains("file")
-        || message.contains("directory")
-        || message.contains("not found")
-    {
-        6
-    } else if message.contains("push") || message.contains("pull") || message.contains("transfer") {
-        7
-    } else if message.contains("protocol") || message.contains("control") {
-        8
-    } else if message.contains("canceled") || message.contains("cancelled") {
-        9
-    } else {
-        1
+    match error_code(&message) {
+        "DEVICE_DISCONNECTED" => 4,
+        "PERMISSION_DENIED" => 5,
+        "LOCAL_NOT_FOUND" | "REMOTE_NOT_FOUND" | "INVALID_PATH" => 6,
+        "TRANSFER_FAILED" | "TRANSFER_NOT_FOUND" => 7,
+        "PROTOCOL_ERROR" => 8,
+        "TRANSFER_CANCELED" => 9,
+        _ => 1,
     }
 }
 
-fn format_response(response: &str) -> String {
+fn format_response(response: &str, command: &str, json_output: bool) -> String {
     if let Some(message) = local_control::decode_response_message(response) {
         if response.starts_with("OK\t") {
-            if let Some(json) = message.strip_prefix("listing=") {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(json) {
-                    return serde_json::to_string_pretty(&value).unwrap_or(message);
-                }
-            }
-            format!("ok: {message}")
+            render_success(command, &message, json_output)
         } else {
-            format!("error: {message}")
+            let code = error_code(&message);
+            render_error(command, code, &message, json_output)
         }
     } else {
-        response.to_owned()
+        render_error(command, "INVALID_RESPONSE", "The GUI returned an invalid response.", json_output)
     }
+}
+
+fn render_success(command: &str, message: &str, json_output: bool) -> String {
+    if command == "list" {
+        if let Some(entries) = message.strip_prefix("request_id=")
+            .and_then(|value| value.split_once(' '))
+            .and_then(|(_, value)| value.strip_prefix("listing="))
+            .and_then(|value| serde_json::from_str::<Vec<protocol::DirEntry>>(value).ok())
+        {
+            let total_bytes: u64 = entries.iter().filter(|entry| !entry.is_dir).map(|entry| entry.size_bytes).sum();
+            let directories = entries.iter().filter(|entry| entry.is_dir).count();
+            let files = entries.len() - directories;
+            if json_output {
+                return serde_json::json!({
+                    "schema_version": 1,
+                    "command": command,
+                    "success": true,
+                    "data": { "entries": entries, "summary": { "directories": directories, "files": files, "total_bytes": total_bytes } },
+                    "error": null
+                }).to_string();
+            }
+            return render_listing(&entries, directories, files, total_bytes);
+        }
+    }
+    if command == "status" {
+        let fields = key_value_fields(message);
+        let state = fields.get("state").map(String::as_str).unwrap_or("Unknown");
+        if json_output {
+            return serde_json::json!({
+                "schema_version": 1,
+                "command": command,
+                "success": true,
+                "data": { "desktop": "running", "android": state, "control_protocol": fields.get("control") },
+                "error": null
+            }).to_string();
+        }
+        return format!("Echo Status\n\nDesktop       Running\nAndroid       {state}\n\n{}", status_next_step(state));
+    }
+    if json_output {
+        return serde_json::json!({
+            "schema_version": 1,
+            "command": command,
+            "success": true,
+            "data": { "message": strip_request_id(message) },
+            "error": null
+        }).to_string();
+    }
+    format_success_message(command, &strip_request_id(message))
+}
+
+fn render_listing(entries: &[protocol::DirEntry], directories: usize, files: usize, total_bytes: u64) -> String {
+    let mut output = String::from("Remote directory\n\nTYPE   SIZE       MODIFIED_UNIX   NAME\n");
+    for entry in entries {
+        let kind = if entry.is_dir { "DIR" } else { "FILE" };
+        let size = if entry.is_dir { "-".to_owned() } else { format_size(entry.size_bytes) };
+        output.push_str(&format!("{kind:<6}{size:<11}{:<16}{}\n", entry.modified_unix, entry.name));
+    }
+    output.push_str(&format!("\n{directories} directories, {files} files ({})", format_size(total_bytes)));
+    output
+}
+
+fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 { value /= 1024.0; unit += 1; }
+    if unit == 0 { format!("{} B", bytes) } else { format!("{value:.1} {}", UNITS[unit]) }
+}
+
+fn key_value_fields(message: &str) -> std::collections::HashMap<String, String> {
+    message.split_whitespace().filter_map(|field| field.split_once('=').map(|(key, value)| (key.to_owned(), value.to_owned()))).collect()
+}
+
+fn strip_request_id(message: &str) -> String {
+    message.strip_prefix("request_id=").and_then(|value| value.split_once(' ').map(|(_, rest)| rest.to_owned())).unwrap_or_else(|| message.to_owned())
+}
+
+fn status_next_step(state: &str) -> &'static str {
+    match state { "Connected" => "Android is ready.", "Disconnected" => "No Android device connected.", "Pairing required" => "Complete pairing in Echo Desktop.", _ => "Echo Desktop is managing the connection." }
+}
+
+fn format_success_message(command: &str, message: &str) -> String {
+    match command { "push" => format!("Upload complete\n\n{message}"), "pull" => format!("Download complete\n\n{message}"), _ => format!("{command}: {message}") }
+}
+
+fn error_code(message: &str) -> &'static str {
+    let message = message.to_ascii_lowercase();
+    if message.contains("not actively connected") || message.contains("phone disconnected") { "DEVICE_DISCONNECTED" }
+    else if message.contains("permission denied") || message.contains("access is denied") { "PERMISSION_DENIED" }
+    else if message.contains("not found") { if message.contains("remote") || message.contains("pull") { "REMOTE_NOT_FOUND" } else { "LOCAL_NOT_FOUND" } }
+    else if message.contains("path") || message.contains("directory") { "INVALID_PATH" }
+    else if message.contains("canceled") || message.contains("cancelled") { "TRANSFER_CANCELED" }
+    else if message.contains("transfer") || message.contains("push") || message.contains("pull") { "TRANSFER_FAILED" }
+    else if message.contains("protocol") || message.contains("control") || message.contains("response") { "PROTOCOL_ERROR" }
+    else { "INTERNAL_ERROR" }
+}
+
+fn render_error(command: &str, code: &str, message: &str, json_output: bool) -> String {
+    if json_output {
+        serde_json::json!({ "schema_version": 1, "command": command, "success": false, "data": null, "error": { "code": code, "message": message, "retryable": false, "details": {} } }).to_string()
+    } else {
+        format!("Error [{code}]\n{message}\n\nNext step: {}", error_next_step(code))
+    }
+}
+
+fn error_next_step(code: &str) -> &'static str {
+    match code { "GUI_UNAVAILABLE" => "Start Echo Desktop and try again.", "REMOTE_NOT_FOUND" | "LOCAL_NOT_FOUND" => "Check the path and try again.", "DEVICE_DISCONNECTED" => "Check Android connectivity and retry.", "PERMISSION_DENIED" => "Check Echo and filesystem permissions.", "TRANSFER_CANCELED" => "Start the transfer again if needed.", _ => "Check the command output and retry if appropriate." }
 }
 
 enum ShellCommand {
@@ -300,7 +411,7 @@ async fn run_shell(logs: ShellLogBuffer) {
         logs.drain_to_stdout();
         match parse_shell_command(&line) {
             Ok(ShellCommand::Command(command)) => {
-                let _ = dispatch(command);
+                let _ = dispatch(command, false);
             }
             Ok(ShellCommand::Help) => print_shell_help(),
             Ok(ShellCommand::Quit) => break,
@@ -470,6 +581,7 @@ fn print_help() {
     println!("       desktop-cli --list <remote-path>");
     println!("       desktop-cli --pull <remote-path> [local-path]");
     println!("       desktop-cli --push <local-path> [remote-path]");
+    println!("       desktop-cli --json <command> ...");
     println!("       desktop-cli --transfer-status <transfer-id>");
     println!("       desktop-cli --transfer-pause <transfer-id>");
     println!("       desktop-cli --transfer-resume <transfer-id>");
@@ -539,5 +651,34 @@ mod tests {
     #[test]
     fn shell_words_rejects_unterminated_quotes() {
         assert!(shell_words(r#"list "/storage/emulated/0"#).is_err());
+    }
+
+    #[test]
+    fn list_human_output_is_a_table_not_raw_json() {
+        let response = local_control::response_ok(
+            r#"request_id=test listing=[{"name":"photo.jpg","is_dir":false,"size_bytes":2048,"modified_unix":1700000000}]"#,
+        );
+        let output = format_response(&response, "list", false);
+        assert!(output.contains("TYPE"));
+        assert!(output.contains("photo.jpg"));
+        assert!(!output.trim_start().starts_with('['));
+    }
+
+    #[test]
+    fn json_output_has_stable_envelope() {
+        let response = local_control::response_ok("request_id=test state=Connected control=3");
+        let value: serde_json::Value =
+            serde_json::from_str(&format_response(&response, "status", true)).unwrap();
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["command"], "status");
+        assert_eq!(value["success"], true);
+        assert_eq!(value["data"]["android"], "Connected");
+    }
+
+    #[test]
+    fn error_codes_map_to_stable_exit_categories() {
+        assert_eq!(classify_response_error("ERR\tremote file not found\n"), 6);
+        assert_eq!(classify_response_error("ERR\tphone disconnected\n"), 4);
+        assert_eq!(classify_response_error("ERR\ttransfer canceled\n"), 9);
     }
 }
