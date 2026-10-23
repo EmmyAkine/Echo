@@ -105,7 +105,21 @@ impl ControlCommand {
 
     pub fn parse(line: &str) -> Result<Self, String> {
         let line = line.trim_end_matches(['\r', '\n']);
-        let mut parts = line.split('\t');
+        let fields: Vec<&str> = line.split('\t').collect();
+        let expected = match fields.first().copied() {
+            Some("PING" | "STATUS" | "SUBSCRIBE" | "SHUTDOWN" | "PAIR_CONFIRM" | "PAIR_REJECT") => 1,
+            Some("LIST") => 2,
+            Some("THUMBNAIL") => 3,
+            Some("PUSH" | "PULL") => 3,
+            Some("TRANSFER_STATUS" | "TRANSFER_PAUSE" | "TRANSFER_RESUME" | "TRANSFER_CANCEL") => 2,
+            Some("PACKET") => 2,
+            Some(_) => return Err("invalid control command shape".to_owned()),
+            None => return Err("empty command".to_owned()),
+        };
+        if fields.len() != expected {
+            return Err("invalid control command field count".to_owned());
+        }
+        let mut parts = fields.into_iter();
         match parts.next() {
             Some("PING") => Ok(ControlCommand::Ping),
             Some("STATUS") => Ok(ControlCommand::Status),
@@ -509,5 +523,10 @@ mod tests {
     #[test]
     fn unauthenticated_lines_are_rejected() {
         assert!(parse_authenticated_line("STATUS\n").is_err());
+    }
+
+    #[test]
+    fn extra_command_fields_are_rejected() {
+        assert!(ControlCommand::parse("STATUS\tunexpected\n").is_err());
     }
 }

@@ -1,0 +1,77 @@
+# Echo desktop CLI
+
+`desktop-cli` is a local-control client for the running `desktop-gui` process.
+It does not create an Android connection, own pairing, or start a second normal
+`EchoApp` lifecycle. The GUI remains the authoritative owner of connection and
+transfer state.
+
+## Usage
+
+```powershell
+cargo run -p desktop-cli -- --status
+cargo run -p desktop-cli -- --list "/storage/emulated/0"
+cargo run -p desktop-cli -- --push "C:\Users\Ada Lovelace\photo.jpg"
+cargo run -p desktop-cli -- --pull "/storage/emulated/0/photo.jpg"
+cargo run -p desktop-cli -- --shell
+```
+
+The interactive shell accepts quoted and Unicode paths:
+
+```text
+list "/storage/emulated/0/My Photos"
+push "C:\Users\Ada Lovelace\photo.jpg" "/Download/photo.jpg"
+transfer status <transfer-id>
+transfer cancel <transfer-id>
+```
+
+Transfers can also be managed from another CLI process:
+
+```powershell
+desktop-cli --transfer-status <transfer-id>
+desktop-cli --transfer-pause <transfer-id>
+desktop-cli --transfer-resume <transfer-id>
+desktop-cli --transfer-cancel <transfer-id>
+```
+
+## Control protocol
+
+The GUI exposes a loopback-only, versioned control endpoint at
+`127.0.0.1:7430`. Commands use bounded line framing, request IDs, escaped
+fields, and authoritative terminal transfer events. Directory listings are
+returned as JSON. Event subscriptions use bounded queues; stalled subscribers
+are removed rather than retained indefinitely.
+
+The owner record contains a per-GUI capability token. A client must validate the
+owner record and complete a real `STATUS` request before issuing commands.
+Legacy unauthenticated owner records are rejected. The token protects against
+casual local spoofing; same-user processes that can read the temporary owner
+file remain within the local-user trust boundary.
+
+## Exit codes
+
+| Code | Meaning |
+| ---: | --- |
+| 0 | Success |
+| 1 | General failure |
+| 2 | Invalid arguments |
+| 3 | GUI unavailable |
+| 4 | Android disconnected |
+| 5 | Permission denied |
+| 6 | File or path error |
+| 7 | Transfer failure |
+| 8 | Control protocol failure |
+| 9 | Operation canceled |
+
+## Limitations
+
+- The GUI must be running for normal CLI operation.
+- Pairing remains GUI-owned.
+- The current GUI transfer engine serializes active push/pull work.
+- The normal automated suite does not require a physical Android device.
+
+## Validation
+
+```powershell
+cargo check --workspace
+cargo test --workspace
+```
