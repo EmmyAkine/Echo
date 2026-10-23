@@ -6,7 +6,8 @@ use std::time::Duration;
 use protocol::Packet;
 
 pub const CONTROL_ADDR: &str = "127.0.0.1:7430";
-pub const CONTROL_PROTOCOL_VERSION: u32 = 2;
+pub const CONTROL_PROTOCOL_VERSION: u32 = 3;
+pub const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
 const OWNER_FILE: &str = "echo-desktop-owner.tsv";
 
 #[derive(Debug, Clone)]
@@ -131,6 +132,25 @@ impl ControlCommand {
             None => Err("empty command".to_string()),
         }
     }
+
+    pub fn to_request_line(&self, request_id: &str) -> String {
+        let command = self.to_line();
+        format!("REQ\t{}\t{}", escape(request_id), command)
+    }
+
+    pub fn parse_request(line: &str) -> Result<(Option<String>, Self), String> {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if let Some(rest) = trimmed.strip_prefix("REQ\t") {
+            let (request_id, command) = rest.split_once('\t').ok_or("REQ missing command")?;
+            let request_id = unescape(request_id)?;
+            if request_id.is_empty() || request_id.len() > 128 {
+                return Err("REQ has invalid request id".to_owned());
+            }
+            Ok((Some(request_id), Self::parse(command)?))
+        } else {
+            Ok((None, Self::parse(trimmed)?))
+        }
+    }
 }
 
 pub fn send_command(command: &ControlCommand) -> std::io::Result<String> {
@@ -227,7 +247,8 @@ fn send_command_to_addr(addr: &str, command: &ControlCommand) -> std::io::Result
     };
     stream.set_read_timeout(read_timeout)?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    stream.write_all(command.to_line().as_bytes())?;
+    let request_id = uuid::Uuid::new_v4().to_string();
+    stream.write_all(command.to_request_line(&request_id).as_bytes())?;
     stream.flush()?;
 
     let mut response = String::new();
@@ -368,4 +389,29 @@ fn unescape(s: &str) -> Result<String, String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_framing_round_trips() {
+        let command = ControlCommand::List {
+            path: "/storage/emulated/0/My Photos".to_owned(),
+        };
+        let (request_id, parsed) =
+            ControlCommand::parse_request(&command.to_request_line("request-123")).unwrap();
+        assert_eq!(request_id.as_deref(), Some("request-123"));
+        assert!(
+            matches!(parsed, ControlCommand::List { path } if path == "/storage/emulated/0/My Photos")
+        );
+    }
+
+    #[test]
+    fn legacy_commands_remain_parseable() {
+        let (request_id, command) = ControlCommand::parse_request("STATUS\n").unwrap();
+        assert!(request_id.is_none());
+        assert!(matches!(command, ControlCommand::Status));
+    }
 }

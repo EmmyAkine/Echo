@@ -20,6 +20,17 @@ struct ShellLogBuffer {
 }
 
 impl ShellLogBuffer {
+    fn push(&self, line: String) {
+        if let Ok(mut lines) = self.lines.lock() {
+            // Keep terminal output bounded if the GUI emits a burst while the
+            // user is composing a command.
+            if lines.len() >= 256 {
+                lines.remove(0);
+            }
+            lines.push(line);
+        }
+    }
+
     fn drain_to_stdout(&self) {
         let Ok(mut lines) = self.lines.lock() else {
             return;
@@ -63,35 +74,29 @@ async fn main() {
             simulate_phone(&app).await;
             0
         }
-        Some("--status") | None => dispatch(ControlCommand::Status) as i32 ^ 1,
+        Some("--status") | None => dispatch(ControlCommand::Status),
         Some("--list") => match args.get(1) {
-            Some(path) => dispatch(ControlCommand::List { path: path.clone() }) as i32 ^ 1,
+            Some(path) => dispatch(ControlCommand::List { path: path.clone() }),
             None => {
                 eprintln!("usage: desktop-cli --list <remote-path>");
                 2
             }
         },
         Some("--push") | Some("--send-to-phone") => match args.get(1) {
-            Some(path) => {
-                dispatch(ControlCommand::Push {
-                    path: PathBuf::from(path),
-                    remote_path: args.get(2).cloned().unwrap_or_default(),
-                }) as i32
-                    ^ 1
-            }
+            Some(path) => dispatch(ControlCommand::Push {
+                path: PathBuf::from(path),
+                remote_path: args.get(2).cloned().unwrap_or_default(),
+            }),
             None => {
                 eprintln!("usage: desktop-cli --push <local-file>");
                 2
             }
         },
         Some("--pull") => match args.get(1) {
-            Some(remote_path) => {
-                dispatch(ControlCommand::Pull {
-                    remote_path: remote_path.clone(),
-                    local_path: args.get(2).map(PathBuf::from),
-                }) as i32
-                    ^ 1
-            }
+            Some(remote_path) => dispatch(ControlCommand::Pull {
+                remote_path: remote_path.clone(),
+                local_path: args.get(2).map(PathBuf::from),
+            }),
             None => {
                 eprintln!("usage: desktop-cli --pull <remote-path> [local-path]");
                 2
@@ -152,11 +157,15 @@ fn init_tracing(shell_mode: bool) -> Option<ShellLogBuffer> {
     }
 }
 
-fn dispatch(command: ControlCommand) -> bool {
+fn dispatch(command: ControlCommand) -> i32 {
     match local_control::send_command(&command) {
         Ok(response) => {
             println!("{}", format_response(&response));
-            response.starts_with("OK")
+            if response.starts_with("OK") {
+                0
+            } else {
+                classify_response_error(&response)
+            }
         }
         Err(e)
             if matches!(
@@ -167,12 +176,37 @@ fn dispatch(command: ControlCommand) -> bool {
             ) =>
         {
             println!("desktop GUI unavailable: no running desktop GUI owns the connection");
-            false
+            3
         }
         Err(e) => {
             println!("desktop GUI command failed: {e}");
-            false
+            1
         }
+    }
+}
+
+fn classify_response_error(response: &str) -> i32 {
+    let message = local_control::decode_response_message(response)
+        .unwrap_or_else(|| response.to_owned())
+        .to_ascii_lowercase();
+    if message.contains("not actively connected") || message.contains("phone disconnected") {
+        4
+    } else if message.contains("permission denied") || message.contains("access is denied") {
+        5
+    } else if message.contains("path")
+        || message.contains("file")
+        || message.contains("directory")
+        || message.contains("not found")
+    {
+        6
+    } else if message.contains("push") || message.contains("pull") || message.contains("transfer") {
+        7
+    } else if message.contains("protocol") || message.contains("control") {
+        8
+    } else if message.contains("canceled") || message.contains("cancelled") {
+        9
+    } else {
+        1
     }
 }
 
@@ -201,6 +235,7 @@ enum ShellCommand {
 
 async fn run_shell(logs: ShellLogBuffer) {
     println!("Echo dev shell connected to the running desktop GUI.");
+    start_event_monitor(logs.clone());
     print_shell_help();
     print_prompt();
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
@@ -215,6 +250,60 @@ async fn run_shell(logs: ShellLogBuffer) {
             Err(error) => println!("{error}"),
         }
         print_prompt();
+    }
+}
+
+fn start_event_monitor(logs: ShellLogBuffer) {
+    std::thread::Builder::new()
+        .name("echo-cli-events".to_owned())
+        .spawn(move || {
+            let mut reader = match local_control::subscribe_events() {
+                Ok(reader) => reader,
+                Err(error) => {
+                    logs.push(format!("event monitor unavailable: {error}"));
+                    return;
+                }
+            };
+            loop {
+                let mut line = String::new();
+                match std::io::BufRead::read_line(&mut reader, &mut line) {
+                    Ok(0) => return,
+                    Ok(_) => logs.push(format_event_line(&line)),
+                    Err(error) => {
+                        logs.push(format!("event monitor stopped: {error}"));
+                        return;
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
+fn format_event_line(line: &str) -> String {
+    let Some((kind, fields)) = local_control::decode_event_fields(line) else {
+        return format!("event: {}", line.trim());
+    };
+    match kind.as_str() {
+        "STATE_CHANGED" => format!("state: {}", fields.first().cloned().unwrap_or_default()),
+        "TRANSFER_PROGRESS" if fields.len() >= 3 => {
+            format!(
+                "transfer {}: {} / {} bytes",
+                fields[0], fields[1], fields[2]
+            )
+        }
+        "TRANSFER_COMPLETE" => format!(
+            "transfer {} complete",
+            fields.first().cloned().unwrap_or_default()
+        ),
+        "TRANSFER_FAILED" => format!(
+            "transfer {} failed: {}",
+            fields.first().cloned().unwrap_or_default(),
+            fields.get(1).cloned().unwrap_or_default()
+        ),
+        "DIRECTORY_LISTING" if fields.len() >= 2 => {
+            format!("directory {}: {}", fields[0], fields[1])
+        }
+        _ => format!("event {kind}: {}", fields.join(" | ")),
     }
 }
 

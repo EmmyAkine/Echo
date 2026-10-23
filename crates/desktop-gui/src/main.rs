@@ -1239,29 +1239,44 @@ fn handle_control_stream(
 ) {
     let mut line = String::new();
     let response = match stream.try_clone() {
-        Ok(clone) => match std::io::BufReader::new(clone).read_line(&mut line) {
+        Ok(clone) => match std::io::BufReader::new(clone)
+            .take(local_control::MAX_CONTROL_LINE_BYTES as u64 + 1)
+            .read_line(&mut line)
+        {
             Ok(0) => local_control::response_err("empty command"),
-            Ok(_) => match ControlCommand::parse(&line) {
-                Ok(ControlCommand::Ping) => local_control::response_ok("desktop-gui"),
-                Ok(ControlCommand::Subscribe) => {
+            Ok(_) if line.len() > local_control::MAX_CONTROL_LINE_BYTES => {
+                local_control::response_err("control command exceeds maximum size")
+            }
+            Ok(_) => match ControlCommand::parse_request(&line) {
+                Ok((_request_id, ControlCommand::Subscribe)) => {
                     handle_subscription(stream, subscribers);
                     return;
                 }
-                Ok(command) => {
-                    let (response_tx, response_rx) = std_mpsc::channel();
-                    if command_tx
-                        .send(GuiCommand::Control {
-                            command,
-                            response: response_tx,
-                        })
-                        .is_err()
-                    {
-                        local_control::response_err("desktop GUI command loop is unavailable")
-                    } else {
-                        response_rx.recv().unwrap_or_else(|_| {
-                            local_control::response_err("desktop GUI command loop is unavailable")
-                        })
-                    }
+                Ok((request_id, command)) => {
+                    let response = match command {
+                        ControlCommand::Ping => local_control::response_ok("desktop-gui"),
+                        command => {
+                            let (response_tx, response_rx) = std_mpsc::channel();
+                            if command_tx
+                                .send(GuiCommand::Control {
+                                    command,
+                                    response: response_tx,
+                                })
+                                .is_err()
+                            {
+                                local_control::response_err(
+                                    "desktop GUI command loop is unavailable",
+                                )
+                            } else {
+                                response_rx.recv().unwrap_or_else(|_| {
+                                    local_control::response_err(
+                                        "desktop GUI command loop is unavailable",
+                                    )
+                                })
+                            }
+                        }
+                    };
+                    request_id.map_or(response.clone(), |id| correlate_response(&response, &id))
                 }
                 Err(error) => local_control::response_err(&error),
             },
@@ -1271,6 +1286,17 @@ fn handle_control_stream(
     };
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
+}
+
+fn correlate_response(response: &str, request_id: &str) -> String {
+    let message = local_control::decode_response_message(response)
+        .unwrap_or_else(|| "malformed GUI response".to_owned());
+    let message = format!("request_id={request_id} {message}");
+    if response.starts_with("OK\t") {
+        local_control::response_ok(&message)
+    } else {
+        local_control::response_err(&message)
+    }
 }
 
 fn handle_subscription(mut stream: std::net::TcpStream, subscribers: Subscribers) {
@@ -1446,7 +1472,12 @@ fn apply_list_event(event: &Event, list_state: &mut Option<ListState>) {
     match event {
         Event::DirectoryListingReceived { path, entries } if path == &state.path => {
             let response = match serde_json::to_string(entries) {
-                Ok(payload) => local_control::response_ok(&format!("listing={payload}")),
+                Ok(payload) if payload.len() <= local_control::MAX_CONTROL_LINE_BYTES => {
+                    local_control::response_ok(&format!("listing={payload}"))
+                }
+                Ok(_) => {
+                    local_control::response_err("directory listing exceeds control response size")
+                }
                 Err(error) => {
                     local_control::response_err(&format!("could not encode listing: {error}"))
                 }
@@ -2269,9 +2300,44 @@ fn emit_log(app: &tauri::AppHandle, message: String) {
 }
 
 fn broadcast_event(subscribers: &Subscribers, event: &Event) {
-    let line = local_control::response_event(&event_message(event));
+    let line = control_event_line(event);
     if let Ok(mut values) = subscribers.lock() {
         values.retain(|subscriber| subscriber.try_send(line.clone()).is_ok());
+    }
+}
+
+fn control_event_line(event: &Event) -> String {
+    match event {
+        Event::StateChanged { to, .. } => {
+            local_control::response_event_fields("STATE_CHANGED", &[state_text(to)])
+        }
+        Event::DirectoryListingReceived { path, entries } => {
+            let entries = serde_json::to_string(entries).unwrap_or_else(|_| "[]".to_owned());
+            local_control::response_event_fields("DIRECTORY_LISTING", &[path.clone(), entries])
+        }
+        Event::TransferProgress {
+            transfer_id,
+            bytes_done,
+            bytes_total,
+        } => local_control::response_event_fields(
+            "TRANSFER_PROGRESS",
+            &[
+                transfer_id.to_string(),
+                bytes_done.to_string(),
+                bytes_total.to_string(),
+            ],
+        ),
+        Event::TransferComplete { transfer_id } => {
+            local_control::response_event_fields("TRANSFER_COMPLETE", &[transfer_id.to_string()])
+        }
+        Event::TransferFailed {
+            transfer_id,
+            reason,
+        } => local_control::response_event_fields(
+            "TRANSFER_FAILED",
+            &[transfer_id.to_string(), reason.clone()],
+        ),
+        _ => local_control::response_event(&event_message(event)),
     }
 }
 
