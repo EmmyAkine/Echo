@@ -55,34 +55,66 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let shell_logs = init_tracing(args.first().map(String::as_str) == Some("--shell"));
 
-    match args.first().map(String::as_str) {
+    let exit_code = match args.first().map(String::as_str) {
         Some("--simulate-phone") => {
-            let Some(app) = build_app() else { return; };
+            let Some(app) = build_app() else {
+                return;
+            };
             simulate_phone(&app).await;
+            0
         }
-        Some("--status") | None => { let _ = dispatch(ControlCommand::Status); }
+        Some("--status") | None => dispatch(ControlCommand::Status) as i32 ^ 1,
         Some("--list") => match args.get(1) {
-            Some(path) => { let _ = dispatch(ControlCommand::List { path: path.clone() }); }
-            None => eprintln!("usage: desktop-cli --list <remote-path>"),
+            Some(path) => dispatch(ControlCommand::List { path: path.clone() }) as i32 ^ 1,
+            None => {
+                eprintln!("usage: desktop-cli --list <remote-path>");
+                2
+            }
         },
         Some("--push") | Some("--send-to-phone") => match args.get(1) {
-            Some(path) => { let _ = dispatch(ControlCommand::Push { path: PathBuf::from(path), remote_path: args.get(2).cloned().unwrap_or_default() }); }
-            None => eprintln!("usage: desktop-cli --push <local-file>"),
+            Some(path) => {
+                dispatch(ControlCommand::Push {
+                    path: PathBuf::from(path),
+                    remote_path: args.get(2).cloned().unwrap_or_default(),
+                }) as i32
+                    ^ 1
+            }
+            None => {
+                eprintln!("usage: desktop-cli --push <local-file>");
+                2
+            }
         },
         Some("--pull") => match args.get(1) {
             Some(remote_path) => {
-                let _ = dispatch(ControlCommand::Pull {
+                dispatch(ControlCommand::Pull {
                     remote_path: remote_path.clone(),
                     local_path: args.get(2).map(PathBuf::from),
-                });
+                }) as i32
+                    ^ 1
             }
-            None => eprintln!("usage: desktop-cli --pull <remote-path> [local-path]"),
+            None => {
+                eprintln!("usage: desktop-cli --pull <remote-path> [local-path]");
+                2
+            }
         },
-        Some("--shell") => run_shell(shell_logs.expect("shell logs initialized")).await,
-        Some("--restart-gui") | Some("--restart-daemon") => println!("restart is GUI-owned; close and reopen desktop-gui to restart the connection lifecycle"),
-        Some("--help") | Some("-h") => print_help(),
-        Some(other) => eprintln!("unknown command `{other}`; use --help"),
-    }
+        Some("--shell") => {
+            run_shell(shell_logs.expect("shell logs initialized")).await;
+            0
+        }
+        Some("--restart-gui") | Some("--restart-daemon") => {
+            println!("restart is GUI-owned; close and reopen desktop-gui to restart the connection lifecycle");
+            0
+        }
+        Some("--help") | Some("-h") => {
+            print_help();
+            0
+        }
+        Some(other) => {
+            eprintln!("unknown command `{other}`; use --help");
+            2
+        }
+    };
+    std::process::exit(exit_code);
 }
 
 fn build_app() -> Option<EchoApp> {
@@ -145,10 +177,17 @@ fn dispatch(command: ControlCommand) -> bool {
 }
 
 fn format_response(response: &str) -> String {
-    if let Some(message) = response.strip_prefix("OK\t") {
-        format!("ok: {message}")
-    } else if let Some(message) = response.strip_prefix("ERR\t") {
-        format!("error: {message}")
+    if let Some(message) = local_control::decode_response_message(response) {
+        if response.starts_with("OK\t") {
+            if let Some(json) = message.strip_prefix("listing=") {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(json) {
+                    return serde_json::to_string_pretty(&value).unwrap_or(message);
+                }
+            }
+            format!("ok: {message}")
+        } else {
+            format!("error: {message}")
+        }
     } else {
         response.to_owned()
     }
@@ -184,31 +223,28 @@ fn parse_shell_command(line: &str) -> Result<ShellCommand, String> {
     if trimmed.is_empty() {
         return Err("empty command".to_owned());
     }
-    let (command, rest) = trimmed
-        .split_once(char::is_whitespace)
-        .map_or((trimmed, ""), |(a, b)| (a, b.trim()));
+    let args = shell_words(trimmed)?;
+    let command = args.first().map(String::as_str).unwrap_or_default();
     match command {
         "help" | "h" | "?" => Ok(ShellCommand::Help),
         "quit" | "exit" => Ok(ShellCommand::Quit),
         "status" | "st" => Ok(ShellCommand::Command(ControlCommand::Status)),
-        "list" | "ls" if !rest.is_empty() => Ok(ShellCommand::Command(ControlCommand::List {
-            path: rest.to_owned(),
+        "list" | "ls" if args.len() == 2 => Ok(ShellCommand::Command(ControlCommand::List {
+            path: args[1].clone(),
         })),
-        "push" | "send" if !rest.is_empty() => {
-            let (local_path, remote_path) = rest
-                .split_once(char::is_whitespace)
-                .map_or((rest, ""), |(local, remote)| (local, remote.trim()));
+        "push" | "send" if args.len() >= 2 => {
+            let local_path = &args[1];
+            let remote_path = args.get(2).cloned().unwrap_or_default();
             Ok(ShellCommand::Command(ControlCommand::Push {
                 path: PathBuf::from(local_path),
-                remote_path: remote_path.to_owned(),
+                remote_path,
             }))
         }
-        "pull" if !rest.is_empty() => {
-            let (remote_path, local_path) = rest
-                .split_once(char::is_whitespace)
-                .map_or((rest, ""), |(remote, local)| (remote, local.trim()));
+        "pull" if args.len() >= 2 => {
+            let remote_path = &args[1];
+            let local_path = args.get(2).cloned().unwrap_or_default();
             Ok(ShellCommand::Command(ControlCommand::Pull {
-                remote_path: remote_path.to_owned(),
+                remote_path: remote_path.clone(),
                 local_path: (!local_path.is_empty()).then_some(PathBuf::from(local_path)),
             }))
         }
@@ -217,6 +253,42 @@ fn parse_shell_command(line: &str) -> Result<ShellCommand, String> {
         "pull" => Err("usage: pull <remote-path> [local-path]".to_owned()),
         other => Err(format!("unknown command `{other}`; type `help`")),
     }
+}
+
+fn shell_words(line: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match (quote, ch) {
+            (_, '\\') => escaped = true,
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => current.push(c),
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, c) if c.is_whitespace() => {
+                if !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                }
+            }
+            (None, c) => current.push(c),
+        }
+    }
+    if escaped {
+        return Err("unterminated escape".to_owned());
+    }
+    if quote.is_some() {
+        return Err("unterminated quote".to_owned());
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    Ok(words)
 }
 
 fn print_shell_help() {
@@ -280,4 +352,29 @@ async fn simulate_phone(app: &EchoApp) {
         pairing_mode,
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_words_preserves_quoted_windows_paths() {
+        assert_eq!(
+            shell_words(
+                r#"push "C:\\Users\\Ada Lovelace\\photo.jpg" "/Download/My Photos/photo.jpg""#
+            )
+            .unwrap(),
+            vec![
+                "push",
+                r#"C:\Users\Ada Lovelace\photo.jpg"#,
+                "/Download/My Photos/photo.jpg",
+            ]
+        );
+    }
+
+    #[test]
+    fn shell_words_rejects_unterminated_quotes() {
+        assert!(shell_words(r#"list "/storage/emulated/0"#).is_err());
+    }
 }

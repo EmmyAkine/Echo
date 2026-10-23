@@ -21,14 +21,24 @@ pub enum ControlCommand {
     Ping,
     Status,
     Subscribe,
-    List { path: String },
-    Thumbnail { path: String, max_dimension: u32 },
-    Push { path: PathBuf, remote_path: String },
+    List {
+        path: String,
+    },
+    Thumbnail {
+        path: String,
+        max_dimension: u32,
+    },
+    Push {
+        path: PathBuf,
+        remote_path: String,
+    },
     Pull {
         remote_path: String,
         local_path: Option<PathBuf>,
     },
-    SendPacket { packet: Packet },
+    SendPacket {
+        packet: Packet,
+    },
     Shutdown,
     PairConfirm,
     PairReject,
@@ -209,11 +219,13 @@ fn send_command_to_addr(addr: &str, command: &ControlCommand) -> std::io::Result
         )
     })?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250))?;
+    // A transfer response is completed by an authoritative terminal event;
+    // it must not be cut off by an arbitrary wall-clock timeout.
     let read_timeout = match command {
-        ControlCommand::Push { .. } | ControlCommand::Pull { .. } => Duration::from_secs(35),
-        _ => Duration::from_secs(2),
+        ControlCommand::Push { .. } | ControlCommand::Pull { .. } => None,
+        _ => Some(Duration::from_secs(5)),
     };
-    stream.set_read_timeout(Some(read_timeout))?;
+    stream.set_read_timeout(read_timeout)?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(command.to_line().as_bytes())?;
     stream.flush()?;

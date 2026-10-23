@@ -233,7 +233,7 @@ enum TransferAction {
     Cancel,
 }
 
-type Subscribers = Arc<Mutex<Vec<std_mpsc::Sender<String>>>>;
+type Subscribers = Arc<Mutex<Vec<std_mpsc::SyncSender<String>>>>;
 
 struct PushState {
     transfer_id: Uuid,
@@ -255,6 +255,11 @@ struct PullState {
     source_path: Option<PathBuf>,
     expected_size: Option<u64>,
     paused: bool,
+    owner_response: Option<std_mpsc::Sender<String>>,
+}
+
+struct ListState {
+    path: String,
     owner_response: Option<std_mpsc::Sender<String>>,
 }
 
@@ -1022,6 +1027,7 @@ async fn run_runtime(
     let mut current_status = ConnectionState::Idle;
     let mut push_state: Option<PushState> = None;
     let mut pull_state: Option<PullState> = None;
+    let mut list_state: Option<ListState> = None;
 
     loop {
         tokio::select! {
@@ -1045,7 +1051,7 @@ async fn run_runtime(
                 }
                 let previous_push_id = push_state.as_ref().map(|state| state.transfer_id);
                 let previous_pull_id = pull_state.as_ref().map(|state| state.transfer_id);
-                handle_command(&core, command, &mut push_state, &mut pull_state, &current_status);
+                handle_command(&core, command, &mut push_state, &mut pull_state, &mut list_state, &current_status);
                 if let Some(state) = &push_state {
                     if Some(state.transfer_id) != previous_push_id {
                         emit_transfer_started(&app_handle, state.transfer_id, &state.display_path, state.bytes_total);
@@ -1195,6 +1201,7 @@ async fn run_runtime(
                         }
                     }
                     apply_pull_event(&event, &mut pull_state);
+                    apply_list_event(&event, &mut list_state);
                     emit_event(&app_handle, &event, &pending_pairing);
                     broadcast_event(&subscribers, &event);
                 }
@@ -1251,11 +1258,9 @@ fn handle_control_stream(
                     {
                         local_control::response_err("desktop GUI command loop is unavailable")
                     } else {
-                        response_rx
-                            .recv_timeout(std::time::Duration::from_secs(35))
-                            .unwrap_or_else(|_| {
-                                local_control::response_err("desktop GUI command timed out")
-                            })
+                        response_rx.recv().unwrap_or_else(|_| {
+                            local_control::response_err("desktop GUI command loop is unavailable")
+                        })
                     }
                 }
                 Err(error) => local_control::response_err(&error),
@@ -1269,7 +1274,9 @@ fn handle_control_stream(
 }
 
 fn handle_subscription(mut stream: std::net::TcpStream, subscribers: Subscribers) {
-    let (event_tx, event_rx) = std_mpsc::channel();
+    // A bounded queue prevents a stalled CLI subscriber from growing memory
+    // without limit. A slow subscriber is removed once its queue is full.
+    let (event_tx, event_rx) = std_mpsc::sync_channel(256);
     if let Ok(mut values) = subscribers.lock() {
         values.push(event_tx);
     }
@@ -1291,6 +1298,7 @@ fn handle_command(
     command: GuiCommand,
     push_state: &mut Option<PushState>,
     pull_state: &mut Option<PullState>,
+    list_state: &mut Option<ListState>,
     status: &ConnectionState,
 ) {
     let requires_phone = match &command {
@@ -1348,12 +1356,7 @@ fn handle_command(
                     state_text(status)
                 )));
             }
-            ControlCommand::List { path } => send_packet_response(
-                core,
-                Packet::ListDirectory { path },
-                response,
-                "list requested",
-            ),
+            ControlCommand::List { path } => start_list(core, path, response, list_state),
             ControlCommand::Thumbnail {
                 path,
                 max_dimension,
@@ -1410,6 +1413,65 @@ fn send_packet_response(
         Ok(()) => local_control::response_ok(label),
         Err(error) => local_control::response_err(&format!("command failed: {error}")),
     });
+}
+
+fn start_list(
+    core: &EchoApp,
+    path: String,
+    response: std_mpsc::Sender<String>,
+    list_state: &mut Option<ListState>,
+) {
+    if list_state.is_some() {
+        let _ = response.send(local_control::response_err(
+            "another directory listing is already in progress",
+        ));
+        return;
+    }
+    if let Err(error) = core.send_packet(Packet::ListDirectory { path: path.clone() }) {
+        let _ = response.send(local_control::response_err(&format!(
+            "list request failed: {error}"
+        )));
+        return;
+    }
+    *list_state = Some(ListState {
+        path,
+        owner_response: Some(response),
+    });
+}
+
+fn apply_list_event(event: &Event, list_state: &mut Option<ListState>) {
+    let Some(state) = list_state.as_mut() else {
+        return;
+    };
+    match event {
+        Event::DirectoryListingReceived { path, entries } if path == &state.path => {
+            let response = match serde_json::to_string(entries) {
+                Ok(payload) => local_control::response_ok(&format!("listing={payload}")),
+                Err(error) => {
+                    local_control::response_err(&format!("could not encode listing: {error}"))
+                }
+            };
+            if let Some(sender) = state.owner_response.take() {
+                let _ = sender.send(response);
+            }
+            *list_state = None;
+        }
+        Event::ErrorReceived { message } if message.starts_with("list directory failed for ") => {
+            if let Some(sender) = state.owner_response.take() {
+                let _ = sender.send(local_control::response_err(message));
+            }
+            *list_state = None;
+        }
+        Event::Disconnected { reason } => {
+            if let Some(sender) = state.owner_response.take() {
+                let _ = sender.send(local_control::response_err(&format!(
+                    "list failed: phone disconnected: {reason}"
+                )));
+            }
+            *list_state = None;
+        }
+        _ => {}
+    }
 }
 
 fn start_push(
@@ -2209,7 +2271,7 @@ fn emit_log(app: &tauri::AppHandle, message: String) {
 fn broadcast_event(subscribers: &Subscribers, event: &Event) {
     let line = local_control::response_event(&event_message(event));
     if let Ok(mut values) = subscribers.lock() {
-        values.retain(|subscriber| subscriber.send(line.clone()).is_ok());
+        values.retain(|subscriber| subscriber.try_send(line.clone()).is_ok());
     }
 }
 

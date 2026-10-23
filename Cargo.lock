@@ -845,6 +845,7 @@ version = "0.1.0"
 dependencies = [
  "desktop-core",
  "protocol",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
