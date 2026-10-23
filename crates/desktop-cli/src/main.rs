@@ -281,7 +281,7 @@ fn format_response(response: &str, command: &str, json_output: bool) -> String {
             render_success(command, &message, json_output)
         } else {
             let code = error_code(&message);
-            render_error(command, code, &message, json_output)
+            render_error(command, code, &strip_metadata(&message), json_output)
         }
     } else {
         render_error(command, "INVALID_RESPONSE", "The GUI returned an invalid response.", json_output)
@@ -324,6 +324,26 @@ fn render_success(command: &str, message: &str, json_output: bool) -> String {
         }
         return format!("Echo Status\n\nDesktop       Running\nAndroid       {state}\n\n{}", status_next_step(state));
     }
+    if matches!(command, "push" | "pull") {
+        let fields = key_value_fields(message);
+        if let Some(transfer_id) = fields.get("transfer_id") {
+            let state = fields.get("state").map(String::as_str).unwrap_or("unknown");
+            let details = strip_metadata(message);
+            if json_output {
+                return serde_json::json!({
+                    "schema_version": 1,
+                    "command": command,
+                    "success": true,
+                    "data": { "transfer_id": transfer_id, "state": state, "message": details },
+                    "error": null
+                }).to_string();
+            }
+            return format!(
+                "{} complete\n\nTransfer ID   {transfer_id}\nState         {state}\nDetails       {details}",
+                if command == "push" { "Upload" } else { "Download" }
+            );
+        }
+    }
     if json_output {
         return serde_json::json!({
             "schema_version": 1,
@@ -361,6 +381,18 @@ fn key_value_fields(message: &str) -> std::collections::HashMap<String, String> 
 
 fn strip_request_id(message: &str) -> String {
     message.strip_prefix("request_id=").and_then(|value| value.split_once(' ').map(|(_, rest)| rest.to_owned())).unwrap_or_else(|| message.to_owned())
+}
+
+fn strip_metadata(message: &str) -> String {
+    message
+        .split_whitespace()
+        .filter(|field| {
+            !field.starts_with("request_id=")
+                && !field.starts_with("transfer_id=")
+                && !field.starts_with("state=")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn status_next_step(state: &str) -> &'static str {
@@ -680,5 +712,17 @@ mod tests {
         assert_eq!(classify_response_error("ERR\tremote file not found\n"), 6);
         assert_eq!(classify_response_error("ERR\tphone disconnected\n"), 4);
         assert_eq!(classify_response_error("ERR\ttransfer canceled\n"), 9);
+    }
+
+    #[test]
+    fn transfer_success_output_exposes_terminal_identity() {
+        let response = local_control::response_ok(
+            "request_id=test transfer_id=550e8400-e29b-41d4-a716-446655440000 state=completed push complete",
+        );
+        let output = format_response(&response, "push", false);
+        assert!(output.contains("Upload complete"));
+        assert!(output.contains("Transfer ID"));
+        assert!(output.contains("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!output.contains("request_id="));
     }
 }

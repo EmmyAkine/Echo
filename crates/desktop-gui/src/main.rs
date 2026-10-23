@@ -2075,7 +2075,7 @@ fn apply_pull_event(event: &Event, pull_state: &mut Option<PullState>) {
 
 fn respond_pull(state: &mut PullState, response: String) {
     if let Some(sender) = state.owner_response.take() {
-        let _ = sender.send(response);
+        let _ = sender.send(augment_transfer_response(state.transfer_id, response));
     }
 }
 
@@ -2133,7 +2133,24 @@ fn pump_push(core: &EchoApp, state: &mut PushState) -> Result<(), String> {
 
 fn respond_push(state: &mut PushState, response: String) {
     if let Some(sender) = state.owner_response.take() {
-        let _ = sender.send(response);
+        let _ = sender.send(augment_transfer_response(state.transfer_id, response));
+    }
+}
+
+fn augment_transfer_response(transfer_id: Uuid, response: String) -> String {
+    let message = local_control::decode_response_message(&response).unwrap_or_else(|| response.clone());
+    let state = if response.starts_with("OK\t") {
+        "completed"
+    } else if message.to_ascii_lowercase().contains("cancel") {
+        "canceled"
+    } else {
+        "failed"
+    };
+    let message = format!("transfer_id={transfer_id} state={state} {message}");
+    if response.starts_with("OK\t") {
+        local_control::response_ok(&message)
+    } else {
+        local_control::response_err(&message)
     }
 }
 
