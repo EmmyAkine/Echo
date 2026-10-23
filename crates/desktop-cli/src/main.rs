@@ -486,7 +486,7 @@ fn error_code(message: &str) -> &'static str {
     let message = message.to_ascii_lowercase();
     if message.contains("not actively connected") || message.contains("phone disconnected") { "DEVICE_DISCONNECTED" }
     else if message.contains("permission denied") || message.contains("access is denied") { "PERMISSION_DENIED" }
-    else if message.contains("not found") { if message.contains("remote") || message.contains("pull") { "REMOTE_NOT_FOUND" } else { "LOCAL_NOT_FOUND" } }
+    else if message.contains("not found") || message.contains("cannot find") || message.contains("no such file") { if message.contains("remote") || message.contains("pull") { "REMOTE_NOT_FOUND" } else { "LOCAL_NOT_FOUND" } }
     else if message.contains("path") || message.contains("directory") { "INVALID_PATH" }
     else if message.contains("canceled") || message.contains("cancelled") { "TRANSFER_CANCELED" }
     else if message.contains("transfer") || message.contains("push") || message.contains("pull") { "TRANSFER_FAILED" }
@@ -812,6 +812,10 @@ mod tests {
     #[test]
     fn error_codes_map_to_stable_exit_categories() {
         assert_eq!(classify_response_error("ERR\tremote file not found\n"), 6);
+        assert_eq!(
+            error_code("push failed to read local file: The system cannot find the file specified"),
+            "LOCAL_NOT_FOUND"
+        );
         assert_eq!(classify_response_error("ERR\tphone disconnected\n"), 4);
         assert_eq!(classify_response_error("ERR\ttransfer canceled\n"), 9);
     }
