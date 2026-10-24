@@ -273,6 +273,7 @@ fn start_one_shot_event_monitor(json_output: bool) {
     std::thread::Builder::new()
         .name("echo-cli-transfer-events".to_owned())
         .spawn(move || {
+            let progress_started = std::time::Instant::now();
             let mut reader = match local_control::subscribe_events() {
                 Ok(reader) => {
                     let _ = ready_tx.send(true);
@@ -288,7 +289,16 @@ fn start_one_shot_event_monitor(json_output: bool) {
                 match std::io::BufRead::read_line(&mut reader, &mut line) {
                     Ok(0) | Err(_) => return,
                     Ok(_) if !json_output && should_display_event(&line) => {
-                        println!("{}", format_event_line(&line))
+                        if is_transfer_progress_event(&line) {
+                            write_progress_update(&format_event_line_with_elapsed(
+                                &line,
+                                progress_started.elapsed(),
+                            ));
+                        } else if is_transfer_terminal_event(&line) {
+                            finish_progress_line();
+                        } else {
+                            println!("{}", format_event_line(&line));
+                        }
                     }
                     Ok(_) => {}
                 }
@@ -570,6 +580,7 @@ fn start_event_monitor(logs: ShellLogBuffer) {
     std::thread::Builder::new()
         .name("echo-cli-events".to_owned())
         .spawn(move || {
+            let progress_started = std::time::Instant::now();
             let mut reader = match local_control::subscribe_events() {
                 Ok(reader) => reader,
                 Err(error) => {
@@ -581,7 +592,7 @@ fn start_event_monitor(logs: ShellLogBuffer) {
                 let mut line = String::new();
                 match std::io::BufRead::read_line(&mut reader, &mut line) {
                     Ok(0) => return,
-                    Ok(_) if should_display_event(&line) => logs.push(format_event_line(&line)),
+                    Ok(_) if should_display_event(&line) => logs.push(format_event_line_with_elapsed(&line, progress_started.elapsed())),
                     Ok(_) => {}
                     Err(error) => {
                         logs.push(format!("event monitor stopped: {error}"));
@@ -594,22 +605,17 @@ fn start_event_monitor(logs: ShellLogBuffer) {
 }
 
 fn format_event_line(line: &str) -> String {
+    format_event_line_with_elapsed(line, Duration::ZERO)
+}
+
+fn format_event_line_with_elapsed(line: &str, elapsed: Duration) -> String {
     let Some((kind, fields)) = local_control::decode_event_fields(line) else {
         return format!("event: {}", line.trim());
     };
     match kind.as_str() {
         "STATE_CHANGED" => format!("state: {}", fields.first().cloned().unwrap_or_default()),
         "TRANSFER_PROGRESS" if fields.len() >= 3 => {
-            match (fields[1].parse::<u64>(), fields[2].parse::<u64>()) {
-                (Ok(done), Ok(total)) if total > 0 => format!(
-                    "transfer {}: {} / {} ({:.1}%)",
-                    fields[0],
-                    format_size(done),
-                    format_size(total),
-                    (done as f64 / total as f64 * 100.0).min(100.0)
-                ),
-                _ => format!("transfer {}: {} / {}", fields[0], fields[1], fields[2]),
-            }
+            format_transfer_progress(&fields, elapsed)
         }
         "TRANSFER_COMPLETE" => format!(
             "transfer {} complete",
@@ -624,6 +630,70 @@ fn format_event_line(line: &str) -> String {
             format!("directory {}: {}", fields[0], fields[1])
         }
         _ => format!("event {kind}: {}", fields.join(" | ")),
+    }
+}
+
+fn format_transfer_progress(fields: &[String], elapsed: Duration) -> String {
+    let parsed = fields
+        .get(1)
+        .and_then(|value| value.parse::<u64>().ok())
+        .zip(fields.get(2).and_then(|value| value.parse::<u64>().ok()));
+    let Some((done, total)) = parsed.filter(|(_, total)| *total > 0) else {
+        return format!(
+            "transfer {}: {} / {}",
+            fields.first().cloned().unwrap_or_default(),
+            fields.get(1).cloned().unwrap_or_default(),
+            fields.get(2).cloned().unwrap_or_default()
+        );
+    };
+    let percent = (done as f64 / total as f64 * 100.0).min(100.0);
+    let seconds = elapsed.as_secs_f64();
+    let speed_mb = if seconds > 0.0 {
+        done as f64 / seconds / (1024.0 * 1024.0)
+    } else {
+        0.0
+    };
+    let eta = if speed_mb > 0.0 {
+        (((total.saturating_sub(done)) as f64 / (1024.0 * 1024.0)) / speed_mb).ceil() as u64
+    } else {
+        0
+    };
+    format!(
+        "transfer {}: {:.1}% | {} / {} | {:.2} MB/s | ETA {}s",
+        fields.first().cloned().unwrap_or_default(),
+        percent,
+        format_size(done),
+        format_size(total),
+        speed_mb,
+        eta
+    )
+}
+
+fn is_transfer_progress_event(line: &str) -> bool {
+    local_control::decode_event_fields(line)
+        .map(|(kind, _)| kind == "TRANSFER_PROGRESS")
+        .unwrap_or(false)
+}
+
+fn is_transfer_terminal_event(line: &str) -> bool {
+    local_control::decode_event_fields(line)
+        .map(|(kind, _)| matches!(kind.as_str(), "TRANSFER_COMPLETE" | "TRANSFER_FAILED"))
+        .unwrap_or(false)
+}
+
+fn write_progress_update(line: &str) {
+    if io::stdout().is_terminal() {
+        print!("\r\x1b[2K{line}");
+    } else {
+        println!("{line}");
+    }
+    let _ = io::stdout().flush();
+}
+
+fn finish_progress_line() {
+    if io::stdout().is_terminal() {
+        print!("\r\x1b[2K");
+        let _ = io::stdout().flush();
     }
 }
 
@@ -923,8 +993,12 @@ mod tests {
 
     #[test]
     fn transfer_progress_is_human_readable() {
-        let output = format_event_line("EVENT\tTRANSFER_PROGRESS\tabc\t5242880\t10485760");
-        assert!(output.contains("5.0 MB / 10.0 MB (50.0%)"));
+        let output = format_event_line_with_elapsed(
+            "EVENT\tTRANSFER_PROGRESS\tabc\t5242880\t10485760",
+            Duration::from_secs(2),
+        );
+        assert!(output.contains("50.0% | 5.0 MB / 10.0 MB"));
+        assert!(output.contains("2.50 MB/s | ETA 2s"));
         assert!(!output.contains("5242880 / 10485760 bytes"));
     }
 }

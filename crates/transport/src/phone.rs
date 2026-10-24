@@ -104,6 +104,13 @@ struct OutgoingTransfer {
     paused: bool,
 }
 
+fn cleanup_incoming_transfer(transfer: IncomingTransfer) {
+    drop(transfer.file);
+    let _ = std::fs::remove_file(&transfer.temp_path);
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&transfer.final_path);
+}
+
 fn report(status: &Option<StatusSink>, msg: &str) {
     if let Some(f) = status {
         f(msg);
@@ -1124,11 +1131,29 @@ async fn handle_phone_connection(
                     path,
                     size_bytes,
                 }) => match incoming_transfer_paths(&path).and_then(|(final_path, temp_path)| {
-                    OpenOptions::new()
+                    #[cfg(unix)]
+                    let reservation = OpenOptions::new()
                         .write(true)
                         .create_new(true)
-                        .open(&temp_path)
-                        .map(|file| (final_path, temp_path, file))
+                        .open(&final_path);
+                    #[cfg(not(unix))]
+                    let reservation = Ok(());
+
+                    reservation.and_then(|reservation| {
+                        let _ = reservation;
+                        match OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&temp_path)
+                        {
+                            Ok(file) => Ok((final_path, temp_path, file)),
+                            Err(error) => {
+                                #[cfg(unix)]
+                                let _ = std::fs::remove_file(&final_path);
+                                Err(error)
+                            }
+                        }
+                    })
                 }) {
                     Ok((final_path, temp_path, file)) => {
                         tracing::info!(
@@ -1177,7 +1202,7 @@ async fn handle_phone_connection(
                             transfer.next_sequence
                         );
                         let failed = incoming.remove(&transfer_id).expect("entry exists");
-                        let _ = std::fs::remove_file(failed.temp_path);
+                        cleanup_incoming_transfer(failed);
                         let _ = conn.send(Packet::FileCancel {
                             transfer_id,
                             reason: reason.clone(),
@@ -1188,7 +1213,7 @@ async fn handle_phone_connection(
                     if let Err(e) = transfer.file.write_all(&data) {
                         let reason = format!("failed to write chunk: {e}");
                         let failed = incoming.remove(&transfer_id).expect("entry exists");
-                        let _ = std::fs::remove_file(failed.temp_path);
+                        cleanup_incoming_transfer(failed);
                         let _ = conn.send(Packet::FileCancel {
                             transfer_id,
                             reason: reason.clone(),
@@ -1227,7 +1252,7 @@ async fn handle_phone_connection(
                         }
                         Err(e) => {
                             let reason = format!("failed to finalize incoming file: {e}");
-                            let _ = std::fs::remove_file(transfer.temp_path);
+                            cleanup_incoming_transfer(transfer);
                             report(status, &format!("TRANSFER_FAILED {transfer_id}: {reason}"));
                         }
                     }
@@ -1237,7 +1262,7 @@ async fn handle_phone_connection(
                     reason,
                 }) => {
                     if let Some(transfer) = incoming.remove(&transfer_id) {
-                        let _ = std::fs::remove_file(transfer.temp_path);
+                        cleanup_incoming_transfer(transfer);
                     }
                     report(status, &format!("TRANSFER_FAILED {transfer_id}: {reason}"));
                     outgoing.remove(&transfer_id);
