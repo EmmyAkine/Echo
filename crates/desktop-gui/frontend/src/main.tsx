@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { open } from "@tauri-apps/plugin-dialog";
 import {
   ArrowDownload24Regular,
   ArrowLeft24Regular,
@@ -467,32 +468,20 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
     }
   }
 
-  async function pushFile(file: File) {
-    const maxUploadBytes = 32 * 1024 * 1024;
-    if (file.size > maxUploadBytes) {
-      setMessage("Files larger than 32 MB cannot use the browser upload picker. Drag and drop the file instead.");
+  async function chooseUploadFile() {
+    if (!connected) {
+      setMessage("Connect Echo Phone before sending a file.");
       return;
     }
-    const target = childRemotePath(currentPath, file.name);
-    if (!target) {
-      setMessage("That filename cannot be uploaded to the current remote folder.");
-      return;
-    }
-    setPushBusy(true);
-    activeTransferId.current = null;
-    setTransfer({ name: file.name, done: 0, total: file.size, paused: false });
-    setMessage(null);
     try {
-      const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
-      await invoke("push_file_bytes", { name: file.name, bytes, remotePath: target });
-      activeTransferId.current = null;
-      setTransfer(null);
-      setMessage(`File uploaded successfully: ${file.name}`);
+      const selected = await open({
+        multiple: false,
+        directory: false,
+        title: "Select a file to upload",
+      });
+      if (typeof selected === "string") await pushPath(selected);
     } catch (reason) {
-      setTransfer(null);
       setMessage(String(reason));
-    } finally {
-      setPushBusy(false);
     }
   }
 
@@ -602,7 +591,7 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
   };
   return <section className={`${styles.panel} file-panel`}>
     <div className="files-header"><div><h2 className={styles.panelTitle}>Files</h2><Text className={styles.muted}>Browse the storage available on Echo Phone.</Text></div><Button icon={<ArrowLeft24Regular />} onClick={() => void list(parent)} disabled={!connected || busy || currentPath === REMOTE_STORAGE_ROOT}>Up</Button></div>
-    <div className="remote-path"><input value={pathInput} onChange={(event) => setPathInput(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") submitPath(); }} aria-label="Remote path" /><Button appearance="primary" onClick={submitPath} disabled={!connected || busy}>{busy ? "Loading" : "List"}</Button><label className="upload-button">{pushBusy ? "Sending" : "Upload"}<input type="file" disabled={!connected || pushBusy} onChange={(event) => { const file = event.target.files?.[0]; if (file) void pushFile(file); event.currentTarget.value = ""; }} /></label></div>
+    <div className="remote-path"><input value={pathInput} onChange={(event) => setPathInput(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") submitPath(); }} aria-label="Remote path" /><Button appearance="primary" onClick={submitPath} disabled={!connected || busy}>{busy ? "Loading" : "List"}</Button><Button className="upload-button" disabled={!connected || pushBusy} onClick={() => void chooseUploadFile()}>{pushBusy ? "Sending" : "Upload"}</Button></div>
     {message && <MessageBar intent={message.startsWith("File uploaded successfully") || message.startsWith("pull started") || message.startsWith("Transfer complete") ? "success" : "error"} className="message"><MessageBarBody>{message}</MessageBarBody><Button className="message-dismiss" appearance="subtle" icon={<Dismiss24Regular />} aria-label="Dismiss message" title="Dismiss message" onClick={() => setMessage(null)} /></MessageBar>}
     {thumbnail && <div className="thumbnail-preview"><Button className="preview-close" appearance="subtle" icon={<Dismiss24Regular />} aria-label="Close preview" title="Close preview" onClick={() => setThumbnail(null)} /><img src={thumbnail} alt="Remote file preview" /></div>}
     <div className={`file-table${dropActive ? " drop-active" : ""}`} role="table" aria-label="Remote files">

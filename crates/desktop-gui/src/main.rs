@@ -210,6 +210,7 @@ enum GuiCommand {
         command: ControlCommand,
         response: std_mpsc::Sender<String>,
     },
+    #[allow(dead_code)]
     PushBytes {
         bytes: Vec<u8>,
         remote_path: String,
@@ -380,6 +381,7 @@ fn main() {
     };
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(state)
         .invoke_handler(tauri::generate_handler![
@@ -407,7 +409,6 @@ fn main() {
             reply_notification,
             execute_notification_action,
             push_file,
-            push_file_bytes,
             pull_file,
             pause_transfer,
             resume_transfer,
@@ -879,6 +880,7 @@ async fn push_file(
     .map_err(|error| format!("push command worker failed: {error}"))?
 }
 
+#[allow(dead_code)]
 #[tauri::command]
 async fn push_file_bytes(
     _name: String,
