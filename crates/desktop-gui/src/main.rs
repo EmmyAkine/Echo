@@ -243,6 +243,7 @@ struct PushState {
     bytes_total: u64,
     next_sequence: u32,
     acked_sequence: u32,
+    bytes_sent: u64,
     accepted: bool,
     complete_sent: bool,
     paused: bool,
@@ -860,38 +861,42 @@ fn execute_notification_action(
 }
 
 #[tauri::command]
-fn push_file(
+async fn push_file(
     path: String,
     remote_path: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
-    dispatch_control(
-        &state.command_tx,
+    let command_tx = state.command_tx.clone();
+    tokio::task::spawn_blocking(move || dispatch_control(
+        &command_tx,
         ControlCommand::Push {
             path: PathBuf::from(path),
             remote_path: remote_path.unwrap_or_default(),
             wait_for_completion: true,
         },
-    )
+    ))
+    .await
+    .map_err(|error| format!("push command worker failed: {error}"))?
 }
 
 #[tauri::command]
-fn push_file_bytes(
+async fn push_file_bytes(
     _name: String,
     bytes: Vec<u8>,
     remote_path: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
+    let command_tx = state.command_tx.clone();
     let (response_tx, response_rx) = std_mpsc::channel();
-    state
-        .command_tx
+    tokio::task::spawn_blocking(move || {
+        command_tx
         .send(GuiCommand::PushBytes {
             bytes,
             remote_path,
             response: response_tx,
         })
         .map_err(|_| "desktop GUI command loop is unavailable".to_owned())?;
-    response_rx
+        response_rx
         .recv_timeout(std::time::Duration::from_secs(35))
         .map_err(|_| "desktop GUI command timed out".to_owned())
         .and_then(|response| {
@@ -901,35 +906,42 @@ fn push_file_bytes(
                 Err(local_control::decode_response_message(&response).unwrap_or(response))
             }
         })
+    })
+    .await
+    .map_err(|error| format!("push command worker failed: {error}"))?
 }
 
 #[tauri::command]
-fn pull_file(
+async fn pull_file(
     remote_path: String,
     local_path: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
+    let command_tx = state.command_tx.clone();
     let (response_tx, response_rx) = std_mpsc::channel();
-    state
-        .command_tx
-        .send(GuiCommand::StartPull {
-            remote_path,
-            local_path: local_path
-                .filter(|path| !path.trim().is_empty())
-                .map(PathBuf::from),
-            response: response_tx,
-        })
-        .map_err(|_| "desktop GUI command loop is unavailable".to_owned())?;
-    response_rx
-        .recv_timeout(std::time::Duration::from_secs(2))
-        .map_err(|_| "desktop GUI command timed out while starting transfer".to_owned())
-        .and_then(|response| {
-            if response.starts_with("OK\t") {
-                Ok(response)
-            } else {
-                Err(local_control::decode_response_message(&response).unwrap_or(response))
-            }
-        })
+    tokio::task::spawn_blocking(move || {
+        command_tx
+            .send(GuiCommand::StartPull {
+                remote_path,
+                local_path: local_path
+                    .filter(|path| !path.trim().is_empty())
+                    .map(PathBuf::from),
+                response: response_tx,
+            })
+            .map_err(|_| "desktop GUI command loop is unavailable".to_owned())?;
+        response_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| "desktop GUI command timed out while starting transfer".to_owned())
+            .and_then(|response| {
+                if response.starts_with("OK\t") {
+                    Ok(response)
+                } else {
+                    Err(local_control::decode_response_message(&response).unwrap_or(response))
+                }
+            })
+    })
+    .await
+    .map_err(|error| format!("pull command worker failed: {error}"))?
 }
 
 #[tauri::command]
@@ -1191,15 +1203,9 @@ async fn run_runtime(
                         if let Ok(mut value) = status.lock() { *value = current_status.clone(); }
                     }
                     apply_push_event(&core, &event, &mut push_state);
-                    if let Some(state) = &push_state {
-                        if matches!(event, Event::FileAcceptReceived { .. } | Event::FileChunkAckReceived { .. }) {
-                            let progress = Event::TransferProgress {
-                                transfer_id: state.transfer_id,
-                                bytes_done: (state.acked_sequence as u64 * MAX_CHUNK_SIZE as u64).min(state.bytes_total),
-                                bytes_total: state.bytes_total,
-                            };
-                            emit_event(&app_handle, &progress, &pending_pairing);
-                        }
+                    if let Some(progress) = push_progress_event(&event, &push_state) {
+                        emit_event(&app_handle, &progress, &pending_pairing);
+                        broadcast_event(&subscribers, &progress);
                     }
                     apply_pull_event(&event, &mut pull_state);
                     apply_list_event(&event, &mut list_state);
@@ -1516,7 +1522,7 @@ fn report_transfer_status(
         let phase = if state.paused { "paused" } else { "active" };
         let _ = response.send(local_control::response_ok(&format!(
             "transfer_id={transfer_id} kind=push state={phase} bytes_done={} bytes_total={}",
-            (state.acked_sequence as u64 * MAX_CHUNK_SIZE as u64).min(state.bytes_total),
+            state.bytes_sent,
             state.bytes_total
         )));
     } else if let Some(state) = pull_state.as_ref().filter(|state| state.transfer_id == transfer_id) {
@@ -1710,6 +1716,7 @@ fn start_push_source(
         bytes_total,
         next_sequence: 0,
         acked_sequence: 0,
+        bytes_sent: 0,
         accepted: false,
         complete_sent: false,
         paused: false,
@@ -1985,6 +1992,23 @@ fn apply_push_event(core: &EchoApp, event: &Event, push_state: &mut Option<PushS
     }
 }
 
+fn push_progress_event(event: &Event, push_state: &Option<PushState>) -> Option<Event> {
+    let state = push_state.as_ref()?;
+    let event_transfer_id = match event {
+        Event::FileAcceptReceived { transfer_id }
+        | Event::FileChunkAckReceived { transfer_id, .. } => transfer_id,
+        _ => return None,
+    };
+    if *event_transfer_id != state.transfer_id {
+        return None;
+    }
+    Some(Event::TransferProgress {
+        transfer_id: state.transfer_id,
+        bytes_done: state.bytes_sent,
+        bytes_total: state.bytes_total,
+    })
+}
+
 fn apply_pull_event(event: &Event, pull_state: &mut Option<PullState>) {
     let Some(state) = pull_state.as_mut() else {
         return;
@@ -2187,6 +2211,7 @@ fn pump_push(core: &EchoApp, state: &mut PushState) -> Result<(), String> {
         {
             return Err("push failed while sending a file chunk".to_owned());
         }
+        state.bytes_sent = (state.bytes_sent + chunk_len as u64).min(state.bytes_total);
         state.next_sequence += 1;
     }
     if state.acked_sequence == total && !state.complete_sent {
@@ -2675,5 +2700,73 @@ mod tests {
             directory.join("photo (2).jpg")
         );
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn push_progress_reports_queued_bytes_for_matching_transfer() {
+        let transfer_id = Uuid::new_v4();
+        let state = PushState {
+            transfer_id,
+            display_path: "photo.jpg".to_owned(),
+            bytes: None,
+            file: None,
+            bytes_total: 150_000,
+            next_sequence: 2,
+            acked_sequence: 1,
+            bytes_sent: 131_072,
+            accepted: true,
+            complete_sent: false,
+            paused: false,
+            owner_response: None,
+        };
+
+        let progress = push_progress_event(
+            &Event::FileChunkAckReceived {
+                transfer_id,
+                sequence: 0,
+            },
+            &Some(state),
+        )
+        .expect("matching ACK should produce push progress");
+        match progress {
+            Event::TransferProgress {
+                transfer_id: actual_id,
+                bytes_done,
+                bytes_total,
+            } => {
+                assert_eq!(actual_id, transfer_id);
+                assert_eq!(bytes_done, 131_072);
+                assert_eq!(bytes_total, 150_000);
+            }
+            other => panic!("expected transfer progress, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn push_progress_ignores_other_transfer_ack() {
+        let transfer_id = Uuid::new_v4();
+        let state = PushState {
+            transfer_id,
+            display_path: "photo.jpg".to_owned(),
+            bytes: None,
+            file: None,
+            bytes_total: 1,
+            next_sequence: 1,
+            acked_sequence: 0,
+            bytes_sent: 1,
+            accepted: true,
+            complete_sent: false,
+            paused: false,
+            owner_response: None,
+        };
+
+        assert!(push_progress_event(
+            &Event::FileChunkAckReceived {
+                transfer_id: Uuid::new_v4(),
+                sequence: 0,
+            },
+            &Some(state),
+        )
+        .is_none());
     }
 }

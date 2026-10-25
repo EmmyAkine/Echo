@@ -456,6 +456,8 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
     setMessage(null);
     try {
       await invoke("push_file", { path: localPath, remotePath: target });
+      activeTransferId.current = null;
+      setTransfer(null);
       setMessage(`File uploaded successfully: ${fileName}`);
     } catch (reason) {
       setTransfer(null);
@@ -483,6 +485,8 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
     try {
       const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
       await invoke("push_file_bytes", { name: file.name, bytes, remotePath: target });
+      activeTransferId.current = null;
+      setTransfer(null);
       setMessage(`File uploaded successfully: ${file.name}`);
     } catch (reason) {
       setTransfer(null);
@@ -552,24 +556,29 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
       setMessage(thumbnailFailure.message);
       setPendingThumbnail(null);
     }
-    const latestEvent = events[0];
-    const progress = latestEvent?.kind === "transfer-progress" ? latestEvent : undefined;
-    if (progress?.bytes_done !== undefined && progress.bytes_total !== undefined && (!progress.transfer_id || !canceledTransferIds.current.has(progress.transfer_id))) {
+    const latestTransferEvent = events.find((event) =>
+      event.kind === "transfer-started" ||
+      event.kind === "transfer-progress" ||
+      event.kind === "transfer-complete" ||
+      event.kind === "transfer-failed",
+    );
+    const progress = latestTransferEvent?.kind === "transfer-progress" ? latestTransferEvent : undefined;
+    if (progress?.transfer_id && progress.bytes_done !== undefined && progress.bytes_total !== undefined && activeTransferId.current === progress.transfer_id && !canceledTransferIds.current.has(progress.transfer_id)) {
       activeTransferId.current = progress.transfer_id ?? null;
       setTransfer((current) => ({ id: progress.transfer_id, name: current?.name, done: progress.bytes_done!, total: progress.bytes_total!, paused: current?.paused ?? false }));
     }
-    const started = latestEvent?.kind === "transfer-started" ? latestEvent : undefined;
+    const started = latestTransferEvent?.kind === "transfer-started" ? latestTransferEvent : undefined;
     if (started?.transfer_id) {
       activeTransferId.current = started.transfer_id;
       setTransfer((current) => ({ id: started.transfer_id, name: started.path ?? current?.name, done: 0, total: started.bytes_total ?? current?.total ?? 0, paused: current?.paused ?? false }));
     }
-    const complete = latestEvent?.kind === "transfer-complete" ? latestEvent : undefined;
+    const complete = latestTransferEvent?.kind === "transfer-complete" ? latestTransferEvent : undefined;
     if (complete && complete.transfer_id && !canceledTransferIds.current.has(complete.transfer_id) && activeTransferId.current === complete.transfer_id) {
       activeTransferId.current = null;
       setTransfer(null);
       setMessage("Transfer complete.");
     }
-    const failed = latestEvent?.kind === "transfer-failed" ? latestEvent : undefined;
+    const failed = latestTransferEvent?.kind === "transfer-failed" ? latestTransferEvent : undefined;
     if (failed && failed.transfer_id && !canceledTransferIds.current.has(failed.transfer_id) && activeTransferId.current === failed.transfer_id) {
       activeTransferId.current = null;
       setTransfer(null);
