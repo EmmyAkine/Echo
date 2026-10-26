@@ -7,6 +7,8 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import android.widget.Button
@@ -26,11 +28,17 @@ import androidx.core.content.ContextCompat
 class MainActivity : AppCompatActivity() {
 
     private lateinit var logView: TextView
+    private lateinit var serviceStatusText: TextView
+    private lateinit var addPcButton: Button
+    private lateinit var startButton: Button
+    private lateinit var stopButton: Button
     private lateinit var confirmButton: Button
     private lateinit var rejectButton: Button
     private lateinit var pairingCountdownText: TextView
     private lateinit var storageAccessText: TextView
     private var uiListener: ((String) -> Unit)? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pairingCountdownRunnable: Runnable? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -38,7 +46,7 @@ class MainActivity : AppCompatActivity() {
         // M16: "Add a new PC" is now the primary day-to-day action — the service
         // runs itself, and this button opens the time-boxed pairing window so an
         // untrusted peer can complete first-time pairing.
-        val addPcButton = Button(this).apply {
+        addPcButton = Button(this).apply {
             text = getString(R.string.add_new_pc)
         }
         addPcButton.setOnClickListener {
@@ -68,10 +76,11 @@ class MainActivity : AppCompatActivity() {
             requestProductivityPermissions()
         }
 
-        val startButton = Button(this).apply {
+        startButton = Button(this).apply {
             text = getString(R.string.start_echo)
         }
         startButton.setOnClickListener {
+            if (EchoService.isRunning()) return@setOnClickListener
             // M16: a manual Start marks Echo as wanted, so BootReceiver restarts
             // it at next boot (BootReceiver guards on this flag).
             getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE)
@@ -81,12 +90,15 @@ class MainActivity : AppCompatActivity() {
             // so this compiles and runs with minSdk = 24.
             ContextCompat.startForegroundService(this, Intent(this, EchoService::class.java))
             Log.d("Echo", "requested to start EchoService")
+            serviceStatusText.text = getString(R.string.service_starting)
+            updateServiceButtons()
         }
 
-        val stopButton = Button(this).apply {
+        stopButton = Button(this).apply {
             text = getString(R.string.stop_echo)
         }
         stopButton.setOnClickListener {
+            if (!EchoService.isRunning()) return@setOnClickListener
             // M16: a deliberate Stop clears echo_enabled so boot does not
             // silently bring the service back.
             getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE)
@@ -95,6 +107,13 @@ class MainActivity : AppCompatActivity() {
             EchoBridge.stopEchoService()
             stopService(Intent(this, EchoService::class.java))
             appendLine("stopped phone role")
+            serviceStatusText.text = getString(R.string.service_stopping)
+            updateServiceButtons()
+        }
+
+        serviceStatusText = TextView(this).apply {
+            textSize = 16f
+            setPadding(0, 12, 0, 20)
         }
 
         logView = TextView(this).apply {
@@ -144,9 +163,22 @@ class MainActivity : AppCompatActivity() {
             rejectButton.isEnabled = active
         }
 
-        setContentView(
-            LinearLayout(this).apply {
+        val content = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
+                setPadding(32, 24, 32, 32)
+                addView(
+                    TextView(this.context).apply {
+                        text = getString(R.string.phone_ui_title)
+                        textSize = 28f
+                    }
+                )
+                addView(
+                    TextView(this.context).apply {
+                        text = getString(R.string.phone_ui_subtitle)
+                        textSize = 14f
+                    }
+                )
+                addView(serviceStatusText)
                 addView(addPcButton)
                 addView(storageButton)
                 storageAccessText = TextView(this.context).apply {
@@ -189,11 +221,19 @@ class MainActivity : AppCompatActivity() {
                 )
                 addView(
                     ScrollView(this.context).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            0,
+                            1f
+                        )
                         addView(logView)
                     }
                 )
             }
-        )
+        setContentView(ScrollView(this).apply {
+            isFillViewport = true
+            addView(content)
+        })
 
         // Wire the on-screen log to Rust status lines (EchoLog is a singleton,
         // so even lines emitted before this registration get replayed). The
@@ -224,13 +264,30 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updateStorageAccessState()
+        updateServiceUi()
     }
 
     private fun setButtonsFromState() {
-        // Simple dev helper: reflect that the role may already be running.
-        // We can't query Rust state here, so we just log a hint.
-        appendLine("ready — tap Start Echo")
+        updateServiceUi()
+        appendLine(getString(R.string.ready_message))
         updateStorageAccessState()
+    }
+
+    private fun updateServiceUi() {
+        if (!::serviceStatusText.isInitialized) return
+        val running = EchoService.isRunning()
+        serviceStatusText.text = getString(
+            if (running) R.string.service_running else R.string.service_stopped
+        )
+        updateServiceButtons()
+    }
+
+    private fun updateServiceButtons() {
+        if (!::startButton.isInitialized) return
+        val running = EchoService.isRunning()
+        startButton.isEnabled = !running
+        stopButton.isEnabled = running
+        addPcButton.isEnabled = running
     }
 
     private fun updateStorageAccessState() {
@@ -291,20 +348,23 @@ class MainActivity : AppCompatActivity() {
      * updates the status TextView on the UI thread.
      */
     private fun startPairingCountdown(seconds: Int) {
-        Thread {
-            var remaining = seconds
-            while (remaining > 0) {
-                val r = remaining
-                runOnUiThread {
-                    pairingCountdownText.text = "${getString(R.string.pairing_open)} — ${r}s left"
+        pairingCountdownRunnable?.let(mainHandler::removeCallbacks)
+        var remaining = seconds
+        val countdown = object : Runnable {
+            override fun run() {
+                if (remaining <= 0) {
+                    pairingCountdownText.text = getString(R.string.pairing_closed)
+                    pairingCountdownRunnable = null
+                    return
                 }
-                Thread.sleep(1000)
+                pairingCountdownText.text =
+                    "${getString(R.string.pairing_open)} — ${remaining}s left"
                 remaining--
+                mainHandler.postDelayed(this, 1000)
             }
-            runOnUiThread {
-                pairingCountdownText.text = getString(R.string.pairing_closed)
-            }
-        }.start()
+        }
+        pairingCountdownRunnable = countdown
+        mainHandler.post(countdown)
     }
 
     private fun appendLine(line: String) {
@@ -324,6 +384,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        pairingCountdownRunnable?.let(mainHandler::removeCallbacks)
+        pairingCountdownRunnable = null
         uiListener?.let { EchoLog.removeListener(it) }
         uiListener = null
         super.onDestroy()

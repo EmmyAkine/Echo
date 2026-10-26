@@ -1,5 +1,12 @@
 <resources>
-    <string name="app_name">Echo Test</string>
+    <string name="app_name">Echo</string>
+    <string name="phone_ui_title">Echo Phone</string>
+    <string name="phone_ui_subtitle">Keep your phone connected to Echo Desktop.</string>
+    <string name="service_running">Echo is running in the background</string>
+    <string name="service_stopped">Echo is stopped</string>
+    <string name="service_starting">Starting Echo…</string>
+    <string name="service_stopping">Stopping Echo…</string>
+    <string name="ready_message">Ready. Start Echo to connect this phone.</string>
     <string name="start_echo">Start Echo</string>
     <string name="stop_echo">Stop Echo</string>
     <string name="running">Echo is running</string>
