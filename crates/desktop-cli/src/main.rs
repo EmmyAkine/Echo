@@ -4,6 +4,9 @@
 //! only a local-control client, except for the explicit simulated-phone test
 //! mode.
 
+mod commands;
+
+use commands::{parse_shell_command, shell_words, ShellCommand};
 use desktop_core::identity::{FileIdentityStore, FileKeyStore};
 use desktop_core::local_control::{self, ControlCommand};
 use desktop_core::EchoApp;
@@ -88,7 +91,11 @@ async fn main() {
         }
         Some("--status") | None => dispatch(ControlCommand::Status, json_output, true),
         Some("--list") => match args.get(1) {
-            Some(path) => dispatch(ControlCommand::List { path: path.clone() }, json_output, true),
+            Some(path) => dispatch(
+                ControlCommand::List { path: path.clone() },
+                json_output,
+                true,
+            ),
             None => {
                 eprintln!("usage: desktop-cli --list <remote-path>");
                 2
@@ -96,12 +103,23 @@ async fn main() {
         },
         Some("--push") | Some("--send-to-phone") => match args.get(1) {
             Some(path) => {
-                let extra: Vec<&String> = args.iter().skip(2).filter(|arg| !is_background_arg(arg)).collect();
-                dispatch(ControlCommand::Push {
-                    path: PathBuf::from(path),
-                    remote_path: extra.first().map(|value| (*value).clone()).unwrap_or_default(),
-                    wait_for_completion: !args.iter().any(is_background_arg),
-                }, json_output, true)
+                let extra: Vec<&String> = args
+                    .iter()
+                    .skip(2)
+                    .filter(|arg| !is_background_arg(arg))
+                    .collect();
+                dispatch(
+                    ControlCommand::Push {
+                        path: PathBuf::from(path),
+                        remote_path: extra
+                            .first()
+                            .map(|value| (*value).clone())
+                            .unwrap_or_default(),
+                        wait_for_completion: !args.iter().any(is_background_arg),
+                    },
+                    json_output,
+                    true,
+                )
             }
             None => {
                 eprintln!("usage: desktop-cli --push <local-file>");
@@ -110,12 +128,20 @@ async fn main() {
         },
         Some("--pull") => match args.get(1) {
             Some(remote_path) => {
-                let extra: Vec<&String> = args.iter().skip(2).filter(|arg| !is_background_arg(arg)).collect();
-                dispatch(ControlCommand::Pull {
-                    remote_path: remote_path.clone(),
-                    local_path: extra.first().map(|value| PathBuf::from((*value).clone())),
-                    wait_for_completion: !args.iter().any(is_background_arg),
-                }, json_output, true)
+                let extra: Vec<&String> = args
+                    .iter()
+                    .skip(2)
+                    .filter(|arg| !is_background_arg(arg))
+                    .collect();
+                dispatch(
+                    ControlCommand::Pull {
+                        remote_path: remote_path.clone(),
+                        local_path: extra.first().map(|value| PathBuf::from((*value).clone())),
+                        wait_for_completion: !args.iter().any(is_background_arg),
+                    },
+                    json_output,
+                    true,
+                )
             }
             None => {
                 eprintln!("usage: desktop-cli --pull <remote-path> [local-path]");
@@ -125,30 +151,34 @@ async fn main() {
         Some("--transfer-status")
         | Some("--transfer-pause")
         | Some("--transfer-resume")
-        | Some("--transfer-cancel") => {
-            match (args.first().map(String::as_str), args.get(1)) {
-                (Some(command), Some(value)) => match uuid::Uuid::parse_str(value) {
-                    Ok(transfer_id) => dispatch(match command {
+        | Some("--transfer-cancel") => match (args.first().map(String::as_str), args.get(1)) {
+            (Some(command), Some(value)) => match uuid::Uuid::parse_str(value) {
+                Ok(transfer_id) => dispatch(
+                    match command {
                         "--transfer-status" => ControlCommand::TransferStatus { transfer_id },
                         "--transfer-pause" => ControlCommand::TransferPause { transfer_id },
                         "--transfer-resume" => ControlCommand::TransferResume { transfer_id },
                         "--transfer-cancel" => ControlCommand::TransferCancel { transfer_id },
                         _ => unreachable!(),
-                    }, json_output, true),
-                    Err(error) => {
-                        eprintln!("invalid transfer id: {error}");
-                        2
-                    }
-                },
-                _ => {
-                    eprintln!(
-                        "usage: desktop-cli {} <transfer-id>",
-                        args.first().map(String::as_str).unwrap_or("--transfer-status")
-                    );
+                    },
+                    json_output,
+                    true,
+                ),
+                Err(error) => {
+                    eprintln!("invalid transfer id: {error}");
                     2
                 }
+            },
+            _ => {
+                eprintln!(
+                    "usage: desktop-cli {} <transfer-id>",
+                    args.first()
+                        .map(String::as_str)
+                        .unwrap_or("--transfer-status")
+                );
+                2
             }
-        }
+        },
         Some("--shell") => {
             run_shell(shell_logs.expect("shell logs initialized")).await;
             0
@@ -226,11 +256,27 @@ fn dispatch(command: ControlCommand, json_output: bool, show_progress: bool) -> 
                     | io::ErrorKind::TimedOut
             ) =>
         {
-            println!("{}", render_error(command_name, "GUI_UNAVAILABLE", "Echo Desktop is not running.", json_output));
+            println!(
+                "{}",
+                render_error(
+                    command_name,
+                    "GUI_UNAVAILABLE",
+                    "Echo Desktop is not running.",
+                    json_output
+                )
+            );
             3
         }
         Err(e) => {
-            println!("{}", render_error(command_name, "INTERNAL_ERROR", &format!("Desktop command failed: {e}"), json_output));
+            println!(
+                "{}",
+                render_error(
+                    command_name,
+                    "INTERNAL_ERROR",
+                    &format!("Desktop command failed: {e}"),
+                    json_output
+                )
+            );
             1
         }
     }
@@ -332,7 +378,12 @@ fn format_response(response: &str, command: &str, json_output: bool) -> String {
             render_error(command, code, &strip_metadata(&message), json_output)
         }
     } else {
-        render_error(command, "INVALID_RESPONSE", "The GUI returned an invalid response.", json_output)
+        render_error(
+            command,
+            "INVALID_RESPONSE",
+            "The GUI returned an invalid response.",
+            json_output,
+        )
     };
     if json_output {
         rendered
@@ -405,12 +456,17 @@ fn colorize_shell_line(line: &str, enabled: bool) -> String {
 
 fn render_success(command: &str, message: &str, json_output: bool) -> String {
     if command == "list" {
-        if let Some(entries) = message.strip_prefix("request_id=")
+        if let Some(entries) = message
+            .strip_prefix("request_id=")
             .and_then(|value| value.split_once(' '))
             .and_then(|(_, value)| value.strip_prefix("listing="))
             .and_then(|value| serde_json::from_str::<Vec<protocol::DirEntry>>(value).ok())
         {
-            let total_bytes: u64 = entries.iter().filter(|entry| !entry.is_dir).map(|entry| entry.size_bytes).sum();
+            let total_bytes: u64 = entries
+                .iter()
+                .filter(|entry| !entry.is_dir)
+                .map(|entry| entry.size_bytes)
+                .sum();
             let directories = entries.iter().filter(|entry| entry.is_dir).count();
             let files = entries.len() - directories;
             if json_output {
@@ -437,7 +493,10 @@ fn render_success(command: &str, message: &str, json_output: bool) -> String {
                 "error": null
             }).to_string();
         }
-        return format!("Echo Status\n\nDesktop       Running\nAndroid       {state}\n\n{}", status_next_step(state));
+        return format!(
+            "Echo Status\n\nDesktop       Running\nAndroid       {state}\n\n{}",
+            status_next_step(state)
+        );
     }
     if matches!(command, "push" | "pull") {
         let fields = key_value_fields(message);
@@ -451,7 +510,8 @@ fn render_success(command: &str, message: &str, json_output: bool) -> String {
                     "success": true,
                     "data": { "transfer_id": transfer_id, "state": state, "message": details },
                     "error": null
-                }).to_string();
+                })
+                .to_string();
             }
             return format!(
                 "{} {}\n\nTransfer ID   {transfer_id}\nState         {state}\nDetails       {details}",
@@ -467,19 +527,35 @@ fn render_success(command: &str, message: &str, json_output: bool) -> String {
             "success": true,
             "data": { "message": strip_request_id(message) },
             "error": null
-        }).to_string();
+        })
+        .to_string();
     }
     format_success_message(command, &strip_request_id(message))
 }
 
-fn render_listing(entries: &[protocol::DirEntry], directories: usize, files: usize, total_bytes: u64) -> String {
+fn render_listing(
+    entries: &[protocol::DirEntry],
+    directories: usize,
+    files: usize,
+    total_bytes: u64,
+) -> String {
     let mut output = String::from("Remote directory\n\nTYPE   SIZE       MODIFIED_UNIX   NAME\n");
     for entry in entries {
         let kind = if entry.is_dir { "DIR" } else { "FILE" };
-        let size = if entry.is_dir { "-".to_owned() } else { format_size(entry.size_bytes) };
-        output.push_str(&format!("{kind:<6}{size:<11}{:<16}{}\n", entry.modified_unix, entry.name));
+        let size = if entry.is_dir {
+            "-".to_owned()
+        } else {
+            format_size(entry.size_bytes)
+        };
+        output.push_str(&format!(
+            "{kind:<6}{size:<11}{:<16}{}\n",
+            entry.modified_unix, entry.name
+        ));
     }
-    output.push_str(&format!("\n{directories} directories, {files} files ({})", format_size(total_bytes)));
+    output.push_str(&format!(
+        "\n{directories} directories, {files} files ({})",
+        format_size(total_bytes)
+    ));
     output
 }
 
@@ -487,16 +563,33 @@ fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut value = bytes as f64;
     let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 { value /= 1024.0; unit += 1; }
-    if unit == 0 { format!("{} B", bytes) } else { format!("{value:.1} {}", UNITS[unit]) }
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{} B", bytes)
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
 }
 
 fn key_value_fields(message: &str) -> std::collections::HashMap<String, String> {
-    message.split_whitespace().filter_map(|field| field.split_once('=').map(|(key, value)| (key.to_owned(), value.to_owned()))).collect()
+    message
+        .split_whitespace()
+        .filter_map(|field| {
+            field
+                .split_once('=')
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        })
+        .collect()
 }
 
 fn strip_request_id(message: &str) -> String {
-    message.strip_prefix("request_id=").and_then(|value| value.split_once(' ').map(|(_, rest)| rest.to_owned())).unwrap_or_else(|| message.to_owned())
+    message
+        .strip_prefix("request_id=")
+        .and_then(|value| value.split_once(' ').map(|(_, rest)| rest.to_owned()))
+        .unwrap_or_else(|| message.to_owned())
 }
 
 fn strip_metadata(message: &str) -> String {
@@ -512,49 +605,89 @@ fn strip_metadata(message: &str) -> String {
 }
 
 fn status_next_step(state: &str) -> &'static str {
-    match state { "Connected" => "Android is ready.", "Disconnected" => "No Android device connected.", "Pairing required" => "Complete pairing in Echo Desktop.", _ => "Echo Desktop is managing the connection." }
+    match state {
+        "Connected" => "Android is ready.",
+        "Disconnected" => "No Android device connected.",
+        "Pairing required" => "Complete pairing in Echo Desktop.",
+        _ => "Echo Desktop is managing the connection.",
+    }
 }
 
 fn format_success_message(command: &str, message: &str) -> String {
-    match command { "push" => format!("Upload complete\n\n{message}"), "pull" => format!("Download complete\n\n{message}"), _ => format!("{command}: {message}") }
+    match command {
+        "push" => format!("Upload complete\n\n{message}"),
+        "pull" => format!("Download complete\n\n{message}"),
+        _ => format!("{command}: {message}"),
+    }
 }
 
 fn error_code(message: &str) -> &'static str {
     let message = message.to_ascii_lowercase();
-    if message.contains("not actively connected") || message.contains("phone disconnected") { "DEVICE_DISCONNECTED" }
-    else if message.contains("permission denied") || message.contains("access is denied") { "PERMISSION_DENIED" }
-    else if message.contains("is a directory") || message.contains("not a file") { "NOT_A_FILE" }
-    else if message.contains("not found") || message.contains("cannot find") || message.contains("no such file") { if message.contains("remote") || message.contains("pull") || message.contains("list directory") { "REMOTE_NOT_FOUND" } else { "LOCAL_NOT_FOUND" } }
-    else if message.contains("path") || message.contains("directory") { "INVALID_PATH" }
-    else if message.contains("canceled") || message.contains("cancelled") { "TRANSFER_CANCELED" }
-    else if message.contains("transfer") || message.contains("push") || message.contains("pull") { "TRANSFER_FAILED" }
-    else if message.contains("protocol") || message.contains("control") || message.contains("response") { "PROTOCOL_ERROR" }
-    else { "INTERNAL_ERROR" }
+    if message.contains("not actively connected") || message.contains("phone disconnected") {
+        "DEVICE_DISCONNECTED"
+    } else if message.contains("permission denied") || message.contains("access is denied") {
+        "PERMISSION_DENIED"
+    } else if message.contains("is a directory") || message.contains("not a file") {
+        "NOT_A_FILE"
+    } else if message.contains("not found")
+        || message.contains("cannot find")
+        || message.contains("no such file")
+    {
+        if message.contains("remote")
+            || message.contains("pull")
+            || message.contains("list directory")
+        {
+            "REMOTE_NOT_FOUND"
+        } else {
+            "LOCAL_NOT_FOUND"
+        }
+    } else if message.contains("path") || message.contains("directory") {
+        "INVALID_PATH"
+    } else if message.contains("canceled") || message.contains("cancelled") {
+        "TRANSFER_CANCELED"
+    } else if message.contains("transfer") || message.contains("push") || message.contains("pull") {
+        "TRANSFER_FAILED"
+    } else if message.contains("protocol")
+        || message.contains("control")
+        || message.contains("response")
+    {
+        "PROTOCOL_ERROR"
+    } else {
+        "INTERNAL_ERROR"
+    }
 }
 
 fn render_error(command: &str, code: &str, message: &str, json_output: bool) -> String {
     if json_output {
         serde_json::json!({ "schema_version": 1, "command": command, "success": false, "data": null, "error": { "code": code, "message": message, "retryable": false, "details": {} } }).to_string()
     } else {
-        format!("Error [{code}]\n{message}\n\nNext step: {}", error_next_step(code))
+        format!(
+            "Error [{code}]\n{message}\n\nNext step: {}",
+            error_next_step(code)
+        )
     }
 }
 
 fn error_next_step(code: &str) -> &'static str {
-    match code { "GUI_UNAVAILABLE" => "Start Echo Desktop and try again.", "REMOTE_NOT_FOUND" | "LOCAL_NOT_FOUND" => "Check the path and try again.", "NOT_A_FILE" => "Specify a file path, not a directory.", "DEVICE_DISCONNECTED" => "Check Android connectivity and retry.", "PERMISSION_DENIED" => "Check Echo and filesystem permissions.", "TRANSFER_CANCELED" => "Start the transfer again if needed.", _ => "Check the command output and retry if appropriate." }
-}
-
-enum ShellCommand {
-    Command(ControlCommand),
-    Help,
-    Quit,
+    match code {
+        "GUI_UNAVAILABLE" => "Start Echo Desktop and try again.",
+        "REMOTE_NOT_FOUND" | "LOCAL_NOT_FOUND" => "Check the path and try again.",
+        "NOT_A_FILE" => "Specify a file path, not a directory.",
+        "DEVICE_DISCONNECTED" => "Check Android connectivity and retry.",
+        "PERMISSION_DENIED" => "Check Echo and filesystem permissions.",
+        "TRANSFER_CANCELED" => "Start the transfer again if needed.",
+        _ => "Check the command output and retry if appropriate.",
+    }
 }
 
 async fn run_shell(logs: ShellLogBuffer) {
-    println!("{}", colorize_human_output(
-        "Echo dev shell connected to the running desktop GUI.",
-        colors_enabled(),
-    ));
+    println!(
+        "{}",
+        colorize_human_output(
+            "Echo dev shell connected to the running desktop GUI.",
+            colors_enabled(),
+        )
+    );
     start_event_monitor(logs.clone());
     print_shell_help();
     print_prompt();
@@ -592,7 +725,9 @@ fn start_event_monitor(logs: ShellLogBuffer) {
                 let mut line = String::new();
                 match std::io::BufRead::read_line(&mut reader, &mut line) {
                     Ok(0) => return,
-                    Ok(_) if should_display_event(&line) => logs.push(format_event_line_with_elapsed(&line, progress_started.elapsed())),
+                    Ok(_) if should_display_event(&line) => logs.push(
+                        format_event_line_with_elapsed(&line, progress_started.elapsed()),
+                    ),
                     Ok(_) => {}
                     Err(error) => {
                         logs.push(format!("event monitor stopped: {error}"));
@@ -614,9 +749,7 @@ fn format_event_line_with_elapsed(line: &str, elapsed: Duration) -> String {
     };
     match kind.as_str() {
         "STATE_CHANGED" => format!("state: {}", fields.first().cloned().unwrap_or_default()),
-        "TRANSFER_PROGRESS" if fields.len() >= 3 => {
-            format_transfer_progress(&fields, elapsed)
-        }
+        "TRANSFER_PROGRESS" if fields.len() >= 3 => format_transfer_progress(&fields, elapsed),
         "TRANSFER_COMPLETE" => format!(
             "transfer {} complete",
             fields.first().cloned().unwrap_or_default()
@@ -709,107 +842,6 @@ fn transfer_progress_key(line: &str) -> Option<&str> {
     line.split_once(": ").map(|(transfer_id, _)| transfer_id)
 }
 
-fn parse_shell_command(line: &str) -> Result<ShellCommand, String> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return Err("empty command".to_owned());
-    }
-    let args = shell_words(trimmed)?;
-    let command = args.first().map(String::as_str).unwrap_or_default();
-    match command {
-        "help" | "h" | "?" => Ok(ShellCommand::Help),
-        "quit" | "exit" => Ok(ShellCommand::Quit),
-        "status" | "st" => Ok(ShellCommand::Command(ControlCommand::Status)),
-        "list" | "ls" if args.len() == 2 => Ok(ShellCommand::Command(ControlCommand::List {
-            path: args[1].clone(),
-        })),
-        "push" | "send" if args.len() >= 2 => {
-            let local_path = &args[1];
-            let remote_path = args.get(2).cloned().unwrap_or_default();
-            Ok(ShellCommand::Command(ControlCommand::Push {
-                path: PathBuf::from(local_path),
-                remote_path,
-                wait_for_completion: false,
-            }))
-        }
-        "pull" if args.len() >= 2 => {
-            let remote_path = &args[1];
-            let local_path = args.get(2).cloned().unwrap_or_default();
-            Ok(ShellCommand::Command(ControlCommand::Pull {
-                remote_path: remote_path.clone(),
-                local_path: (!local_path.is_empty()).then_some(PathBuf::from(local_path)),
-                wait_for_completion: false,
-            }))
-        }
-        "transfer" if args.len() == 3 => {
-            let transfer_id = uuid::Uuid::parse_str(&args[2])
-                .map_err(|error| format!("invalid transfer id: {error}"))?;
-            let command = match args[1].as_str() {
-                "status" => ControlCommand::TransferStatus { transfer_id },
-                "pause" => ControlCommand::TransferPause { transfer_id },
-                "resume" => ControlCommand::TransferResume { transfer_id },
-                "cancel" => ControlCommand::TransferCancel { transfer_id },
-                action => return Err(format!("unknown transfer action `{action}`")),
-            };
-            Ok(ShellCommand::Command(command))
-        }
-        "list" | "ls" => Err("usage: list <remote-path>".to_owned()),
-        "push" | "send" => Err("usage: push <local-path> [remote-path]".to_owned()),
-        "pull" => Err("usage: pull <remote-path> [local-path]".to_owned()),
-        other => Err(format!("unknown command `{other}`; type `help`")),
-    }
-}
-
-fn shell_words(line: &str) -> Result<Vec<String>, String> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut quote = None;
-    let mut escaped = false;
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
-        }
-        match quote {
-            Some(q) if ch == q => quote = None,
-            Some('"') if ch == '\\' => {
-                if matches!(chars.peek(), Some('"') | Some('\\')) {
-                    escaped = true;
-                } else {
-                    current.push('\\');
-                }
-            }
-            Some(_) => current.push(ch),
-            None => match ch {
-                '\\' if matches!(
-                    chars.peek(),
-                    Some(' ') | Some('\t') | Some('\\') | Some('"') | Some('\'')
-                ) => escaped = true,
-                '\\' => current.push('\\'),
-                '\'' | '"' => quote = Some(ch),
-                c if c.is_whitespace() => {
-                    if !current.is_empty() {
-                        words.push(std::mem::take(&mut current));
-                    }
-                }
-                c => current.push(c),
-            },
-        }
-    }
-    if escaped {
-        return Err("unterminated escape".to_owned());
-    }
-    if quote.is_some() {
-        return Err("unterminated quote".to_owned());
-    }
-    if !current.is_empty() {
-        words.push(current);
-    }
-    Ok(words)
-}
-
 fn print_shell_help() {
     let help = "commands:\n  list <remote-path>\n  pull <remote-path> [local-path]\n  push <local-path> [remote-path]\n  status\n  transfer <status|pause|resume|cancel> <transfer-id>\n  help\n  quit";
     println!("{}", colorize_human_output(help, colors_enabled()));
@@ -900,8 +932,10 @@ mod tests {
     #[test]
     fn shell_words_preserves_single_backslashes_in_windows_paths() {
         assert_eq!(
-            shell_words(r#"push "C:\Users\Emmy2\Downloads\Echo Phone Downloads\HS\_Tools\_3.5.1.exe""#)
-                .unwrap(),
+            shell_words(
+                r#"push "C:\Users\Emmy2\Downloads\Echo Phone Downloads\HS\_Tools\_3.5.1.exe""#
+            )
+            .unwrap(),
             vec![
                 "push",
                 r#"C:\Users\Emmy2\Downloads\Echo Phone Downloads\HS\_Tools\_3.5.1.exe"#

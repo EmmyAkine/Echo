@@ -4,315 +4,30 @@
 //! process remains the sole owner of EchoApp and the phone connection.
 
 mod db;
+mod state;
+mod storage;
 
 use db::ProductivityStore;
 use desktop_core::identity::{FileIdentityStore, FileKeyStore};
 use desktop_core::local_control::{self, ControlCommand};
 use desktop_core::EchoApp;
 use protocol::{Packet, MAX_CHUNK_SIZE};
-use rusqlite::{params, Connection};
-use serde::Serialize;
+use rusqlite::Connection;
+use state::{
+    AppState, DeviceInfo, GuiCommand, ListState, PullState, PushState, SmsMessagesUpdate,
+    StatusPayload, Subscribers, TransferAction, UiEvent,
+};
 use std::fs::File;
 use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::thread;
+use storage::{load_clipboard_sync_setting, persist_clipboard_sync_setting, NotificationStore};
 use tauri::{Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 use transport::{ConnectionState, Event};
 use uuid::Uuid;
-
-#[derive(Clone)]
-struct AppState {
-    core: Arc<EchoApp>,
-    command_tx: tokio::sync::mpsc::UnboundedSender<GuiCommand>,
-    status: Arc<Mutex<ConnectionState>>,
-    pending_pairing: Arc<Mutex<Option<UiEvent>>>,
-    notifications: Arc<NotificationStore>,
-    productivity: Arc<ProductivityStore>,
-    clipboard_enabled: Arc<AtomicBool>,
-    clipboard_configured: Arc<AtomicBool>,
-}
-
-fn echo_data_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Echo")
-}
-
-fn clipboard_sync_setting_path() -> PathBuf {
-    echo_data_dir().join("clipboard-sync.enabled")
-}
-
-fn load_clipboard_sync_setting() -> Option<bool> {
-    let path = clipboard_sync_setting_path();
-    match std::fs::read_to_string(&path) {
-        Ok(value) => match value.trim() {
-            "true" => Some(true),
-            "false" => Some(false),
-            value => {
-                tracing::warn!(path = %path.display(), value, "clipboard sync setting is invalid");
-                None
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "clipboard sync setting could not be loaded");
-            None
-        }
-    }
-}
-
-fn persist_clipboard_sync_setting(enabled: bool) -> Result<(), String> {
-    let path = clipboard_sync_setting_path();
-    let directory = path
-        .parent()
-        .ok_or_else(|| "clipboard setting path has no parent directory".to_owned())?;
-    std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-    std::fs::write(&path, enabled.to_string()).map_err(|error| error.to_string())
-}
-
-struct NotificationStore {
-    connection: Mutex<Connection>,
-}
-
-impl NotificationStore {
-    fn open() -> Result<Self, String> {
-        let directory = echo_data_dir();
-        std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-        let connection = Connection::open(directory.join("notifications.sqlite3"))
-            .map_err(|error| error.to_string())?;
-        Self::from_connection(connection)
-    }
-
-    fn from_connection(connection: Connection) -> Result<Self, String> {
-        connection
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS notifications (
-                id TEXT PRIMARY KEY,
-                package_name TEXT NOT NULL,
-                app_name TEXT NOT NULL,
-                title TEXT NOT NULL,
-                body TEXT NOT NULL,
-                timestamp_unix INTEGER NOT NULL,
-                icon_base64 TEXT,
-                can_reply INTEGER NOT NULL,
-                actions_json TEXT NOT NULL,
-                created_at INTEGER NOT NULL DEFAULT (unixepoch())
-            );",
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(Self {
-            connection: Mutex::new(connection),
-        })
-    }
-
-    fn upsert(&self, notification: &protocol::NotificationPostedData) -> Result<(), String> {
-        let actions =
-            serde_json::to_string(&notification.actions).map_err(|error| error.to_string())?;
-        self.connection.lock().map_err(|_| "notification database lock poisoned".to_owned())?
-            .execute(
-                "INSERT INTO notifications (id, package_name, app_name, title, body, timestamp_unix, icon_base64, can_reply, actions_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(id) DO UPDATE SET package_name=excluded.package_name, app_name=excluded.app_name,
-                 title=excluded.title, body=excluded.body, timestamp_unix=excluded.timestamp_unix,
-                 icon_base64=excluded.icon_base64, can_reply=excluded.can_reply, actions_json=excluded.actions_json",
-                params![notification.id, notification.package_name, notification.app_name,
-                    notification.title, notification.body, notification.timestamp_unix as i64,
-                    notification.app_icon_base64, notification.can_reply, actions],
-            ).map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
-    fn remove(&self, id: &str) -> Result<(), String> {
-        self.connection
-            .lock()
-            .map_err(|_| "notification database lock poisoned".to_owned())?
-            .execute("DELETE FROM notifications WHERE id=?1", params![id])
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
-    fn clear(&self) -> Result<(), String> {
-        self.connection
-            .lock()
-            .map_err(|_| "notification database lock poisoned".to_owned())?
-            .execute("DELETE FROM notifications", [])
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
-    fn replace_snapshot(
-        &self,
-        notifications: &[protocol::NotificationPostedData],
-    ) -> Result<(), String> {
-        let mut connection = self
-            .connection
-            .lock()
-            .map_err(|_| "notification database lock poisoned".to_owned())?;
-        let transaction = connection
-            .transaction()
-            .map_err(|error| error.to_string())?;
-        transaction
-            .execute("DELETE FROM notifications", [])
-            .map_err(|error| error.to_string())?;
-        for notification in notifications {
-            let actions =
-                serde_json::to_string(&notification.actions).map_err(|error| error.to_string())?;
-            transaction.execute(
-                "INSERT INTO notifications (id, package_name, app_name, title, body, timestamp_unix, icon_base64, can_reply, actions_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![notification.id, notification.package_name, notification.app_name,
-                    notification.title, notification.body, notification.timestamp_unix as i64,
-                    notification.app_icon_base64, notification.can_reply, actions],
-            ).map_err(|error| error.to_string())?;
-        }
-        transaction.commit().map_err(|error| error.to_string())
-    }
-
-    fn list(&self) -> Result<Vec<protocol::NotificationPostedData>, String> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| "notification database lock poisoned".to_owned())?;
-        let mut statement = connection.prepare(
-            "SELECT id, package_name, app_name, title, body, timestamp_unix, icon_base64, can_reply, actions_json
-             FROM notifications ORDER BY timestamp_unix DESC",
-        ).map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map([], |row| {
-                let actions_json: String = row.get(8)?;
-                Ok(protocol::NotificationPostedData {
-                    id: row.get(0)?,
-                    package_name: row.get(1)?,
-                    app_name: row.get(2)?,
-                    title: row.get(3)?,
-                    body: row.get(4)?,
-                    timestamp_unix: row.get::<_, i64>(5)?.max(0) as u64,
-                    app_icon_base64: row.get(6)?,
-                    can_reply: row.get(7)?,
-                    actions: serde_json::from_str(&actions_json).unwrap_or_default(),
-                })
-            })
-            .map_err(|error| error.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())
-    }
-}
-
-enum GuiCommand {
-    RestartConnection {
-        response: std_mpsc::Sender<String>,
-    },
-    Control {
-        command: ControlCommand,
-        response: std_mpsc::Sender<String>,
-    },
-    #[allow(dead_code)]
-    PushBytes {
-        bytes: Vec<u8>,
-        remote_path: String,
-        response: std_mpsc::Sender<String>,
-    },
-    StartPull {
-        remote_path: String,
-        local_path: Option<PathBuf>,
-        response: std_mpsc::Sender<String>,
-    },
-    TransferControl {
-        action: TransferAction,
-        response: std_mpsc::Sender<String>,
-    },
-}
-
-#[derive(Clone, Copy)]
-enum TransferAction {
-    Pause,
-    Resume,
-    Cancel,
-}
-
-type Subscribers = Arc<Mutex<Vec<std_mpsc::SyncSender<String>>>>;
-
-struct PushState {
-    transfer_id: Uuid,
-    display_path: String,
-    bytes: Option<Vec<u8>>,
-    file: Option<File>,
-    bytes_total: u64,
-    next_sequence: u32,
-    acked_sequence: u32,
-    bytes_sent: u64,
-    accepted: bool,
-    complete_sent: bool,
-    paused: bool,
-    owner_response: Option<std_mpsc::Sender<String>>,
-}
-
-struct PullState {
-    transfer_id: Uuid,
-    local_dir: PathBuf,
-    source_path: Option<PathBuf>,
-    expected_size: Option<u64>,
-    paused: bool,
-    owner_response: Option<std_mpsc::Sender<String>>,
-}
-
-struct ListState {
-    path: String,
-    owner_response: Option<std_mpsc::Sender<String>>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct UiEvent {
-    kind: String,
-    message: String,
-    state: Option<String>,
-    pairing_code: Option<String>,
-    fingerprint: Option<String>,
-    path: Option<String>,
-    entries: Option<Vec<protocol::DirEntry>>,
-    thumbnail_bytes: Option<Vec<u8>>,
-    transfer_id: Option<Uuid>,
-    bytes_done: Option<u64>,
-    bytes_total: Option<u64>,
-    notifications: Option<Vec<protocol::NotificationPostedData>>,
-    notification_id: Option<String>,
-    package_name: Option<String>,
-    app_name: Option<String>,
-    title: Option<String>,
-    body: Option<String>,
-    timestamp_unix: Option<u64>,
-    app_icon_base64: Option<String>,
-    can_reply: Option<bool>,
-    notification_actions: Option<Vec<protocol::NotificationAction>>,
-    telemetry: Option<protocol::DeviceTelemetry>,
-    quick_action: Option<protocol::QuickActionType>,
-    action_success: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct StatusPayload {
-    owner: String,
-    control: u32,
-    state: String,
-    device_id: String,
-    fingerprint: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct DeviceInfo {
-    device_id: String,
-    fingerprint: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct SmsMessagesUpdate {
-    thread_id: String,
-    messages: Vec<protocol::SmsMessage>,
-}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -868,14 +583,16 @@ async fn push_file(
     state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
     let command_tx = state.command_tx.clone();
-    tokio::task::spawn_blocking(move || dispatch_control(
-        &command_tx,
-        ControlCommand::Push {
-            path: PathBuf::from(path),
-            remote_path: remote_path.unwrap_or_default(),
-            wait_for_completion: true,
-        },
-    ))
+    tokio::task::spawn_blocking(move || {
+        dispatch_control(
+            &command_tx,
+            ControlCommand::Push {
+                path: PathBuf::from(path),
+                remote_path: remote_path.unwrap_or_default(),
+                wait_for_completion: true,
+            },
+        )
+    })
     .await
     .map_err(|error| format!("push command worker failed: {error}"))?
 }
@@ -892,22 +609,22 @@ async fn push_file_bytes(
     let (response_tx, response_rx) = std_mpsc::channel();
     tokio::task::spawn_blocking(move || {
         command_tx
-        .send(GuiCommand::PushBytes {
-            bytes,
-            remote_path,
-            response: response_tx,
-        })
-        .map_err(|_| "desktop GUI command loop is unavailable".to_owned())?;
+            .send(GuiCommand::PushBytes {
+                bytes,
+                remote_path,
+                response: response_tx,
+            })
+            .map_err(|_| "desktop GUI command loop is unavailable".to_owned())?;
         response_rx
-        .recv_timeout(std::time::Duration::from_secs(35))
-        .map_err(|_| "desktop GUI command timed out".to_owned())
-        .and_then(|response| {
-            if response.starts_with("OK\t") {
-                Ok(response)
-            } else {
-                Err(local_control::decode_response_message(&response).unwrap_or(response))
-            }
-        })
+            .recv_timeout(std::time::Duration::from_secs(35))
+            .map_err(|_| "desktop GUI command timed out".to_owned())
+            .and_then(|response| {
+                if response.starts_with("OK\t") {
+                    Ok(response)
+                } else {
+                    Err(local_control::decode_response_message(&response).unwrap_or(response))
+                }
+            })
     })
     .await
     .map_err(|error| format!("push command worker failed: {error}"))?
@@ -1264,38 +981,38 @@ fn handle_control_stream(
                     local_control::response_err("control authentication failed")
                 }
                 Ok((_token, command_line)) => match ControlCommand::parse_request(command_line) {
-                Ok((_request_id, ControlCommand::Subscribe)) => {
-                    handle_subscription(stream, subscribers);
-                    return;
-                }
-                Ok((request_id, command)) => {
-                    let response = match command {
-                        ControlCommand::Ping => local_control::response_ok("desktop-gui"),
-                        command => {
-                            let (response_tx, response_rx) = std_mpsc::channel();
-                            if command_tx
-                                .send(GuiCommand::Control {
-                                    command,
-                                    response: response_tx,
-                                })
-                                .is_err()
-                            {
-                                local_control::response_err(
-                                    "desktop GUI command loop is unavailable",
-                                )
-                            } else {
-                                response_rx.recv().unwrap_or_else(|_| {
+                    Ok((_request_id, ControlCommand::Subscribe)) => {
+                        handle_subscription(stream, subscribers);
+                        return;
+                    }
+                    Ok((request_id, command)) => {
+                        let response = match command {
+                            ControlCommand::Ping => local_control::response_ok("desktop-gui"),
+                            command => {
+                                let (response_tx, response_rx) = std_mpsc::channel();
+                                if command_tx
+                                    .send(GuiCommand::Control {
+                                        command,
+                                        response: response_tx,
+                                    })
+                                    .is_err()
+                                {
                                     local_control::response_err(
                                         "desktop GUI command loop is unavailable",
                                     )
-                                })
+                                } else {
+                                    response_rx.recv().unwrap_or_else(|_| {
+                                        local_control::response_err(
+                                            "desktop GUI command loop is unavailable",
+                                        )
+                                    })
+                                }
                             }
-                        }
-                    };
-                    request_id.map_or(response.clone(), |id| correlate_response(&response, &id))
-                }
-                Err(error) => local_control::response_err(&error),
-            },
+                        };
+                        request_id.map_or(response.clone(), |id| correlate_response(&response, &id))
+                    }
+                    Err(error) => local_control::response_err(&error),
+                },
                 Err(error) => local_control::response_err(&error),
             },
             Err(error) => local_control::response_err(&format!("read failed: {error}")),
@@ -1423,16 +1140,14 @@ fn handle_command(
                 path,
                 remote_path,
                 wait_for_completion,
-            } => {
-                start_push(
-                    core,
-                    &path,
-                    remote_path,
-                    response,
-                    push_state,
-                    wait_for_completion,
-                )
-            }
+            } => start_push(
+                core,
+                &path,
+                remote_path,
+                response,
+                push_state,
+                wait_for_completion,
+            ),
             ControlCommand::Pull {
                 remote_path,
                 local_path,
@@ -1448,36 +1163,30 @@ fn handle_command(
             ControlCommand::TransferStatus { transfer_id } => {
                 report_transfer_status(transfer_id, push_state, pull_state, response)
             }
-            ControlCommand::TransferPause { transfer_id } => {
-                control_transfer_for_id(
-                    core,
-                    transfer_id,
-                    TransferAction::Pause,
-                    push_state,
-                    pull_state,
-                    response,
-                )
-            }
-            ControlCommand::TransferResume { transfer_id } => {
-                control_transfer_for_id(
-                    core,
-                    transfer_id,
-                    TransferAction::Resume,
-                    push_state,
-                    pull_state,
-                    response,
-                )
-            }
-            ControlCommand::TransferCancel { transfer_id } => {
-                control_transfer_for_id(
-                    core,
-                    transfer_id,
-                    TransferAction::Cancel,
-                    push_state,
-                    pull_state,
-                    response,
-                )
-            }
+            ControlCommand::TransferPause { transfer_id } => control_transfer_for_id(
+                core,
+                transfer_id,
+                TransferAction::Pause,
+                push_state,
+                pull_state,
+                response,
+            ),
+            ControlCommand::TransferResume { transfer_id } => control_transfer_for_id(
+                core,
+                transfer_id,
+                TransferAction::Resume,
+                push_state,
+                pull_state,
+                response,
+            ),
+            ControlCommand::TransferCancel { transfer_id } => control_transfer_for_id(
+                core,
+                transfer_id,
+                TransferAction::Cancel,
+                push_state,
+                pull_state,
+                response,
+            ),
             ControlCommand::PairConfirm => {
                 core.confirm_pairing();
                 let _ = response.send(local_control::response_ok("pairing confirmed"));
@@ -1520,21 +1229,28 @@ fn report_transfer_status(
     pull_state: &Option<PullState>,
     response: std_mpsc::Sender<String>,
 ) {
-    if let Some(state) = push_state.as_ref().filter(|state| state.transfer_id == transfer_id) {
+    if let Some(state) = push_state
+        .as_ref()
+        .filter(|state| state.transfer_id == transfer_id)
+    {
         let phase = if state.paused { "paused" } else { "active" };
         let _ = response.send(local_control::response_ok(&format!(
             "transfer_id={transfer_id} kind=push state={phase} bytes_done={} bytes_total={}",
-            state.bytes_sent,
-            state.bytes_total
+            state.bytes_sent, state.bytes_total
         )));
-    } else if let Some(state) = pull_state.as_ref().filter(|state| state.transfer_id == transfer_id) {
+    } else if let Some(state) = pull_state
+        .as_ref()
+        .filter(|state| state.transfer_id == transfer_id)
+    {
         let phase = if state.paused { "paused" } else { "active" };
         let _ = response.send(local_control::response_ok(&format!(
             "transfer_id={transfer_id} kind=pull state={phase} bytes_total={}",
             state.expected_size.unwrap_or(0)
         )));
     } else {
-        let _ = response.send(local_control::response_err("transfer not found or already terminal"));
+        let _ = response.send(local_control::response_err(
+            "transfer not found or already terminal",
+        ));
     }
 }
 
@@ -1546,10 +1262,16 @@ fn control_transfer_for_id(
     pull_state: &mut Option<PullState>,
     response: std_mpsc::Sender<String>,
 ) {
-    let matches_push = push_state.as_ref().is_some_and(|state| state.transfer_id == transfer_id);
-    let matches_pull = pull_state.as_ref().is_some_and(|state| state.transfer_id == transfer_id);
+    let matches_push = push_state
+        .as_ref()
+        .is_some_and(|state| state.transfer_id == transfer_id);
+    let matches_pull = pull_state
+        .as_ref()
+        .is_some_and(|state| state.transfer_id == transfer_id);
     if !matches_push && !matches_pull {
-        let _ = response.send(local_control::response_err("transfer not found or already terminal"));
+        let _ = response.send(local_control::response_err(
+            "transfer not found or already terminal",
+        ));
         return;
     }
     control_transfer(core, action, push_state, pull_state, response);
@@ -1735,10 +1457,12 @@ fn start_push_source(
     }) {
         Ok(()) => {
             if !wait_for_completion {
-                let _ = response.take().expect("background response sender").send(local_control::response_ok(&format!(
-                    "transfer_id={} state=running push started",
-                    state.transfer_id
-                )));
+                let _ = response.take().expect("background response sender").send(
+                    local_control::response_ok(&format!(
+                        "transfer_id={} state=running push started",
+                        state.transfer_id
+                    )),
+                );
             }
             *push_state = Some(state);
         }
@@ -2233,7 +1957,8 @@ fn respond_push(state: &mut PushState, response: String) {
 }
 
 fn augment_transfer_response(transfer_id: Uuid, response: String) -> String {
-    let message = local_control::decode_response_message(&response).unwrap_or_else(|| response.clone());
+    let message =
+        local_control::decode_response_message(&response).unwrap_or_else(|| response.clone());
     let state = if response.starts_with("OK\t") {
         "completed"
     } else if message.to_ascii_lowercase().contains("cancel") {
