@@ -7,9 +7,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
-import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -21,10 +18,9 @@ import androidx.appcompat.app.AppCompatActivity
  * surface while its runtime adapter is integrated independently.
  */
 class MainActivity : AppCompatActivity() {
-    private lateinit var content: FrameLayout
-    private lateinit var navigation: LinearLayout
     private var screen = ReleaseScreen.HOME
-    private var state = ReleaseUiState()
+    private var state = ReleaseUiState(connected = true, pairedPcName = "Emmy-ThinkPad")
+    private lateinit var designView: EchoDesignView
 
     private val filePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri ?: return@registerForActivityResult
@@ -38,68 +34,29 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         window.statusBarColor = EchoPalette.BACKGROUND
         window.navigationBarColor = EchoPalette.BACKGROUND
-        renderShell()
-    }
-
-    private fun renderShell() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(EchoPalette.BACKGROUND)
-        }
-        content = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f,
-            )
-        }
-        navigation = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(EchoPalette.SURFACE)
-        }
-        root.addView(content)
-        root.addView(navigation)
-        setContentView(root)
-        render()
-    }
-
-    private fun render() {
-        content.removeAllViews()
-        val body = when (screen) {
-            ReleaseScreen.HOME -> buildHomeScreen(this, state, ::navigate, ::confirmLockPc)
-            ReleaseScreen.TRANSFERS -> buildTransfersScreen(this, state) {
-                filePicker.launch(arrayOf("*/*"))
-            }
-            ReleaseScreen.PAIRING -> buildPairingScreen(this, state) {
+        designView = EchoDesignView(
+            context = this,
+            state = state,
+            screen = screen,
+            onSelectFile = { filePicker.launch(arrayOf("*/*")) },
+            onLockPc = ::confirmLockPc,
+            onStartPairing = {
                 state = state.copy(pairingActive = true)
                 render()
-            }
-            ReleaseScreen.PERMISSIONS -> buildPermissionsScreen(
-                this,
-                onNotifications = ::openNotificationSettings,
-                onBackground = ::openBatterySettings,
-            )
-            ReleaseScreen.SETTINGS -> buildSettingsScreen(
-                this,
-                onPairing = { navigate(ReleaseScreen.PAIRING) },
-                onPermissions = { navigate(ReleaseScreen.PERMISSIONS) },
-            )
-        }
-        content.addView(ScrollView(this).apply {
-            isFillViewport = true
-            addView(body)
-        })
-        navigation.removeAllViews()
-        ReleaseScreen.entries.forEach { destination ->
-            navigation.addView(navButton(destination, destination == screen) {
-                navigate(destination)
-            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        }
+            },
+            onPermissions = ::openNotificationSettings,
+            onSettings = { navigate(ReleaseScreen.SETTINGS) },
+        )
+        setContentView(designView)
     }
 
     private fun navigate(destination: ReleaseScreen) {
         screen = destination
         render()
+    }
+
+    private fun render() {
+        designView.update(screen, state)
     }
 
     private fun confirmLockPc() {
