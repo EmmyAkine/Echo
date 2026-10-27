@@ -93,5 +93,5 @@ pub fn directed_broadcast(addr: SocketAddr) -> SocketAddr {
 }
 
 #[cfg(test)]
-#[path = "discovery_tests.rs"]
+#[path = "tests/discovery.rs"]
 mod tests;

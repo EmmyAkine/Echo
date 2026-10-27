@@ -59,5 +59,5 @@ impl PairingMode {
 }
 
 #[cfg(test)]
-#[path = "pairing_mode_tests.rs"]
+#[path = "tests/pairing_mode.rs"]
 mod tests;

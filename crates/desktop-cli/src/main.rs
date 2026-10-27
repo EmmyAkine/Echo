@@ -911,5 +911,5 @@ async fn simulate_phone(app: &EchoApp) {
 }
 
 #[cfg(test)]
-#[path = "main_tests.rs"]
+#[path = "tests/main.rs"]
 mod tests;

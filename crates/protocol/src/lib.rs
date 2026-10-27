@@ -702,4 +702,5 @@ fn validate_packet_limits(packet: &Packet) -> Result<(), FrameError> {
 }
 
 #[cfg(test)]
+#[path = "tests/protocol.rs"]
 mod tests;

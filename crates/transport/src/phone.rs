@@ -479,5 +479,5 @@ mod connection {
 
 use connection::*;
 #[cfg(test)]
-#[path = "phone_tests.rs"]
+#[path = "tests/phone.rs"]
 mod tests;

@@ -592,5 +592,5 @@ pub enum PairingOutcome {
     TimedOut,
 }
 #[cfg(test)]
-#[path = "trust_tests.rs"]
+#[path = "tests/trust.rs"]
 mod tests;

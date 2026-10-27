@@ -116,5 +116,5 @@ pub fn pkcs8_der(key: &SigningKey) -> rustls_pki_types::PrivatePkcs8KeyDer<'stat
 }
 
 #[cfg(test)]
-#[path = "keys_tests.rs"]
+#[path = "tests/keys.rs"]
 mod tests;

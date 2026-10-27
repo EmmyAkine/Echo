@@ -501,5 +501,5 @@ pub fn parse_authenticated_line(line: &str) -> Result<(String, &str), String> {
 }
 
 #[cfg(test)]
-#[path = "local_control_tests.rs"]
+#[path = "tests/local_control.rs"]
 mod tests;

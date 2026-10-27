@@ -368,5 +368,5 @@ fn call_cache_id(entry: &CallLogEntry) -> String {
 }
 
 #[cfg(test)]
-#[path = "db_tests.rs"]
+#[path = "tests/db.rs"]
 mod tests;
