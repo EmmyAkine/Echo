@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">Echo</string>
+    <string name="home">Home</string>
+    <string name="transfers">Transfers</string>
+    <string name="pairing">Pairing</string>
+    <string name="permissions">Permissions</string>
+    <string name="settings">Settings</string>
+</resources>
