@@ -1,0 +1,613 @@
+//! Connection runtime and local-control server orchestration.
+//!
+//! These functions are kept together so their responsibility is visible to
+//! contributors without requiring them to read the application bootstrap.
+
+use super::*;
+
+pub(crate) async fn run_runtime(
+    core: Arc<EchoApp>,
+    status: Arc<Mutex<ConnectionState>>,
+    pending_pairing: Arc<Mutex<Option<UiEvent>>>,
+    notifications: Arc<NotificationStore>,
+    productivity: Arc<ProductivityStore>,
+    clipboard_enabled: Arc<AtomicBool>,
+    clipboard_suppression: Arc<Mutex<Option<String>>>,
+    command_tx: tokio::sync::mpsc::UnboundedSender<GuiCommand>,
+    mut command_rx: tokio::sync::mpsc::UnboundedReceiver<GuiCommand>,
+    app_handle: tauri::AppHandle,
+) {
+    let subscribers = Subscribers::default();
+    if let Err(error) = start_control_server(command_tx, subscribers.clone()) {
+        tracing::error!(%error, "GUI local control server could not start");
+        emit_log(&app_handle, format!("Local control unavailable: {error}"));
+        return;
+    }
+
+    // IPC commands and CLI commands share this same runtime command queue.
+    let mut events = core.subscribe();
+    let mut run_task = core.start_connection();
+    let mut current_status = ConnectionState::Idle;
+    let mut push_state: Option<PushState> = None;
+    let mut pull_state: Option<PullState> = None;
+    let mut list_state: Option<ListState> = None;
+
+    loop {
+        tokio::select! {
+            _ = &mut run_task => break,
+            command = command_rx.recv() => {
+                let Some(command) = command else { break; };
+                if let GuiCommand::RestartConnection { response } = &command {
+                    if matches!(current_status, ConnectionState::Connected) {
+                        let _ = response.send(local_control::response_ok("already connected"));
+                        continue;
+                    }
+                    core.reject_pairing();
+                    run_task.abort();
+                    let _ = (&mut run_task).await;
+                    if let Ok(mut pairing) = pending_pairing.lock() { *pairing = None; }
+                    current_status = ConnectionState::Idle;
+                    if let Ok(mut value) = status.lock() { *value = ConnectionState::Idle; }
+                    run_task = core.start_connection();
+                    let _ = response.send(local_control::response_ok("connection lifecycle restarted"));
+                    continue;
+                }
+                let previous_push_id = push_state.as_ref().map(|state| state.transfer_id);
+                let previous_pull_id = pull_state.as_ref().map(|state| state.transfer_id);
+                handle_command(&core, command, &mut push_state, &mut pull_state, &mut list_state, &current_status);
+                if let Some(state) = &push_state {
+                    if Some(state.transfer_id) != previous_push_id {
+                        emit_transfer_started(&app_handle, state.transfer_id, &state.display_path, state.bytes_total);
+                    }
+                } else if let Some(state) = &pull_state {
+                    if Some(state.transfer_id) != previous_pull_id {
+                        emit_transfer_started(&app_handle, state.transfer_id, "remote file", state.expected_size.unwrap_or(0));
+                    }
+                }
+            }
+            event = events.recv() => match event {
+                Ok(event) => {
+                    match &event {
+                        Event::NotificationPosted { id, package_name, app_name, title, body, timestamp_unix, app_icon_base64, can_reply, actions } => {
+                            let notification = protocol::NotificationPostedData {
+                                id: id.clone(), package_name: package_name.clone(), app_name: app_name.clone(),
+                                title: title.clone(), body: body.clone(), timestamp_unix: *timestamp_unix,
+                                app_icon_base64: app_icon_base64.clone(), can_reply: *can_reply, actions: actions.clone(),
+                            };
+                            if let Err(error) = notifications.upsert(&notification) { tracing::warn!(%error, "notification cache update failed"); }
+                            show_native_notification(&app_handle, id, app_name, title, body);
+                        }
+                        Event::NotificationDismissed { id } => {
+                            if let Err(error) = notifications.remove(id) { tracing::warn!(%error, "notification cache removal failed"); }
+                        }
+                        Event::NotificationSyncResponse { notifications: snapshot } => {
+                            if let Err(error) = notifications.replace_snapshot(snapshot) { tracing::warn!(%error, "notification cache reconciliation failed"); }
+                        }
+                        Event::SmsThreadListReceived { threads } => {
+                            if let Err(error) = productivity.upsert_sms_threads(threads) {
+                                tracing::warn!(%error, "SMS thread cache update failed");
+                            } else if !threads.is_empty() {
+                                let _ = app_handle.emit("echo://sms-threads-updated", threads);
+                            }
+                        }
+                        Event::SmsMessagesReceived { thread_id, messages } => {
+                            if let Err(error) = productivity.upsert_sms_messages(thread_id, messages) {
+                                tracing::warn!(%thread_id, %error, "SMS message cache update failed");
+                            } else if !messages.is_empty() {
+                                let payload = SmsMessagesUpdate {
+                                    thread_id: thread_id.clone(),
+                                    messages: messages.clone(),
+                                };
+                                let _ = app_handle.emit("echo://sms-messages-updated", payload);
+                                if let Ok(Some(thread)) = productivity.sms_thread(thread_id) {
+                                    let _ = app_handle.emit("echo://sms-threads-updated", vec![thread]);
+                                }
+                            }
+                        }
+                        Event::SmsReceived { thread_id, message } => {
+                            if let Err(error) = productivity.upsert_sms_messages(
+                                thread_id,
+                                std::slice::from_ref(message),
+                            ) {
+                                tracing::warn!(%thread_id, %error, "live SMS cache update failed");
+                            } else {
+                                let payload = SmsMessagesUpdate {
+                                    thread_id: thread_id.clone(),
+                                    messages: vec![message.clone()],
+                                };
+                                let _ = app_handle.emit("echo://sms-messages-updated", payload);
+                                if let Ok(Some(thread)) = productivity.sms_thread(thread_id) {
+                                    let _ = app_handle.emit("echo://sms-threads-updated", vec![thread]);
+                                }
+                            }
+                        }
+                        Event::SmsSubscriptionsReceived { subscriptions } => {
+                            let _ = app_handle.emit(
+                                "echo://sms-subscriptions-updated",
+                                subscriptions,
+                            );
+                        }
+                        Event::CallLogEntriesReceived { entries } => {
+                            if let Err(error) = productivity.upsert_call_logs(entries) {
+                                tracing::warn!(%error, "call-log cache update failed");
+                            } else if !entries.is_empty() {
+                                let _ = app_handle.emit("echo://call-logs-updated", entries);
+                            }
+                        }
+                        Event::CallLogEntryAdded { entry } => {
+                            if let Err(error) = productivity.upsert_call_logs(std::slice::from_ref(entry)) {
+                                tracing::warn!(%error, "live call-log cache update failed");
+                            } else {
+                                let _ = app_handle.emit(
+                                    "echo://call-logs-updated",
+                                    vec![entry.clone()],
+                                );
+                            }
+                        }
+                        Event::DeviceTelemetryReceived { telemetry } => {
+                            let _ = app_handle.emit("echo://device-telemetry", telemetry);
+                        }
+                        Event::DeviceActionResultReceived { action, success, message } => {
+                            let _ = app_handle.emit(
+                                "echo://quick-action-result",
+                                serde_json::json!({
+                                    "action": action,
+                                    "success": success,
+                                    "message": message,
+                                }),
+                            );
+                        }
+                        Event::ClipboardUpdateReceived {
+                            content_type: protocol::ClipboardType::Text,
+                            text: Some(text),
+                            ..
+                        } => {
+                            tracing::info!(characters = text.chars().count(), "phone clipboard packet reached desktop runtime");
+                            if !clipboard_enabled.load(Ordering::Relaxed) {
+                                tracing::info!("phone clipboard update ignored because sync is disabled");
+                                continue;
+                            }
+                            if let Ok(mut value) = clipboard_suppression.lock() {
+                                *value = Some(text.clone());
+                            }
+                            match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text.clone())) {
+                                Ok(()) => {
+                                    tracing::info!("phone clipboard text written to Windows clipboard");
+                                    let _ = app_handle.emit("echo://clipboard-received", ());
+                                }
+                                Err(error) => {
+                                    if let Ok(mut value) = clipboard_suppression.lock() {
+                                        *value = None;
+                                    }
+                                    tracing::warn!(%error, "could not update Windows clipboard");
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Event::StateChanged { to, .. } = &event {
+                        current_status = to.clone();
+                        if let Ok(mut value) = status.lock() { *value = to.clone(); }
+                    } else if let Event::Disconnected { reason } = &event {
+                        current_status = ConnectionState::Disconnected(reason.clone());
+                        if let Ok(mut value) = status.lock() { *value = current_status.clone(); }
+                    }
+                    apply_push_event(&core, &event, &mut push_state);
+                    if let Some(progress) = push_progress_event(&event, &push_state) {
+                        emit_event(&app_handle, &progress, &pending_pairing);
+                        broadcast_event(&subscribers, &progress);
+                    }
+                    apply_pull_event(&event, &mut pull_state);
+                    apply_list_event(&event, &mut list_state);
+                    emit_event(&app_handle, &event, &pending_pairing);
+                    broadcast_event(&subscribers, &event);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    emit_log(&app_handle, format!("Event stream lagged; skipped {skipped} events."));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+}
+
+pub(crate) fn start_control_server(
+    command_tx: tokio::sync::mpsc::UnboundedSender<GuiCommand>,
+    subscribers: Subscribers,
+) -> std::io::Result<thread::JoinHandle<()>> {
+    let listener = std::net::TcpListener::bind(local_control::CONTROL_ADDR)?;
+    let auth_token = local_control::register_owner("desktop-gui")?;
+    Ok(thread::Builder::new()
+        .name("echo-gui-control".to_owned())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let command_tx = command_tx.clone();
+                let subscribers = subscribers.clone();
+                let auth_token = auth_token.clone();
+                let _ = thread::spawn(move || {
+                    handle_control_stream(stream, command_tx, subscribers, &auth_token)
+                });
+            }
+        })?)
+}
+
+pub(crate) fn handle_control_stream(
+    mut stream: std::net::TcpStream,
+    command_tx: tokio::sync::mpsc::UnboundedSender<GuiCommand>,
+    subscribers: Subscribers,
+    auth_token: &str,
+) {
+    let mut line = String::new();
+    let response = match stream.try_clone() {
+        Ok(clone) => match std::io::BufReader::new(clone)
+            .take(local_control::MAX_CONTROL_LINE_BYTES as u64 + 1)
+            .read_line(&mut line)
+        {
+            Ok(0) => local_control::response_err("empty command"),
+            Ok(_) if line.len() > local_control::MAX_CONTROL_LINE_BYTES => {
+                local_control::response_err("control command exceeds maximum size")
+            }
+            Ok(_) => match local_control::parse_authenticated_line(&line) {
+                Ok((token, _command_line)) if token != auth_token => {
+                    local_control::response_err("control authentication failed")
+                }
+                Ok((_token, command_line)) => match ControlCommand::parse_request(command_line) {
+                    Ok((_request_id, ControlCommand::Subscribe)) => {
+                        handle_subscription(stream, subscribers);
+                        return;
+                    }
+                    Ok((request_id, command)) => {
+                        let response = match command {
+                            ControlCommand::Ping => local_control::response_ok("desktop-gui"),
+                            command => {
+                                let (response_tx, response_rx) = std_mpsc::channel();
+                                if command_tx
+                                    .send(GuiCommand::Control {
+                                        command,
+                                        response: response_tx,
+                                    })
+                                    .is_err()
+                                {
+                                    local_control::response_err(
+                                        "desktop GUI command loop is unavailable",
+                                    )
+                                } else {
+                                    response_rx.recv().unwrap_or_else(|_| {
+                                        local_control::response_err(
+                                            "desktop GUI command loop is unavailable",
+                                        )
+                                    })
+                                }
+                            }
+                        };
+                        request_id.map_or(response.clone(), |id| correlate_response(&response, &id))
+                    }
+                    Err(error) => local_control::response_err(&error),
+                },
+                Err(error) => local_control::response_err(&error),
+            },
+            Err(error) => local_control::response_err(&format!("read failed: {error}")),
+        },
+        Err(error) => local_control::response_err(&format!("clone failed: {error}")),
+    };
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+pub(crate) fn correlate_response(response: &str, request_id: &str) -> String {
+    let message = local_control::decode_response_message(response)
+        .unwrap_or_else(|| "malformed GUI response".to_owned());
+    let message = format!("request_id={request_id} {message}");
+    if response.starts_with("OK\t") {
+        local_control::response_ok(&message)
+    } else {
+        local_control::response_err(&message)
+    }
+}
+
+pub(crate) fn handle_subscription(mut stream: std::net::TcpStream, subscribers: Subscribers) {
+    // A bounded queue prevents a stalled CLI subscriber from growing memory
+    // without limit. A slow subscriber is removed once its queue is full.
+    let (event_tx, event_rx) = std_mpsc::sync_channel(256);
+    if let Ok(mut values) = subscribers.lock() {
+        values.push(event_tx);
+    }
+    let _ = stream.write_all(local_control::response_ok("subscribed").as_bytes());
+    let _ = stream.flush();
+    while let Ok(line) = event_rx.recv() {
+        if stream
+            .write_all(line.as_bytes())
+            .and_then(|_| stream.flush())
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+pub(crate) fn handle_command(
+    core: &EchoApp,
+    command: GuiCommand,
+    push_state: &mut Option<PushState>,
+    pull_state: &mut Option<PullState>,
+    list_state: &mut Option<ListState>,
+    status: &ConnectionState,
+) {
+    let requires_phone = match &command {
+        GuiCommand::Control { command, .. } => matches!(
+            command,
+            ControlCommand::List { .. }
+                | ControlCommand::Thumbnail { .. }
+                | ControlCommand::Push { .. }
+                | ControlCommand::Pull { .. }
+                | ControlCommand::TransferPause { .. }
+                | ControlCommand::TransferResume { .. }
+                | ControlCommand::TransferCancel { .. }
+                | ControlCommand::SendPacket { .. }
+        ),
+        GuiCommand::PushBytes { .. } => true,
+        GuiCommand::StartPull { .. } => true,
+        GuiCommand::TransferControl { .. } => true,
+        GuiCommand::RestartConnection { .. } => false,
+    };
+    if requires_phone && !matches!(status, ConnectionState::Connected) {
+        let response = match command {
+            GuiCommand::Control { response, .. }
+            | GuiCommand::PushBytes { response, .. }
+            | GuiCommand::StartPull { response, .. }
+            | GuiCommand::TransferControl { response, .. }
+            | GuiCommand::RestartConnection { response } => response,
+        };
+        let _ = response.send(local_control::response_err(&format!(
+            "phone is not actively connected; state={}",
+            state_text(status)
+        )));
+        return;
+    }
+    match command {
+        GuiCommand::RestartConnection { response } => {
+            let _ = response.send(local_control::response_err(
+                "connection restart must be handled by the runtime",
+            ));
+        }
+        GuiCommand::PushBytes {
+            bytes,
+            remote_path,
+            response,
+        } => start_push_bytes(core, remote_path, bytes, response, push_state),
+        GuiCommand::StartPull {
+            remote_path,
+            local_path,
+            response,
+        } => start_pull(core, remote_path, local_path, response, pull_state, false),
+        GuiCommand::TransferControl { action, response } => {
+            control_transfer(core, action, push_state, pull_state, response)
+        }
+        GuiCommand::Control { command, response } => match command {
+            ControlCommand::Status => {
+                let _ = response.send(local_control::response_ok(&format!(
+                    "owner=desktop-gui control={} state={}",
+                    local_control::CONTROL_PROTOCOL_VERSION,
+                    state_text(status)
+                )));
+            }
+            ControlCommand::List { path } => start_list(core, path, response, list_state),
+            ControlCommand::Thumbnail {
+                path,
+                max_dimension,
+            } => send_packet_response(
+                core,
+                Packet::RequestThumbnail {
+                    path,
+                    max_dimension,
+                },
+                response,
+                "thumbnail requested",
+            ),
+            ControlCommand::SendPacket { packet } => {
+                send_packet_response(core, packet, response, "packet sent")
+            }
+            ControlCommand::Push {
+                path,
+                remote_path,
+                wait_for_completion,
+            } => start_push(
+                core,
+                &path,
+                remote_path,
+                response,
+                push_state,
+                wait_for_completion,
+            ),
+            ControlCommand::Pull {
+                remote_path,
+                local_path,
+                wait_for_completion,
+            } => start_pull(
+                core,
+                remote_path,
+                local_path,
+                response,
+                pull_state,
+                wait_for_completion,
+            ),
+            ControlCommand::TransferStatus { transfer_id } => {
+                report_transfer_status(transfer_id, push_state, pull_state, response)
+            }
+            ControlCommand::TransferPause { transfer_id } => control_transfer_for_id(
+                core,
+                transfer_id,
+                TransferAction::Pause,
+                push_state,
+                pull_state,
+                response,
+            ),
+            ControlCommand::TransferResume { transfer_id } => control_transfer_for_id(
+                core,
+                transfer_id,
+                TransferAction::Resume,
+                push_state,
+                pull_state,
+                response,
+            ),
+            ControlCommand::TransferCancel { transfer_id } => control_transfer_for_id(
+                core,
+                transfer_id,
+                TransferAction::Cancel,
+                push_state,
+                pull_state,
+                response,
+            ),
+            ControlCommand::PairConfirm => {
+                core.confirm_pairing();
+                let _ = response.send(local_control::response_ok("pairing confirmed"));
+            }
+            ControlCommand::PairReject => {
+                core.reject_pairing();
+                let _ = response.send(local_control::response_ok("pairing rejected"));
+            }
+            ControlCommand::Ping => {
+                let _ = response.send(local_control::response_ok("desktop-gui"));
+            }
+            ControlCommand::Subscribe => {
+                let _ = response.send(local_control::response_err(
+                    "subscribe is a streaming command",
+                ));
+            }
+            ControlCommand::Shutdown => {
+                let _ = response.send(local_control::response_err("close the GUI to stop Echo"));
+            }
+        },
+    }
+}
+
+pub(crate) fn send_packet_response(
+    core: &EchoApp,
+    packet: Packet,
+    response: std_mpsc::Sender<String>,
+    label: &str,
+) {
+    let result = core.send_packet(packet);
+    let _ = response.send(match result {
+        Ok(()) => local_control::response_ok(label),
+        Err(error) => local_control::response_err(&format!("command failed: {error}")),
+    });
+}
+
+pub(crate) fn report_transfer_status(
+    transfer_id: Uuid,
+    push_state: &Option<PushState>,
+    pull_state: &Option<PullState>,
+    response: std_mpsc::Sender<String>,
+) {
+    if let Some(state) = push_state
+        .as_ref()
+        .filter(|state| state.transfer_id == transfer_id)
+    {
+        let phase = if state.paused { "paused" } else { "active" };
+        let _ = response.send(local_control::response_ok(&format!(
+            "transfer_id={transfer_id} kind=push state={phase} bytes_done={} bytes_total={}",
+            state.bytes_sent, state.bytes_total
+        )));
+    } else if let Some(state) = pull_state
+        .as_ref()
+        .filter(|state| state.transfer_id == transfer_id)
+    {
+        let phase = if state.paused { "paused" } else { "active" };
+        let _ = response.send(local_control::response_ok(&format!(
+            "transfer_id={transfer_id} kind=pull state={phase} bytes_total={}",
+            state.expected_size.unwrap_or(0)
+        )));
+    } else {
+        let _ = response.send(local_control::response_err(
+            "transfer not found or already terminal",
+        ));
+    }
+}
+
+pub(crate) fn control_transfer_for_id(
+    core: &EchoApp,
+    transfer_id: Uuid,
+    action: TransferAction,
+    push_state: &mut Option<PushState>,
+    pull_state: &mut Option<PullState>,
+    response: std_mpsc::Sender<String>,
+) {
+    let matches_push = push_state
+        .as_ref()
+        .is_some_and(|state| state.transfer_id == transfer_id);
+    let matches_pull = pull_state
+        .as_ref()
+        .is_some_and(|state| state.transfer_id == transfer_id);
+    if !matches_push && !matches_pull {
+        let _ = response.send(local_control::response_err(
+            "transfer not found or already terminal",
+        ));
+        return;
+    }
+    control_transfer(core, action, push_state, pull_state, response);
+}
+
+pub(crate) fn start_list(
+    core: &EchoApp,
+    path: String,
+    response: std_mpsc::Sender<String>,
+    list_state: &mut Option<ListState>,
+) {
+    if list_state.is_some() {
+        let _ = response.send(local_control::response_err(
+            "another directory listing is already in progress",
+        ));
+        return;
+    }
+    if let Err(error) = core.send_packet(Packet::ListDirectory { path: path.clone() }) {
+        let _ = response.send(local_control::response_err(&format!(
+            "list request failed: {error}"
+        )));
+        return;
+    }
+    *list_state = Some(ListState {
+        path,
+        owner_response: Some(response),
+    });
+}
+
+pub(crate) fn apply_list_event(event: &Event, list_state: &mut Option<ListState>) {
+    let Some(state) = list_state.as_mut() else {
+        return;
+    };
+    match event {
+        Event::DirectoryListingReceived { path, entries } if path == &state.path => {
+            let response = match serde_json::to_string(entries) {
+                Ok(payload) if payload.len() <= local_control::MAX_CONTROL_LINE_BYTES => {
+                    local_control::response_ok(&format!("listing={payload}"))
+                }
+                Ok(_) => {
+                    local_control::response_err("directory listing exceeds control response size")
+                }
+                Err(error) => {
+                    local_control::response_err(&format!("could not encode listing: {error}"))
+                }
+            };
+            if let Some(sender) = state.owner_response.take() {
+                let _ = sender.send(response);
+            }
+            *list_state = None;
+        }
+        Event::ErrorReceived { message } if message.starts_with("list directory failed for ") => {
+            if let Some(sender) = state.owner_response.take() {
+                let _ = sender.send(local_control::response_err(message));
+            }
+            *list_state = None;
+        }
+        Event::Disconnected { reason } => {
+            if let Some(sender) = state.owner_response.take() {
+                let _ = sender.send(local_control::response_err(&format!(
+                    "list failed: phone disconnected: {reason}"
+                )));
+            }
+            *list_state = None;
+        }
+        _ => {}
+    }
+}
