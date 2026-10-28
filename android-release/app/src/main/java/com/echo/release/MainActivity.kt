@@ -89,6 +89,7 @@ class MainActivity : ComponentActivity() {
                 onStopService = ::stopEcho,
                 onAutoStartChanged = ::setAutoStartEnabled,
                 onDarkModeChanged = ::setDarkModeEnabled,
+                onClearTransferHistory = ::clearTransferHistory,
                 onStartPairing = ::openPairingMode,
                 onAcceptPairing = {
                     EchoBridge.enablePairingMode(0)
@@ -223,6 +224,10 @@ class MainActivity : ComponentActivity() {
         getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE).edit().putBoolean("sms_enabled", enabled).apply()
         EchoBridge.setSmsEnabled(enabled)
         state = state.copy(smsEnabled = enabled)
+    }
+
+    private fun clearTransferHistory() {
+        state = state.copy(transferHistory = emptyList())
     }
 
     private fun openPairingMode() {

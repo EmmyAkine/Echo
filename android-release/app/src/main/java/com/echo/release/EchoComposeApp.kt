@@ -86,6 +86,7 @@ fun EchoComposeApp(
     onForgetTrustedPc: (TrustedPc) -> Unit = {},
     onAutoStartChanged: (Boolean) -> Unit = {},
     onDarkModeChanged: (Boolean) -> Unit = {},
+    onClearTransferHistory: () -> Unit = {},
 ) {
     val palette = if (state.darkMode) DarkPalette else LightPalette
     CompositionLocalProvider(LocalEchoPalette provides palette) {
@@ -97,7 +98,7 @@ fun EchoComposeApp(
                 ScreenPage(Modifier.padding(padding)) {
                     when (screen) {
                         ReleaseScreen.HOME -> Home(state, onSelectFile, onLock, onUnavailableAction, onNavigate, onStartService, onStopService)
-                        ReleaseScreen.TRANSFERS -> Transfers(state, onSelectFile, onUnavailableAction)
+                        ReleaseScreen.TRANSFERS -> Transfers(state, onSelectFile, onUnavailableAction, onClearTransferHistory)
                         ReleaseScreen.PAIRING -> Pairing(state, onStartPairing, onAcceptPairing, onConfirmPairing, onRejectPairing, onForgetTrustedPc)
                         ReleaseScreen.PERMISSIONS -> Permissions(state, onPermissions, onRequestNotifications, onBatterySettings, onClipboardSyncChanged, onSmsChanged)
                         ReleaseScreen.SETTINGS -> Settings(state, onAutoStartChanged, onDarkModeChanged, { onNavigate(ReleaseScreen.PAIRING) })
@@ -150,8 +151,14 @@ private fun Home(state: ReleaseUiState, onSelectFile: () -> Unit, onLock: () -> 
         ActionTile(Modifier.weight(1f), Icons.Default.UploadFile, "Send File", "Transfer to PC", false, { if (state.connected) onSelectFile() else onUnavailableAction() })
     }
     state.selectedFileName?.let { TransferCard(it, state.transferProgress, state.transferActive, compact = true) }
-    Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) { Text("Recent Activity", color = TextMuted, fontSize = 12.sp); Text("History", color = Primary, fontSize = 11.sp) }
-    SurfaceCard { Text("No recent activity", color = TextMuted, fontSize = 12.sp, modifier = Modifier.padding(16.dp)) }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) { Text("Recent Activity", color = TextMuted, fontSize = 12.sp); Text("History", color = Primary, fontSize = 11.sp, modifier = Modifier.clickable { onNavigate(ReleaseScreen.TRANSFERS) }) }
+    SurfaceCard {
+        if (state.transferHistory.isEmpty()) {
+            Text("No recent activity", color = TextMuted, fontSize = 12.sp, modifier = Modifier.padding(16.dp))
+        } else {
+            Column(Modifier.padding(horizontal = 16.dp)) { state.transferHistory.take(3).forEach { ActivityRow(it, "Recent", false) } }
+        }
+    }
     if (showConnectionInfo) {
         AlertDialog(
             onDismissRequest = { showConnectionInfo = false },
@@ -270,14 +277,24 @@ private fun TransferCard(file: String, progress: Int, active: Boolean, compact: 
 private fun ActivityRow(title: String, time: String, active: Boolean) { Row(Modifier.fillMaxWidth().padding(vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) { Dot(if (active) Primary else TextMuted); Text(title, color = TextPrimary, fontSize = 12.sp, modifier = Modifier.weight(1f).padding(start = 10.dp), maxLines = 1, overflow = TextOverflow.Ellipsis); Text(time, color = TextMuted, fontSize = 10.sp) } }
 
 @Composable
-private fun Transfers(state: ReleaseUiState, onSelectFile: () -> Unit, onUnavailableAction: () -> Unit) {
+private fun Transfers(state: ReleaseUiState, onSelectFile: () -> Unit, onUnavailableAction: () -> Unit, onClearTransferHistory: () -> Unit) {
+    var selectedTab by remember { mutableStateOf("All") }
     PageHeader("Transfers", "${state.pairedPcName ?: "No PC paired"}  •  ${if (state.connected) "Connected" else "Disconnected"}") { Button(onClick = { if (state.connected) onSelectFile() else onUnavailableAction() }, contentPadding = PaddingValues(horizontal = 14.dp), modifier = Modifier.height(34.dp)) { Icon(Icons.Default.Add, null, Modifier.size(15.dp)); Spacer(Modifier.width(4.dp)); Text("Send", fontSize = 12.sp) } }
-    Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) { Text("All", Modifier.background(Surface, RoundedCornerShape(6.dp)).padding(horizontal = 12.dp, vertical = 7.dp), fontSize = 13.sp); Text("Active", color = TextMuted, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp), fontSize = 13.sp); Text("History", color = TextMuted, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp), fontSize = 13.sp) }
+    Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf("All", "Active", "History").forEach { tab ->
+            Text(tab, color = if (selectedTab == tab) TextPrimary else TextMuted, modifier = Modifier.clickable { selectedTab = tab }.background(if (selectedTab == tab) Surface else Color.Transparent, RoundedCornerShape(6.dp)).padding(horizontal = 12.dp, vertical = 7.dp), fontSize = 13.sp)
+        }
+    }
     Divider(color = Outline)
-    Text("ACTIVE TRANSFERS", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-    state.selectedFileName?.let { TransferCard(it, state.transferProgress, state.transferActive) } ?: SurfaceCard { Text("No active transfers", color = TextMuted, fontSize = 12.sp, modifier = Modifier.padding(16.dp)) }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text("RECENT HISTORY", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium); Text("Clear", color = TextMuted, fontSize = 11.sp) }
-    SurfaceCard { if (state.transferHistory.isEmpty()) Text("No transfer history", color = TextMuted, fontSize = 12.sp, modifier = Modifier.padding(16.dp)) else Column { state.transferHistory.take(5).forEach { ActivityRow(it, "Recent", false) } } }
+    if (selectedTab != "History") {
+        Text("ACTIVE TRANSFERS", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+        if (state.selectedFileName != null && (selectedTab == "All" || state.transferActive)) TransferCard(state.selectedFileName, state.transferProgress, state.transferActive)
+        else SurfaceCard { Text("No active transfers", color = TextMuted, fontSize = 12.sp, modifier = Modifier.padding(16.dp)) }
+    }
+    if (selectedTab != "Active") {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text("RECENT HISTORY", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium); TextButton(onClick = onClearTransferHistory, contentPadding = PaddingValues(0.dp)) { Text("Clear", color = if (state.transferHistory.isEmpty()) TextMuted else Primary, fontSize = 11.sp) } }
+        SurfaceCard { if (state.transferHistory.isEmpty()) Text("No transfer history", color = TextMuted, fontSize = 12.sp, modifier = Modifier.padding(16.dp)) else Column(Modifier.padding(horizontal = 16.dp)) { state.transferHistory.take(5).forEach { ActivityRow(it, "Recent", false) } } }
+    }
     Text("Tip: Send files anytime using the Android Share menu.", color = TextMuted.copy(alpha = .65f), fontSize = 11.sp, modifier = Modifier.fillMaxWidth().padding(top = 12.dp), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
 }
 

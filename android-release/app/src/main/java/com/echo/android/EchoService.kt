@@ -44,6 +44,7 @@ class EchoService : Service() {
     override fun onDestroy() {
         EchoLog.removeListener(statusListener)
         running.set(false)
+        connectedState = false
         EchoBridge.stopEchoService()
         DeviceIntegration.stop(this)
         super.onDestroy()
@@ -54,6 +55,7 @@ class EchoService : Service() {
         when {
             normalized.contains("connected to") -> {
                 connected = true
+                connectedState = true
                 updateNotification("Connected${pcName?.let { " to $it" } ?: ""}")
             }
             normalized.startsWith("peer_info") -> {
@@ -62,10 +64,11 @@ class EchoService : Service() {
             }
             normalized.startsWith("disconnected") -> {
                 connected = false
+                connectedState = false
                 updateNotification("Disconnected")
             }
             normalized.startsWith("transfer_complete") -> notifyEvent("File received", "A file was received from your PC")
-            normalized.startsWith("share pull requested") -> notifyEvent("File sent to PC", "Echo queued the shared file for your PC")
+            normalized.startsWith("share pull requested") -> notifyEvent("File queued", "Echo queued the shared file for your PC")
         }
     }
 
@@ -78,7 +81,7 @@ class EchoService : Service() {
             NotificationCompat.Builder(this, EVENT_CHANNEL)
                 .setContentTitle(title)
                 .setContentText(text)
-                .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                .setSmallIcon(com.echo.release.R.drawable.ic_echo_notification)
                 .setAutoCancel(true)
                 .setContentIntent(mainIntent("HOME"))
                 .build()
@@ -89,7 +92,7 @@ class EchoService : Service() {
     private fun notification(text: String): Notification = NotificationCompat.Builder(this, CHANNEL)
         .setContentTitle(getString(com.echo.release.R.string.app_name))
         .setContentText(text)
-        .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+        .setSmallIcon(com.echo.release.R.drawable.ic_echo_notification)
         .setOngoing(true)
         .setContentIntent(mainIntent("HOME"))
         .addAction(NotificationCompat.Action(0, if (connected) "Disconnect" else "Connect", actionIntent(if (connected) EchoNotificationActionReceiver.ACTION_DISCONNECT else EchoNotificationActionReceiver.ACTION_CONNECT)))
@@ -114,6 +117,8 @@ class EchoService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val EVENT_NOTIFICATION_ID = 1002
         private val running = AtomicBoolean(false)
+        @Volatile private var connectedState = false
         fun isRunning(): Boolean = running.get()
+        fun isConnected(): Boolean = connectedState
     }
 }

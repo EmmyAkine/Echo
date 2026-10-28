@@ -24,13 +24,17 @@ class ShareActivity : Activity() {
             finish()
             return
         }
+        if (!EchoService.isRunning() || !EchoService.isConnected()) {
+            Toast.makeText(this, "Connect a PC before sharing through Echo", Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         val targetDir = EchoShareLocation.directory(this)
         targetDir.mkdirs()
         var copied = 0
         uris.forEach { if (copySharedUri(it, targetDir)) copied++ }
         if (copied > 0) {
-            ContextCompat.startForegroundService(this, Intent(this, EchoService::class.java))
-            Toast.makeText(this, "$copied file(s) sent to the connected PC", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "$copied file(s) queued for the connected PC", Toast.LENGTH_LONG).show()
         } else {
             Toast.makeText(this, "Echo could not stage the shared file", Toast.LENGTH_LONG).show()
         }

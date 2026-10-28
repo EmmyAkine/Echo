@@ -11,6 +11,7 @@ import org.json.JSONObject
 object ProductivityProvider {
     @JvmStatic fun invalidateSmsCache() { Log.d("Echo", "SMS provider change observed") }
     @JvmStatic fun invalidateCallLogCache() { Log.d("Echo", "Call-log provider change observed") }
+    @JvmStatic fun callLog(context: Context, sinceTimestampUnix: Long): String = JSONArray().toString()
 
     @JvmStatic fun smsThreads(context: Context, sinceTimestampUnix: Long): String = querySmsThreads(context, sinceTimestampUnix)
     @JvmStatic fun smsMessages(context: Context, threadId: String, sinceTimestampUnix: Long): String = querySmsMessages(context, threadId, sinceTimestampUnix)
