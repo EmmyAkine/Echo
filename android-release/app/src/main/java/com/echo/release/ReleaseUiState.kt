@@ -11,6 +11,9 @@ data class ReleaseUiState(
     val pairingCode: String? = null,
     val pendingPeerFingerprint: String? = null,
     val selectedFileName: String? = null,
+    val transferProgress: Int = 0,
+    val transferActive: Boolean = false,
+    val transferHistory: List<String> = emptyList(),
     val serviceRunning: Boolean = false,
     val autoStartEnabled: Boolean = false,
     val darkMode: Boolean = true,
@@ -18,6 +21,7 @@ data class ReleaseUiState(
     val batteryOptimizationIgnored: Boolean = false,
     val clipboardSyncEnabled: Boolean = true,
     val smsEnabled: Boolean = true,
+    val smsPermissionsGranted: Boolean = false,
     val statusMessage: String = "Ready",
     val trustedPcs: List<TrustedPc> = emptyList(),
 )

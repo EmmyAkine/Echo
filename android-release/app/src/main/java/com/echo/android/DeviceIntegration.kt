@@ -82,6 +82,7 @@ object DeviceIntegration {
     }
 
     private fun installClipboardListener(context: Context) {
+        if (!clipboardSyncEnabled(context)) return
         val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val listener = ClipboardManager.OnPrimaryClipChangedListener {
             val text = runCatching { manager.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString() }
@@ -97,6 +98,7 @@ object DeviceIntegration {
 
     @JvmStatic
     fun setClipboardText(context: Context, text: String) {
+        if (!clipboardSyncEnabled(context)) return
         if (text == lastClipboard) return
         val failure = AtomicReference<Throwable?>()
         val completed = CountDownLatch(1)
@@ -112,6 +114,24 @@ object DeviceIntegration {
         check(completed.await(2, TimeUnit.SECONDS)) { "Android clipboard write timed out" }
         failure.get()?.let { throw IllegalStateException("Android clipboard write failed", it) }
     }
+
+    @JvmStatic
+    fun setClipboardSyncEnabled(context: Context, enabled: Boolean) {
+        val app = context.applicationContext
+        app.getSharedPreferences(EchoService.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean("clipboard_sync_enabled", enabled).apply()
+        mainHandler.post {
+            clipboardListener?.let { clipboard?.removePrimaryClipChangedListener(it) }
+            clipboardListener = null
+            clipboard = null
+            if (enabled && appContext != null) installClipboardListener(app)
+        }
+    }
+
+    private fun clipboardSyncEnabled(context: Context): Boolean = context.getSharedPreferences(
+        EchoService.PREFS_NAME,
+        Context.MODE_PRIVATE,
+    ).getBoolean("clipboard_sync_enabled", true)
 
     @JvmStatic
     fun collectTelemetry(context: Context): String {

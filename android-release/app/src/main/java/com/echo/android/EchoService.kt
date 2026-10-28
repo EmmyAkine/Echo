@@ -33,7 +33,7 @@ class EchoService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         running.set(true)
-        startForeground(NOTIFICATION_ID, notification())
+        startForeground(NOTIFICATION_ID, notification("Echo is running"))
         Thread {
             EchoBridge.startEchoService(filesDir.absolutePath, EchoLog, this)
             DeviceIntegration.start(this)

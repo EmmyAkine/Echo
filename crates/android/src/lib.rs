@@ -17,6 +17,7 @@ use jni::{JNIEnv, JavaVM};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 use transport::keys::{self, KeyStore};
@@ -61,6 +62,9 @@ static DEVICE_EVENT_TX: OnceLock<
 > = OnceLock::new();
 static SHARE_REQUEST_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<String>>>> = OnceLock::new();
 static PENDING_SHARE_REQUESTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+static SMS_ENABLED: AtomicBool = AtomicBool::new(true);
+
+fn sms_enabled() -> bool { SMS_ENABLED.load(Ordering::Relaxed) }
 
 fn pairing_mode() -> &'static Mutex<Option<Arc<PairingMode>>> {
     PAIRING_MODE.get_or_init(|| Mutex::new(None))
@@ -520,6 +524,7 @@ fn build_productivity_provider(
     let notification_action_context = context;
     Some(Arc::new(transport::phone::ProductivityProvider {
         sms_threads: Arc::new(move |since_timestamp_unix| {
+            if !sms_enabled() { return Err("SMS companion is disabled".to_owned()); }
             let mut env = sms_threads_vm
                 .attach_current_thread_as_daemon()
                 .map_err(jni_error_text)?;
@@ -546,6 +551,7 @@ fn build_productivity_provider(
             serde_json::from_str(&json).map_err(|error| error.to_string())
         }),
         sms_messages: Arc::new(move |thread_id, since_timestamp_unix| {
+            if !sms_enabled() { return Err("SMS companion is disabled".to_owned()); }
             let mut env = sms_messages_vm
                 .attach_current_thread_as_daemon()
                 .map_err(jni_error_text)?;
@@ -574,6 +580,7 @@ fn build_productivity_provider(
             serde_json::from_str(&json).map_err(|error| error.to_string())
         }),
         sms_subscriptions: Arc::new(move || {
+            if !sms_enabled() { return Err("SMS companion is disabled".to_owned()); }
             let mut env = sms_subscriptions_vm
                 .attach_current_thread_as_daemon()
                 .map_err(jni_error_text)?;
@@ -597,6 +604,7 @@ fn build_productivity_provider(
             serde_json::from_str(&json).map_err(|error| error.to_string())
         }),
         send_sms: Arc::new(move |phone_number, message, subscription_id| {
+            if !sms_enabled() { return Err("SMS companion is disabled".to_owned()); }
             let mut env = send_sms_vm
                 .attach_current_thread_as_daemon()
                 .map_err(jni_error_text)?;
@@ -1066,6 +1074,16 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_setHeartbeatLogging<'loc
     enabled: jboolean,
 ) {
     transport::phone::set_heartbeat_visible(enabled != 0);
+}
+
+/// Enable or disable the SMS productivity surface without stopping the phone role.
+#[no_mangle]
+pub extern "system" fn Java_com_echo_android_EchoBridge_setSmsEnabled<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    enabled: jboolean,
+) {
+    SMS_ENABLED.store(enabled != 0, Ordering::Relaxed);
 }
 
 /// Answer an in-flight first-connect pairing prompt by trusting the peer.

@@ -20,6 +20,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import com.echo.android.EchoBridge
+import com.echo.android.DeviceIntegration
 import com.echo.android.EchoLog
 import com.echo.android.EchoShareLocation
 import com.echo.android.EchoService
@@ -35,6 +36,14 @@ class MainActivity : ComponentActivity() {
 
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         refreshPermissionState()
+    }
+
+    private val smsPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        refreshPermissionState()
+        if (state.smsPermissionsGranted) {
+            EchoBridge.setSmsEnabled(true)
+            state = state.copy(smsEnabled = true)
+        }
     }
 
     private val filePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -59,6 +68,7 @@ class MainActivity : ComponentActivity() {
             smsEnabled = prefs.getBoolean("sms_enabled", true),
             trustedPcs = loadTrustedPcs(),
         )
+        EchoBridge.setSmsEnabled(state.smsEnabled)
         refreshPermissionState()
         if (autoStart && !EchoService.isRunning()) startEcho()
 
@@ -141,10 +151,13 @@ class MainActivity : ComponentActivity() {
     private fun refreshPermissionState() {
         val notificationsGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        val smsPermissionsGranted = checkSelfPermission(Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED &&
+            checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
         val power = getSystemService(POWER_SERVICE) as PowerManager
         state = state.copy(
             notificationsGranted = notificationsGranted,
             batteryOptimizationIgnored = power.isIgnoringBatteryOptimizations(packageName),
+            smsPermissionsGranted = smsPermissionsGranted,
         )
     }
 
@@ -198,12 +211,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun setClipboardSyncEnabled(enabled: Boolean) {
-        getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE).edit().putBoolean("clipboard_sync_enabled", enabled).apply()
+        DeviceIntegration.setClipboardSyncEnabled(this, enabled)
         state = state.copy(clipboardSyncEnabled = enabled)
     }
 
     private fun setSmsEnabled(enabled: Boolean) {
+        if (enabled && !state.smsPermissionsGranted) {
+            smsPermissions.launch(arrayOf(Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS))
+            return
+        }
         getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE).edit().putBoolean("sms_enabled", enabled).apply()
+        EchoBridge.setSmsEnabled(enabled)
         state = state.copy(smsEnabled = enabled)
     }
 
@@ -228,6 +246,11 @@ class MainActivity : ComponentActivity() {
 
     private fun applyStatus(line: String) {
         val normalized = line.lowercase()
+        val progress = Regex("TRANSFER_PROGRESS\\s+\\S+\\s+(\\d+)/(\\d+)").find(line)?.let { match ->
+            val done = match.groupValues[1].toLongOrNull() ?: 0L
+            val total = match.groupValues[2].toLongOrNull() ?: 0L
+            if (total == 0L) 0 else ((done * 100L) / total).toInt().coerceIn(0, 100)
+        }
         val pairingCode = Regex("\\bcode=(\\d{6})\\b").find(line)?.groupValues?.get(1)
         val peerFingerprint = Regex("\\bpeer_fingerprint=([0-9a-fA-F]{64})\\b").find(line)?.groupValues?.get(1)
         val peerDeviceId = Regex("\\bdevice_id=([0-9a-fA-F-]{36})\\b").find(line)?.groupValues?.get(1)
@@ -276,6 +299,9 @@ class MainActivity : ComponentActivity() {
             pairingCode = pairingCode ?: state.pairingCode,
             pendingPeerFingerprint = peerFingerprint ?: state.pendingPeerFingerprint,
             statusMessage = line.substringAfter(':', line).trim().take(48),
+            transferProgress = progress ?: if (normalized.startsWith("transfer_complete")) 100 else state.transferProgress,
+            transferActive = if (progress != null) true else if (normalized.startsWith("transfer_complete") || normalized.startsWith("transfer_failed")) false else state.transferActive,
+            transferHistory = if (normalized.startsWith("transfer_complete")) (listOf("File transfer completed") + state.transferHistory).take(20) else if (normalized.startsWith("transfer_failed")) (listOf("File transfer failed") + state.transferHistory).take(20) else state.transferHistory,
         )
         if (normalized.startsWith("ready") && pairingAfterRestart) {
             pairingAfterRestart = false
@@ -313,7 +339,7 @@ class MainActivity : ComponentActivity() {
                 ?: error("Could not open selected file")
             if (!EchoService.isRunning()) startEcho()
             EchoBridge.requestSharePull(EchoShareLocation.remotePath(target))
-            state = state.copy(selectedFileName = target.name, statusMessage = "File sent to PC")
+            state = state.copy(selectedFileName = target.name, transferProgress = 0, transferActive = true, statusMessage = "File sent to PC")
             Toast.makeText(this, "${target.name} sent to the connected PC", Toast.LENGTH_SHORT).show()
         } catch (error: Exception) {
             Toast.makeText(this, "Could not stage file: ${error.message}", Toast.LENGTH_LONG).show()

@@ -13,7 +13,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -39,14 +41,28 @@ import androidx.compose.ui.draw.clipToBounds
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
-private val Primary = Color(0xFF4EDEA3)
-private val Background = Color(0xFF0D0F12)
-private val Surface = Color(0xFF15181D)
-private val SurfaceHigh = Color(0xFF1A1D23)
-private val Outline = Color(0xFF232832)
-private val TextPrimary = Color(0xFFE2E2E6)
-private val TextMuted = Color(0xFF8E96A3)
-private val Error = Color(0xFFF87171)
+private data class EchoPalette(
+    val primary: Color,
+    val background: Color,
+    val surface: Color,
+    val surfaceHigh: Color,
+    val outline: Color,
+    val textPrimary: Color,
+    val textMuted: Color,
+    val error: Color,
+)
+
+private val DarkPalette = EchoPalette(Color(0xFF4EDEA3), Color(0xFF0D0F12), Color(0xFF15181D), Color(0xFF1A1D23), Color(0xFF232832), Color(0xFFE2E2E6), Color(0xFF8E96A3), Color(0xFFF87171))
+private val LightPalette = EchoPalette(Color(0xFF079B70), Color(0xFFF5F7F9), Color(0xFFFFFFFF), Color(0xFFEEF2F5), Color(0xFFD6DDE5), Color(0xFF17202A), Color(0xFF637181), Color(0xFFC62828))
+private val LocalEchoPalette = staticCompositionLocalOf { DarkPalette }
+private val Primary: Color @Composable get() = LocalEchoPalette.current.primary
+private val Background: Color @Composable get() = LocalEchoPalette.current.background
+private val Surface: Color @Composable get() = LocalEchoPalette.current.surface
+private val SurfaceHigh: Color @Composable get() = LocalEchoPalette.current.surfaceHigh
+private val Outline: Color @Composable get() = LocalEchoPalette.current.outline
+private val TextPrimary: Color @Composable get() = LocalEchoPalette.current.textPrimary
+private val TextMuted: Color @Composable get() = LocalEchoPalette.current.textMuted
+private val Error: Color @Composable get() = LocalEchoPalette.current.error
 
 @Composable
 fun EchoComposeApp(
@@ -71,18 +87,21 @@ fun EchoComposeApp(
     onAutoStartChanged: (Boolean) -> Unit = {},
     onDarkModeChanged: (Boolean) -> Unit = {},
 ) {
-    MaterialTheme(colorScheme = darkColorScheme(primary = Primary, background = Background, surface = Surface)) {
-        Scaffold(
-            containerColor = Background,
-            bottomBar = { BottomNav(screen, onNavigate) },
-        ) { padding ->
-            ScreenPage(Modifier.padding(padding)) {
-                when (screen) {
-                    ReleaseScreen.HOME -> Home(state, onSelectFile, onLock, onUnavailableAction, onNavigate, onStartService, onStopService)
-                    ReleaseScreen.TRANSFERS -> Transfers(state, onSelectFile)
-                    ReleaseScreen.PAIRING -> Pairing(state, onStartPairing, onAcceptPairing, onConfirmPairing, onRejectPairing, onForgetTrustedPc)
-                    ReleaseScreen.PERMISSIONS -> Permissions(state, onPermissions, onRequestNotifications, onBatterySettings, onClipboardSyncChanged, onSmsChanged)
-                    ReleaseScreen.SETTINGS -> Settings(state, onAutoStartChanged, onDarkModeChanged, { onNavigate(ReleaseScreen.PAIRING) })
+    val palette = if (state.darkMode) DarkPalette else LightPalette
+    CompositionLocalProvider(LocalEchoPalette provides palette) {
+        MaterialTheme(colorScheme = if (state.darkMode) darkColorScheme(primary = palette.primary, background = palette.background, surface = palette.surface) else lightColorScheme(primary = palette.primary, background = palette.background, surface = palette.surface)) {
+            Scaffold(
+                containerColor = Background,
+                bottomBar = { BottomNav(screen, onNavigate) },
+            ) { padding ->
+                ScreenPage(Modifier.padding(padding)) {
+                    when (screen) {
+                        ReleaseScreen.HOME -> Home(state, onSelectFile, onLock, onUnavailableAction, onNavigate, onStartService, onStopService)
+                        ReleaseScreen.TRANSFERS -> Transfers(state, onSelectFile, onUnavailableAction)
+                        ReleaseScreen.PAIRING -> Pairing(state, onStartPairing, onAcceptPairing, onConfirmPairing, onRejectPairing, onForgetTrustedPc)
+                        ReleaseScreen.PERMISSIONS -> Permissions(state, onPermissions, onRequestNotifications, onBatterySettings, onClipboardSyncChanged, onSmsChanged)
+                        ReleaseScreen.SETTINGS -> Settings(state, onAutoStartChanged, onDarkModeChanged, { onNavigate(ReleaseScreen.PAIRING) })
+                    }
                 }
             }
         }
@@ -130,7 +149,7 @@ private fun Home(state: ReleaseUiState, onSelectFile: () -> Unit, onLock: () -> 
         ActionTile(Modifier.weight(1f), Icons.Default.Lock, "Lock PC", "Secure workstation", true, { if (state.connected) onLock() else onUnavailableAction() })
         ActionTile(Modifier.weight(1f), Icons.Default.UploadFile, "Send File", "Transfer to PC", false, { if (state.connected) onSelectFile() else onUnavailableAction() })
     }
-    state.selectedFileName?.let { TransferCard(it, compact = true) }
+    state.selectedFileName?.let { TransferCard(it, state.transferProgress, state.transferActive, compact = true) }
     Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) { Text("Recent Activity", color = TextMuted, fontSize = 12.sp); Text("History", color = Primary, fontSize = 11.sp) }
     SurfaceCard { Text("No recent activity", color = TextMuted, fontSize = 12.sp, modifier = Modifier.padding(16.dp)) }
     if (showConnectionInfo) {
@@ -239,11 +258,11 @@ private fun ActionTile(modifier: Modifier, icon: ImageVector, title: String, sub
 }
 
 @Composable
-private fun TransferCard(file: String, compact: Boolean = false) {
+private fun TransferCard(file: String, progress: Int, active: Boolean, compact: Boolean = false) {
     SurfaceCard { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Default.ArrowUpward, null, modifier = Modifier.size(19.dp), tint = Primary); Column(Modifier.weight(1f).padding(horizontal = 10.dp)) { Text(file, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis); Text(if (compact) "68%" else "14.2 / 21 MB  •  4.8 MB/s", color = if (compact) Primary else TextMuted, fontSize = 11.sp) }; IconButton({}) { Icon(Icons.Default.Pause, null, modifier = Modifier.size(18.dp), tint = TextMuted) }; IconButton({}) { Icon(Icons.Default.Close, null, modifier = Modifier.size(18.dp), tint = TextMuted) } }
-        LinearProgressIndicator(.68f, Modifier.fillMaxWidth().height(4.dp), color = Primary, trackColor = SurfaceHigh)
-        if (!compact) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text("68%", color = Primary, fontSize = 11.sp); Text("~2s remaining", color = TextMuted, fontSize = 11.sp) }
+        Row(verticalAlignment = Alignment.CenterVertically) { Icon(if (active) Icons.Default.ArrowUpward else Icons.Default.CheckCircle, null, modifier = Modifier.size(19.dp), tint = Primary); Column(Modifier.weight(1f).padding(horizontal = 10.dp)) { Text(file, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis); Text(if (active) "$progress%" else "Complete", color = if (active) Primary else TextMuted, fontSize = 11.sp) } }
+        LinearProgressIndicator(progress / 100f, Modifier.fillMaxWidth().height(4.dp), color = Primary, trackColor = SurfaceHigh)
+        if (!compact && active) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text("$progress%", color = Primary, fontSize = 11.sp); Text("Transferring", color = TextMuted, fontSize = 11.sp) }
     } }
 }
 
@@ -251,14 +270,14 @@ private fun TransferCard(file: String, compact: Boolean = false) {
 private fun ActivityRow(title: String, time: String, active: Boolean) { Row(Modifier.fillMaxWidth().padding(vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) { Dot(if (active) Primary else TextMuted); Text(title, color = TextPrimary, fontSize = 12.sp, modifier = Modifier.weight(1f).padding(start = 10.dp), maxLines = 1, overflow = TextOverflow.Ellipsis); Text(time, color = TextMuted, fontSize = 10.sp) } }
 
 @Composable
-private fun Transfers(state: ReleaseUiState, onSelectFile: () -> Unit) {
-    PageHeader("Transfers", "${state.pairedPcName ?: "No PC paired"}  •  ${if (state.connected) "Connected" else "Disconnected"}") { Button(onClick = onSelectFile, contentPadding = PaddingValues(horizontal = 14.dp), modifier = Modifier.height(34.dp)) { Icon(Icons.Default.Add, null, Modifier.size(15.dp)); Spacer(Modifier.width(4.dp)); Text("Send", fontSize = 12.sp) } }
+private fun Transfers(state: ReleaseUiState, onSelectFile: () -> Unit, onUnavailableAction: () -> Unit) {
+    PageHeader("Transfers", "${state.pairedPcName ?: "No PC paired"}  •  ${if (state.connected) "Connected" else "Disconnected"}") { Button(onClick = { if (state.connected) onSelectFile() else onUnavailableAction() }, contentPadding = PaddingValues(horizontal = 14.dp), modifier = Modifier.height(34.dp)) { Icon(Icons.Default.Add, null, Modifier.size(15.dp)); Spacer(Modifier.width(4.dp)); Text("Send", fontSize = 12.sp) } }
     Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) { Text("All", Modifier.background(Surface, RoundedCornerShape(6.dp)).padding(horizontal = 12.dp, vertical = 7.dp), fontSize = 13.sp); Text("Active", color = TextMuted, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp), fontSize = 13.sp); Text("History", color = TextMuted, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp), fontSize = 13.sp) }
     Divider(color = Outline)
     Text("ACTIVE TRANSFERS", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-    state.selectedFileName?.let { TransferCard(it) } ?: SurfaceCard { Text("No active transfers", color = TextMuted, fontSize = 12.sp, modifier = Modifier.padding(16.dp)) }
+    state.selectedFileName?.let { TransferCard(it, state.transferProgress, state.transferActive) } ?: SurfaceCard { Text("No active transfers", color = TextMuted, fontSize = 12.sp, modifier = Modifier.padding(16.dp)) }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text("RECENT HISTORY", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium); Text("Clear", color = TextMuted, fontSize = 11.sp) }
-    SurfaceCard { Text("No transfer history", color = TextMuted, fontSize = 12.sp, modifier = Modifier.padding(16.dp)) }
+    SurfaceCard { if (state.transferHistory.isEmpty()) Text("No transfer history", color = TextMuted, fontSize = 12.sp, modifier = Modifier.padding(16.dp)) else Column { state.transferHistory.take(5).forEach { ActivityRow(it, "Recent", false) } } }
     Text("Tip: Send files anytime using the Android Share menu.", color = TextMuted.copy(alpha = .65f), fontSize = 11.sp, modifier = Modifier.fillMaxWidth().padding(top = 12.dp), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
 }
 
@@ -379,9 +398,9 @@ private fun TrustedDevice(pc: TrustedPc, active: Boolean, onForget: (TrustedPc) 
 private fun Permissions(state: ReleaseUiState, onPermissions: () -> Unit, onRequestNotifications: () -> Unit, onBatterySettings: () -> Unit, onClipboardSyncChanged: (Boolean) -> Unit, onSmsChanged: (Boolean) -> Unit) {
     PageHeader("Permissions", "Access Echo needs")
     Text("Echo only asks for what it needs to transfer files and keep connections alive.", color = TextMuted, fontSize = 13.sp, lineHeight = 19.sp)
-    val activeCount = listOf(state.batteryOptimizationIgnored, true, state.notificationsGranted, state.clipboardSyncEnabled, state.smsEnabled).count { it }
+    val activeCount = listOf(state.batteryOptimizationIgnored, true, state.notificationsGranted, state.clipboardSyncEnabled, state.smsEnabled && state.smsPermissionsGranted).count { it }
     SurfaceCard { Row(Modifier.padding(horizontal = 16.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically) { Dot(if (activeCount == 5) Primary else TextMuted); Text("$activeCount of 5 active", fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 10.dp)); Spacer(Modifier.weight(1f)); LinearProgressIndicator(activeCount / 5f, Modifier.width(96.dp).height(6.dp), color = Primary, trackColor = SurfaceHigh) } }
-    SurfaceCard { Column { PermissionItem(Icons.Default.BatterySaver, "Background Service & Battery", if (state.batteryOptimizationIgnored) "Echo can stay active when the screen is off" else "Allow Echo to keep the connection alive", state.batteryOptimizationIgnored, onBatterySettings); Divider(color = Outline); PermissionItem(Icons.Default.FolderOpen, "Storage Access", "Files are selected through Android's file picker", true); Divider(color = Outline); PermissionItem(Icons.Default.Notifications, "Notifications", "Show file progress in the notification shade", state.notificationsGranted, onRequestNotifications); Divider(color = Outline); PermissionItem(Icons.Default.ContentPaste, "Clipboard Sync", "Keep copied text available across your trusted devices", state.clipboardSyncEnabled, toggle = onClipboardSyncChanged); Divider(color = Outline); PermissionItem(Icons.Default.Sms, "SMS Companion", "Read and send SMS through Echo", state.smsEnabled, toggle = onSmsChanged); Divider(color = Outline); PermissionItem(Icons.Default.Call, "Call Companion", "Calling controls are planned for a future release", false, statusText = "Coming soon") } }
+    SurfaceCard { Column { PermissionItem(Icons.Default.BatterySaver, "Background Service & Battery", if (state.batteryOptimizationIgnored) "Echo can stay active when the screen is off" else "Allow Echo to keep the connection alive", state.batteryOptimizationIgnored, onBatterySettings); Divider(color = Outline); PermissionItem(Icons.Default.FolderOpen, "Storage Access", "Files are selected through Android's file picker", true); Divider(color = Outline); PermissionItem(Icons.Default.Notifications, "Notifications", "Show file progress in the notification shade", state.notificationsGranted, onRequestNotifications); Divider(color = Outline); PermissionItem(Icons.Default.ContentPaste, "Clipboard Sync", "Keep copied text available across your trusted devices", state.clipboardSyncEnabled, toggle = onClipboardSyncChanged); Divider(color = Outline); PermissionItem(Icons.Default.Sms, "SMS Companion", if (state.smsPermissionsGranted) "Read and send SMS through Echo" else "Allow SMS access to enable this companion", state.smsEnabled && state.smsPermissionsGranted, toggle = onSmsChanged); Divider(color = Outline); PermissionItem(Icons.Default.Call, "Call Companion", "Calling controls are planned for a future release", false, statusText = "Coming soon") } }
     OutlinedButton(onPermissions, Modifier.fillMaxWidth().height(46.dp)) { Icon(Icons.Default.Settings, null, Modifier.size(17.dp)); Spacer(Modifier.width(8.dp)); Text("Open Android App Settings", fontSize = 12.sp) }
     Text("All permissions run entirely on-device. No telemetry leaves your local network.", color = TextMuted.copy(alpha = .7f), fontSize = 11.sp, lineHeight = 17.sp, modifier = Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
 }
