@@ -318,6 +318,7 @@ pub async fn run_phone(
         pairing_mode,
         None,
         None,
+        None,
     )
     .await;
 }
@@ -332,6 +333,7 @@ pub async fn run_phone_with_thumbnail_provider(
     pairing_mode: Arc<PairingMode>,
     thumbnail_provider: Option<ThumbnailProvider>,
     share_requests: Option<Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>>,
+    peer_disconnect: Option<Arc<Notify>>,
 ) {
     run_phone_with_providers(
         identity,
@@ -344,6 +346,7 @@ pub async fn run_phone_with_thumbnail_provider(
         thumbnail_provider,
         None,
         share_requests,
+        peer_disconnect,
     )
     .await;
 }
@@ -359,6 +362,7 @@ pub async fn run_phone_with_providers(
     thumbnail_provider: Option<ThumbnailProvider>,
     productivity_provider: Option<Arc<ProductivityProvider>>,
     share_requests: Option<Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>>,
+    peer_disconnect: Option<Arc<Notify>>,
 ) {
     let udp = match tokio::net::UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)).await {
         Ok(s) => s,
@@ -449,6 +453,7 @@ pub async fn run_phone_with_providers(
                         true,
                         tls.clone(),
                         stop.clone(),
+                        peer_disconnect.clone(),
                         status.clone(),
                         pairing.clone(),
                         pairing_mode.clone(),
@@ -466,6 +471,7 @@ pub async fn run_phone_with_providers(
                         false,
                         tls.clone(),
                         stop.clone(),
+                        peer_disconnect.clone(),
                         status.clone(),
                         pairing.clone(),
                         pairing_mode.clone(),

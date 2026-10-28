@@ -11,6 +11,7 @@ pub(crate) async fn accept_phone_connection(
     is_control: bool,
     tls: Arc<ServerConfig>,
     stop: Arc<Notify>,
+    peer_disconnect: Option<Arc<Notify>>,
     status: Option<StatusSink>,
     pairing: PairingContext,
     pairing_mode: Arc<PairingMode>,
@@ -33,6 +34,7 @@ pub(crate) async fn accept_phone_connection(
         unified,
         is_control,
         stop,
+        peer_disconnect,
         &status,
         &pairing,
         pairing_mode,
@@ -53,6 +55,7 @@ pub(crate) async fn handle_phone_connection(
     stream: tokio_rustls::TlsStream<tokio::net::TcpStream>,
     is_control: bool,
     stop: Arc<Notify>,
+    peer_disconnect: Option<Arc<Notify>>,
     status: &Option<StatusSink>,
     pairing: &PairingContext,
     pairing_mode: Arc<PairingMode>,
@@ -187,6 +190,17 @@ pub(crate) async fn handle_phone_connection(
             _ = stop.notified() => {
                 tracing::info!("clean shutdown requested; sending Goodbye");
                 let _ = conn.send(Packet::Goodbye);
+                return;
+            }
+            _ = async {
+                match peer_disconnect.as_ref() {
+                    Some(signal) => signal.notified().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                tracing::info!("peer disconnect requested; sending Goodbye");
+                let _ = conn.send(Packet::Goodbye);
+                report(status, "disconnected: local request");
                 return;
             }
             share = async {

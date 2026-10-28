@@ -9,8 +9,7 @@ class EchoNotificationActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             ACTION_DISCONNECT -> {
-                EchoBridge.stopEchoService()
-                context.stopService(Intent(context, EchoService::class.java))
+                EchoBridge.disconnectPeer()
             }
             ACTION_CONNECT -> {
                 if (!EchoService.isRunning()) {

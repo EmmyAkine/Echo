@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Notify};
 use transport::keys::{self, KeyStore};
 use transport::pairing_mode::PairingMode;
 use transport::phone::StatusSink;
@@ -31,6 +31,7 @@ mod logcat;
 /// Global handle used to signal a running phone role to stop, and to prevent a
 /// second role from starting while one is already listening.
 static SHUTDOWN_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<()>>>> = OnceLock::new();
+static PEER_DISCONNECT: OnceLock<Mutex<Option<Arc<Notify>>>> = OnceLock::new();
 
 /// Global handle to the *current* pairing prompt, so the JNI confirm/reject
 /// buttons can answer an in-flight `PairingRequired` from any thread.
@@ -38,6 +39,10 @@ static PAIRING_CONTROL: OnceLock<Mutex<Option<PairingControl>>> = OnceLock::new(
 
 fn shutdown_tx() -> &'static Mutex<Option<mpsc::UnboundedSender<()>>> {
     SHUTDOWN_TX.get_or_init(|| Mutex::new(None))
+}
+
+fn peer_disconnect() -> &'static Mutex<Option<Arc<Notify>>> {
+    PEER_DISCONNECT.get_or_init(|| Mutex::new(None))
 }
 
 fn pairing_control() -> &'static Mutex<Option<PairingControl>> {
@@ -852,6 +857,8 @@ fn start_phone_role(
     }
     let (tx, rx) = mpsc::unbounded_channel::<()>();
     *guard = Some(tx);
+    let disconnect = Arc::new(Notify::new());
+    *peer_disconnect().lock().unwrap() = Some(disconnect.clone());
     let (notification_sender, _) = broadcast::channel(128);
     *notification_tx().lock().unwrap() = Some(notification_sender);
     let (device_event_sender, _) = broadcast::channel(32);
@@ -949,8 +956,10 @@ fn start_phone_role(
                 thumbnail_provider,
                 productivity_provider,
                 Some(Arc::new(tokio::sync::Mutex::new(share_receiver))),
+                Some(disconnect),
             ));
             *shutdown_tx().lock().unwrap() = None;
+            *peer_disconnect().lock().unwrap() = None;
             *pairing_control().lock().unwrap() = None;
             *pairing_mode().lock().unwrap() = None;
             *notification_tx().lock().unwrap() = None;
@@ -969,6 +978,19 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_stopEchoService<'local>(
     let _ = env;
     if let Some(tx) = shutdown_tx().lock().unwrap().take() {
         let _ = tx.send(());
+    }
+}
+
+/// Disconnect the active desktop peer while keeping the phone role and its
+/// foreground service alive for discovery and a later reconnect.
+#[no_mangle]
+pub extern "system" fn Java_com_echo_android_EchoBridge_disconnectPeer<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+) {
+    let _ = env;
+    if let Some(signal) = peer_disconnect().lock().unwrap().as_ref() {
+        signal.notify_waiters();
     }
 }
 
