@@ -12,6 +12,8 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -31,6 +33,8 @@ class MainActivity : ComponentActivity() {
     private var screen by mutableStateOf(ReleaseScreen.HOME)
     private var state by mutableStateOf(ReleaseUiState(statusMessage = "Ready"))
     private var showLockDialog by mutableStateOf(false)
+    private var showSmsDisclosure by mutableStateOf(false)
+    private var showPrivacyPolicy by mutableStateOf(false)
     private var statusListener: ((String) -> Unit)? = null
     private var pairingAfterRestart = false
 
@@ -90,6 +94,7 @@ class MainActivity : ComponentActivity() {
                 onAutoStartChanged = ::setAutoStartEnabled,
                 onDarkModeChanged = ::setDarkModeEnabled,
                 onClearTransferHistory = ::clearTransferHistory,
+                onPrivacyPolicy = { showPrivacyPolicy = true },
                 onStartPairing = ::openPairingMode,
                 onAcceptPairing = {
                     EchoBridge.enablePairingMode(0)
@@ -120,6 +125,32 @@ class MainActivity : ComponentActivity() {
                         TextButton(onClick = { showLockDialog = false; Toast.makeText(this, "Lock command queued", Toast.LENGTH_SHORT).show() }) { Text("Lock PC") }
                     },
                     dismissButton = { TextButton(onClick = { showLockDialog = false }) { Text("Cancel") } },
+                )
+            }
+            if (showSmsDisclosure) {
+                AlertDialog(
+                    onDismissRequest = { showSmsDisclosure = false },
+                    title = { Text("SMS Companion disclosure") },
+                    text = {
+                        Text("If enabled, Echo reads and sends SMS only when you explicitly use the SMS Companion. The messages are transferred to your trusted PC over the local Echo connection and are not sent to a cloud relay. You can disable this at any time.")
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { showSmsDisclosure = false; smsPermissions.launch(arrayOf(Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS)) }) { Text("Continue") }
+                    },
+                    dismissButton = { TextButton(onClick = { showSmsDisclosure = false }) { Text("Cancel") } },
+                )
+            }
+            if (showPrivacyPolicy) {
+                AlertDialog(
+                    onDismissRequest = { showPrivacyPolicy = false },
+                    title = { Text("Echo Privacy & Data") },
+                    text = {
+                        Text(
+                            "Echo is a local PC companion. It processes device identity, trusted-device records, selected files, clipboard text when Clipboard Sync is enabled, and SMS data when SMS Companion is enabled.\n\nThese features transfer data only between this phone and a trusted PC over the Echo peer connection. Echo does not use advertising identifiers, cloud relays, or analytics for these features. Device identity, keys, and trusted-device records remain in app-private storage.\n\nYou control Clipboard Sync and SMS Companion from Permissions. Pairing requires your confirmation of the six-digit code. Files are selected through Android's system picker.",
+                            modifier = androidx.compose.ui.Modifier.verticalScroll(rememberScrollState()),
+                        )
+                    },
+                    confirmButton = { TextButton(onClick = { showPrivacyPolicy = false }) { Text("Done") } },
                 )
             }
         }
@@ -218,7 +249,7 @@ class MainActivity : ComponentActivity() {
 
     private fun setSmsEnabled(enabled: Boolean) {
         if (enabled && !state.smsPermissionsGranted) {
-            smsPermissions.launch(arrayOf(Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS))
+            showSmsDisclosure = true
             return
         }
         getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE).edit().putBoolean("sms_enabled", enabled).apply()

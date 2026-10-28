@@ -87,6 +87,7 @@ fun EchoComposeApp(
     onAutoStartChanged: (Boolean) -> Unit = {},
     onDarkModeChanged: (Boolean) -> Unit = {},
     onClearTransferHistory: () -> Unit = {},
+    onPrivacyPolicy: () -> Unit = {},
 ) {
     val palette = if (state.darkMode) DarkPalette else LightPalette
     CompositionLocalProvider(LocalEchoPalette provides palette) {
@@ -101,7 +102,7 @@ fun EchoComposeApp(
                         ReleaseScreen.TRANSFERS -> Transfers(state, onSelectFile, onUnavailableAction, onClearTransferHistory)
                         ReleaseScreen.PAIRING -> Pairing(state, onStartPairing, onAcceptPairing, onConfirmPairing, onRejectPairing, onForgetTrustedPc)
                         ReleaseScreen.PERMISSIONS -> Permissions(state, onPermissions, onRequestNotifications, onBatterySettings, onClipboardSyncChanged, onSmsChanged)
-                        ReleaseScreen.SETTINGS -> Settings(state, onAutoStartChanged, onDarkModeChanged, { onNavigate(ReleaseScreen.PAIRING) })
+                        ReleaseScreen.SETTINGS -> Settings(state, onAutoStartChanged, onDarkModeChanged, { onNavigate(ReleaseScreen.PAIRING) }, onPrivacyPolicy)
                     }
                 }
             }
@@ -419,7 +420,7 @@ private fun Permissions(state: ReleaseUiState, onPermissions: () -> Unit, onRequ
     SurfaceCard { Row(Modifier.padding(horizontal = 16.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically) { Dot(if (activeCount == 5) Primary else TextMuted); Text("$activeCount of 5 active", fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 10.dp)); Spacer(Modifier.weight(1f)); LinearProgressIndicator(activeCount / 5f, Modifier.width(96.dp).height(6.dp), color = Primary, trackColor = SurfaceHigh) } }
     SurfaceCard { Column { PermissionItem(Icons.Default.BatterySaver, "Background Service & Battery", if (state.batteryOptimizationIgnored) "Echo can stay active when the screen is off" else "Allow Echo to keep the connection alive", state.batteryOptimizationIgnored, onBatterySettings); Divider(color = Outline); PermissionItem(Icons.Default.FolderOpen, "Storage Access", "Files are selected through Android's file picker", true); Divider(color = Outline); PermissionItem(Icons.Default.Notifications, "Notifications", "Show file progress in the notification shade", state.notificationsGranted, onRequestNotifications); Divider(color = Outline); PermissionItem(Icons.Default.ContentPaste, "Clipboard Sync", "Keep copied text available across your trusted devices", state.clipboardSyncEnabled, toggle = onClipboardSyncChanged); Divider(color = Outline); PermissionItem(Icons.Default.Sms, "SMS Companion", if (state.smsPermissionsGranted) "Read and send SMS through Echo" else "Allow SMS access to enable this companion", state.smsEnabled && state.smsPermissionsGranted, toggle = onSmsChanged); Divider(color = Outline); PermissionItem(Icons.Default.Call, "Call Companion", "Calling controls are planned for a future release", false, statusText = "Coming soon") } }
     OutlinedButton(onPermissions, Modifier.fillMaxWidth().height(46.dp)) { Icon(Icons.Default.Settings, null, Modifier.size(17.dp)); Spacer(Modifier.width(8.dp)); Text("Open Android App Settings", fontSize = 12.sp) }
-    Text("All permissions run entirely on-device. No telemetry leaves your local network.", color = TextMuted.copy(alpha = .7f), fontSize = 11.sp, lineHeight = 17.sp, modifier = Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+    Text("Echo sends selected files, clipboard text, and enabled SMS data only to your trusted PC over the local connection. No cloud relay or advertising data is used.", color = TextMuted.copy(alpha = .7f), fontSize = 11.sp, lineHeight = 17.sp, modifier = Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
 }
 
 @Composable
@@ -439,7 +440,7 @@ private fun PermissionItem(icon: ImageVector, title: String, subtitle: String, g
 }
 
 @Composable
-private fun Settings(state: ReleaseUiState, onAutoStartChanged: (Boolean) -> Unit, onDarkModeChanged: (Boolean) -> Unit, onManageTrustedPcs: () -> Unit) {
+private fun Settings(state: ReleaseUiState, onAutoStartChanged: (Boolean) -> Unit, onDarkModeChanged: (Boolean) -> Unit, onManageTrustedPcs: () -> Unit, onPrivacyPolicy: () -> Unit) {
     PageHeader("Settings", state.pairedPcName ?: "No PC paired")
     SurfaceCard { Column(Modifier.padding(16.dp)) { Row(verticalAlignment = Alignment.CenterVertically) { IconBox(Icons.Default.Bolt, false); Column(Modifier.weight(1f).padding(start = 12.dp)) { Row(verticalAlignment = Alignment.CenterVertically) { Text("Background Service", fontSize = 15.sp, fontWeight = FontWeight.SemiBold); Spacer(Modifier.width(8.dp)); StatusPill(if (state.serviceRunning) "RUNNING" else "STOPPED") }; Text("Keep Echo available after leaving the app", color = TextMuted, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp)) }; Switch(checked = state.autoStartEnabled, onCheckedChange = onAutoStartChanged) }; Divider(Modifier.padding(vertical = 14.dp), color = Outline); Text(if (state.serviceRunning) "Runtime active — use Home to stop Echo" else "Runtime stopped — use Home to start Echo", color = TextMuted, fontSize = 11.sp) } }
     SettingsGroup("UI") { SettingToggle(Icons.Default.DarkMode, "Dark mode", "Use Echo's dark appearance", state.darkMode, onDarkModeChanged) }
@@ -448,7 +449,7 @@ private fun Settings(state: ReleaseUiState, onAutoStartChanged: (Boolean) -> Uni
     val versionName = runCatching {
         context.packageManager.getPackageInfo(context.packageName, 0).versionName
     }.getOrNull() ?: "0.1.0"
-    SettingsGroup("ABOUT") { SettingRow(Icons.Default.Info, "Version", versionName) }
+    SettingsGroup("ABOUT") { SettingRow(Icons.Default.Info, "Privacy & Data", "How Echo handles data", onPrivacyPolicy); SettingRow(Icons.Default.Info, "Version", versionName) }
 }
 
 @Composable private fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> Unit) { Column(verticalArrangement = Arrangement.spacedBy(7.dp)) { Text(title, color = TextMuted, fontSize = 10.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 4.dp)); SurfaceCard(content = content) } }
