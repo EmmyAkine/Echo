@@ -193,6 +193,27 @@ impl FileTrustStore {
         Self { path: path.into() }
     }
 
+    /// Return the persisted records for a device-management UI.
+    pub fn entries(&self) -> Vec<(String, TrustRecord)> {
+        self.load()
+    }
+
+    /// Remove a record by its persisted lowercase fingerprint.
+    pub fn forget_hex(&self, fingerprint: &str) {
+        let mut entries = self.load();
+        entries.retain(|(fp, _)| fp != fingerprint);
+        self.save(&entries);
+    }
+
+    /// Refresh the human-readable name after the peer's DeviceInfo arrives.
+    pub fn rename_hex(&self, fingerprint: &str, display_name: &str) {
+        let mut entries = self.load();
+        if let Some((_, record)) = entries.iter_mut().find(|(fp, _)| fp == fingerprint) {
+            record.display_name = display_name.to_owned();
+            self.save(&entries);
+        }
+    }
+
     fn load(&self) -> Vec<(String, TrustRecord)> {
         match std::fs::read_to_string(&self.path) {
             Ok(text) => decode_trust_json(&text),

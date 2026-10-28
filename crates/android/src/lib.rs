@@ -59,6 +59,8 @@ static NOTIFICATION_CACHE: OnceLock<Mutex<HashMap<String, protocol::Notification
 static DEVICE_EVENT_TX: OnceLock<
     Mutex<Option<broadcast::Sender<transport::phone::DeviceLiveEvent>>>,
 > = OnceLock::new();
+static SHARE_REQUEST_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<String>>>> = OnceLock::new();
+static PENDING_SHARE_REQUESTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 fn pairing_mode() -> &'static Mutex<Option<Arc<PairingMode>>> {
     PAIRING_MODE.get_or_init(|| Mutex::new(None))
@@ -76,6 +78,14 @@ fn notification_cache() -> &'static Mutex<HashMap<String, protocol::Notification
 fn device_event_tx() -> &'static Mutex<Option<broadcast::Sender<transport::phone::DeviceLiveEvent>>>
 {
     DEVICE_EVENT_TX.get_or_init(|| Mutex::new(None))
+}
+
+fn share_request_tx() -> &'static Mutex<Option<mpsc::UnboundedSender<String>>> {
+    SHARE_REQUEST_TX.get_or_init(|| Mutex::new(None))
+}
+
+fn pending_share_requests() -> &'static Mutex<Vec<String>> {
+    PENDING_SHARE_REQUESTS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 /// Device identity persisted inside app-private storage (Milestone 9).
@@ -838,6 +848,13 @@ fn start_phone_role(
     *notification_tx().lock().unwrap() = Some(notification_sender);
     let (device_event_sender, _) = broadcast::channel(32);
     *device_event_tx().lock().unwrap() = Some(device_event_sender);
+    let (share_sender, share_receiver) = mpsc::unbounded_channel();
+    *share_request_tx().lock().unwrap() = Some(share_sender.clone());
+    if let Ok(mut pending) = pending_share_requests().lock() {
+        for path in pending.drain(..) {
+            let _ = share_sender.send(path);
+        }
+    }
 
     let identity = AndroidIdentityStore::new(PathBuf::from(&storage_path).join("echo_device_id"));
 
@@ -923,12 +940,14 @@ fn start_phone_role(
                 mode,
                 thumbnail_provider,
                 productivity_provider,
+                Some(Arc::new(tokio::sync::Mutex::new(share_receiver))),
             ));
             *shutdown_tx().lock().unwrap() = None;
             *pairing_control().lock().unwrap() = None;
             *pairing_mode().lock().unwrap() = None;
             *notification_tx().lock().unwrap() = None;
             *device_event_tx().lock().unwrap() = None;
+            *share_request_tx().lock().unwrap() = None;
         })
         .ok();
 }
@@ -943,6 +962,95 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_stopEchoService<'local>(
     if let Some(tx) = shutdown_tx().lock().unwrap().take() {
         let _ = tx.send(());
     }
+}
+
+/// Ask the connected desktop to run its existing pull flow for a phone file.
+/// This is only a control-plane request; file bytes still use the normal
+/// desktop-initiated pull transfer.
+#[no_mangle]
+pub extern "system" fn Java_com_echo_android_EchoBridge_requestSharePull<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    path: JString<'local>,
+) {
+    let Some(path) = owned_jstring(&mut env, path) else {
+        return;
+    };
+    if path.trim().is_empty() {
+        return;
+    }
+    let sent = share_request_tx()
+        .lock()
+        .ok()
+        .and_then(|sender| sender.as_ref().map(|sender| sender.send(path.clone()).is_ok()))
+        .unwrap_or(false);
+    if !sent {
+        if let Ok(mut pending) = pending_share_requests().lock() {
+            pending.push(path);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_echo_android_EchoBridge_listTrustedDevices<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    storage_path: JString<'local>,
+) -> jstring {
+    let Some(storage_path) = owned_jstring(&mut env, storage_path) else {
+        return std::ptr::null_mut();
+    };
+    let store = FileTrustStore::new(PathBuf::from(storage_path).join("echo_trust"));
+    let devices = store
+        .entries()
+        .into_iter()
+        .map(|(fingerprint, record)| {
+            serde_json::json!({
+                "fingerprint": fingerprint,
+                "displayName": record.display_name,
+                "deviceId": record.device_id.map(|id| id.to_string()),
+                "pairedAt": record.paired_at,
+            })
+        })
+        .collect::<Vec<_>>();
+    env.new_string(serde_json::to_string(&devices).unwrap_or_else(|_| "[]".to_owned()))
+        .map(|value| value.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_echo_android_EchoBridge_forgetTrustedDevice<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    storage_path: JString<'local>,
+    fingerprint: JString<'local>,
+) {
+    let (Some(storage_path), Some(fingerprint)) = (
+        owned_jstring(&mut env, storage_path),
+        owned_jstring(&mut env, fingerprint),
+    ) else {
+        return;
+    };
+    FileTrustStore::new(PathBuf::from(storage_path).join("echo_trust")).forget_hex(&fingerprint);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_echo_android_EchoBridge_updateTrustedDevice<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    storage_path: JString<'local>,
+    fingerprint: JString<'local>,
+    display_name: JString<'local>,
+) {
+    let (Some(storage_path), Some(fingerprint), Some(display_name)) = (
+        owned_jstring(&mut env, storage_path),
+        owned_jstring(&mut env, fingerprint),
+        owned_jstring(&mut env, display_name),
+    ) else {
+        return;
+    };
+    FileTrustStore::new(PathBuf::from(storage_path).join("echo_trust"))
+        .rename_hex(&fingerprint, &display_name);
 }
 
 /// Toggle whether heartbeats are mirrored to the on-screen dev log.

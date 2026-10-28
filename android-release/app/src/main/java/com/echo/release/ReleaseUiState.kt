@@ -5,7 +5,28 @@ data class ReleaseUiState(
     val connected: Boolean = false,
     val pairedPcName: String? = null,
     val pairingActive: Boolean = false,
+    val pairingModeOpen: Boolean = false,
+    val pairingScanCycle: Int = 0,
+    val pairingConfirmationOpen: Boolean = false,
+    val pairingCode: String? = null,
+    val pendingPeerFingerprint: String? = null,
     val selectedFileName: String? = null,
+    val serviceRunning: Boolean = false,
+    val autoStartEnabled: Boolean = false,
+    val darkMode: Boolean = true,
+    val notificationsGranted: Boolean = false,
+    val batteryOptimizationIgnored: Boolean = false,
+    val clipboardSyncEnabled: Boolean = true,
+    val smsEnabled: Boolean = true,
+    val statusMessage: String = "Ready",
+    val trustedPcs: List<TrustedPc> = emptyList(),
+)
+
+data class TrustedPc(
+    val fingerprint: String,
+    val displayName: String,
+    val deviceId: String?,
+    val pairedAt: Long,
 )
 
 enum class ReleaseScreen(val label: String) {

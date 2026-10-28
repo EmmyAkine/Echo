@@ -126,6 +126,9 @@ pub enum Event {
         transfer_id: Uuid,
         path: String,
     },
+    ShareFileRequested {
+        path: String,
+    },
     FileOfferReceived {
         transfer_id: Uuid,
         path: String,
@@ -518,6 +521,7 @@ fn translate(packet: Packet, peer_device_id: Option<Uuid>) -> Option<Event> {
         Packet::FileRequest { transfer_id, path } => {
             Some(Event::FileRequestReceived { transfer_id, path })
         }
+        Packet::ShareFileRequest { path } => Some(Event::ShareFileRequested { path }),
         Packet::DirectoryListing { path, entries } => {
             Some(Event::DirectoryListingReceived { path, entries })
         }

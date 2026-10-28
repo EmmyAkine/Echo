@@ -795,6 +795,7 @@ impl ConnectionManager {
                 | Ok(Ok(Event::DirectoryListingReceived { .. }))
                 | Ok(Ok(Event::ListDirectoryRequested { .. }))
                 | Ok(Ok(Event::FileRequestReceived { .. }))
+                | Ok(Ok(Event::ShareFileRequested { .. }))
                 | Ok(Ok(Event::FileOfferReceived { .. }))
                 | Ok(Ok(Event::FileAcceptReceived { .. }))
                 | Ok(Ok(Event::FileRejectReceived { .. }))
@@ -1019,6 +1020,10 @@ impl ConnectionManager {
                             };
                             let _ = sender.send(packet);
                         });
+                    }
+                    Event::ShareFileRequested { path } => {
+                        let _ = event_tx.send(Event::ShareFileRequested { path });
+                        last_alive = Instant::now();
                     }
                     Event::ThumbnailRequested { path, .. } => {
                         let _ = conn.send(Packet::Error {

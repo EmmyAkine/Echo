@@ -264,6 +264,9 @@ fn all_variants() -> Vec<Packet> {
             success: true,
             message: "Phone is ringing".to_string(),
         },
+        Packet::ShareFileRequest {
+            path: "/storage/emulated/0/Download/report.pdf".to_string(),
+        },
     ]
 }
 
@@ -642,6 +645,13 @@ fn packet_type_ids_are_stable() {
         .packet_type_id(),
         Packet::TYPE_DEVICE_ACTION_RESULT
     );
+    assert_eq!(
+        Packet::ShareFileRequest {
+            path: String::new(),
+        }
+        .packet_type_id(),
+        Packet::TYPE_SHARE_FILE_REQUEST
+    );
 }
 
 #[test]
@@ -867,5 +877,4 @@ fn rejects_clipboard_image_over_max_thumbnail_size() {
         other => panic!("expected PayloadTooLarge for ClipboardUpdate, got {other:?}"),
     }
 }
-
 

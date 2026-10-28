@@ -16,6 +16,7 @@ pub(crate) async fn accept_phone_connection(
     pairing_mode: Arc<PairingMode>,
     thumbnail_provider: Option<ThumbnailProvider>,
     productivity_provider: Option<Arc<ProductivityProvider>>,
+    share_requests: Option<Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>>,
 ) {
     tracing::info!(%peer, "accepted TCP connection");
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
@@ -37,6 +38,7 @@ pub(crate) async fn accept_phone_connection(
         pairing_mode,
         thumbnail_provider,
         productivity_provider,
+        share_requests,
     )
     .await;
 }
@@ -56,6 +58,7 @@ pub(crate) async fn handle_phone_connection(
     pairing_mode: Arc<PairingMode>,
     thumbnail_provider: Option<ThumbnailProvider>,
     productivity_provider: Option<Arc<ProductivityProvider>>,
+    share_requests: Option<Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>>,
 ) {
     // Milestone 13: before any `Hello`, get the peer's cert fingerprint from
     // the completed TLS session and check the trust store. The phone side
@@ -186,10 +189,26 @@ pub(crate) async fn handle_phone_connection(
                 let _ = conn.send(Packet::Goodbye);
                 return;
             }
+            share = async {
+                match share_requests.as_ref() {
+                    Some(receiver) => receiver.lock().await.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if share_requests.is_some() => {
+                if let Some(path) = share {
+                    if sender.send(Packet::ShareFileRequest { path }).is_err() {
+                        return;
+                    }
+                }
+            }
             res = events.recv() => match res {
                 Ok(Event::Connected { device_id }) => {
                     tracing::info!(%device_id, "manager handshake complete");
                     report(status, &format!("connected to {}", device_id));
+                }
+                Ok(Event::DeviceInfoReceived { device_id, name, .. }) => {
+                    tracing::info!(%device_id, %name, "received peer DeviceInfo");
+                    report(status, &format!("peer_info device_id={} name={}", device_id, name));
                 }
                 Ok(Event::PingReceived) => {
                     tracing::info!("received Ping; replying Pong");
@@ -204,6 +223,7 @@ pub(crate) async fn handle_phone_connection(
                         report(status, "heartbeat: Pong received");
                     }
                 }
+                Ok(Event::ShareFileRequested { .. }) => {}
                 Ok(Event::ListDirectoryRequested { path }) => {
                     let sender = sender.clone();
                     tokio::task::spawn_blocking(move || {
@@ -828,9 +848,6 @@ pub(crate) async fn handle_phone_connection(
                 | Ok(Event::DeviceTelemetryReceived { .. })
                 | Ok(Event::DeviceActionResultReceived { .. })
                 | Ok(Event::MediaStateChanged { .. }) => {}
-                Ok(Event::DeviceInfoReceived { device_id, name, .. }) => {
-                    tracing::info!(%device_id, %name, "received DeviceInfo");
-                }
                 Ok(Event::ErrorReceived { message }) => {
                     tracing::warn!(%message, "received Error event");
                 }

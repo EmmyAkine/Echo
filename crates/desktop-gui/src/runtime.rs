@@ -68,6 +68,18 @@ pub(crate) async fn run_runtime(
             event = events.recv() => match event {
                 Ok(event) => {
                     match &event {
+                        Event::ShareFileRequested { path } => {
+                            let (response, _ignored) = std_mpsc::channel();
+                            start_pull(
+                                &core,
+                                path.clone(),
+                                None,
+                                response,
+                                &mut pull_state,
+                                false,
+                            );
+                            tracing::info!(remote_path = %path, "phone share handed to existing pull flow");
+                        }
                         Event::NotificationPosted { id, package_name, app_name, title, body, timestamp_unix, app_icon_base64, can_reply, actions } => {
                             let notification = protocol::NotificationPostedData {
                                 id: id.clone(), package_name: package_name.clone(), app_name: app_name.clone(),

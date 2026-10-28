@@ -363,6 +363,12 @@ pub enum Packet {
         success: bool,
         message: String,
     },
+    /// Phone-originated request for the desktop to run its normal pull flow.
+    /// This is a control-plane trigger; file bytes still use FileRequest/
+    /// FileOffer on the existing transfer channel.
+    ShareFileRequest {
+        path: String,
+    },
 }
 
 /// Error raised while decoding a frame from raw bytes.
@@ -465,6 +471,7 @@ impl Packet {
     pub const TYPE_FILE_REQUEST: u8 = 0x20;
     pub const TYPE_FILE_PAUSE: u8 = 0x21;
     pub const TYPE_FILE_RESUME: u8 = 0x22;
+    pub const TYPE_SHARE_FILE_REQUEST: u8 = 0x33;
     // 0x14-0x20 are already assigned to SMS, calls, clipboard, and media.
     pub const TYPE_NOTIFICATION_SYNC_REQUEST: u8 = 0x23;
     pub const TYPE_NOTIFICATION_SYNC_RESPONSE: u8 = 0x24;
@@ -523,6 +530,7 @@ impl Packet {
             Packet::FileRequest { .. } => Self::TYPE_FILE_REQUEST,
             Packet::FilePause { .. } => Self::TYPE_FILE_PAUSE,
             Packet::FileResume { .. } => Self::TYPE_FILE_RESUME,
+            Packet::ShareFileRequest { .. } => Self::TYPE_SHARE_FILE_REQUEST,
             Packet::SyncSmsThreadsRequest { .. } => Self::TYPE_SYNC_SMS_THREADS_REQUEST,
             Packet::SmsThreadsSyncResponse { .. } => Self::TYPE_SMS_THREADS_SYNC_RESPONSE,
             Packet::SyncSmsMessagesRequest { .. } => Self::TYPE_SYNC_SMS_MESSAGES_REQUEST,
@@ -579,6 +587,7 @@ impl Packet {
                 | Self::TYPE_FILE_REQUEST
                 | Self::TYPE_FILE_PAUSE
                 | Self::TYPE_FILE_RESUME
+                | Self::TYPE_SHARE_FILE_REQUEST
                 | Self::TYPE_SYNC_SMS_THREADS_REQUEST
                 | Self::TYPE_SMS_THREADS_SYNC_RESPONSE
                 | Self::TYPE_SYNC_SMS_MESSAGES_REQUEST
