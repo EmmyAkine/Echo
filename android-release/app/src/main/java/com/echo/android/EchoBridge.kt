@@ -1,6 +1,8 @@
 package com.echo.android
 
 import android.content.Context
+import android.telephony.SmsManager
+import android.telephony.SubscriptionManager
 
 fun interface EchoStatusListener {
     fun onStatus(line: String)
@@ -23,10 +25,42 @@ object EchoBridge {
     external fun updateTrustedDevice(storagePath: String, fingerprint: String, displayName: String)
     private external fun setHeartbeatLogging(enabled: Boolean)
     external fun setSmsEnabled(enabled: Boolean)
+    external fun postNotification(
+        id: String,
+        packageName: String,
+        appName: String,
+        title: String,
+        body: String,
+        timestampUnix: Long,
+        iconBase64: String,
+        canReply: Boolean,
+        actionsJson: String,
+    )
+    external fun dismissNotification(id: String)
     external fun pushDeviceTelemetry(telemetryJson: String)
     external fun pushClipboardText(text: String)
-    external fun sendSms(phoneNumber: String, message: String, subscriptionId: Int)
     external fun confirmPairing()
     external fun rejectPairing()
     external fun enablePairingMode(seconds: Int)
+
+    /** Send through Android's SMS provider; Rust calls this static method. */
+    @Suppress("DEPRECATION")
+    @JvmStatic
+    fun sendSms(phoneNumber: String, message: String, subscriptionId: Int) {
+        require(phoneNumber.isNotBlank()) { "phone number must not be empty" }
+        require(message.isNotBlank()) { "SMS message must not be empty" }
+
+        val smsManager = if (subscriptionId == SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+            SmsManager.getDefault()
+        } else {
+            SmsManager.getSmsManagerForSubscriptionId(subscriptionId)
+        }
+        val parts = smsManager.divideMessage(message)
+        if (parts.size > 1) {
+            smsManager.sendMultipartTextMessage(phoneNumber, null, parts, null, null)
+        } else {
+            smsManager.sendTextMessage(phoneNumber, null, message, null, null)
+        }
+        ProductivityProvider.invalidateSmsCache()
+    }
 }

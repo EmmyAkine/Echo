@@ -78,6 +78,10 @@ pub(crate) async fn handle_phone_connection(
         tracing::warn!("peer presented no certificate; cannot establish trust; closing connection");
         return;
     };
+    report(
+        status,
+        &format!("peer_fingerprint={}", keys::fingerprint_hex(&peer_fp)),
+    );
 
     if !pairing.is_trusted(&peer_fp) {
         // Milestone 16: the pairing prompt must only ever appear while the

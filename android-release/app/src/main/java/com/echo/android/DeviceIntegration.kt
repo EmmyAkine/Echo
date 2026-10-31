@@ -16,8 +16,11 @@ import android.media.RingtoneManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.telephony.SubscriptionManager
+import android.telephony.TelephonyManager
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
@@ -94,6 +97,16 @@ object DeviceIntegration {
         clipboard = manager
         clipboardListener = listener
         manager.addPrimaryClipChangedListener(listener)
+        publishCurrentClipboard(context, manager)
+    }
+
+    private fun publishCurrentClipboard(context: Context, manager: ClipboardManager) {
+        val text = runCatching {
+            manager.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+        }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return
+        if (text == lastClipboard) return
+        lastClipboard = text
+        EchoBridge.pushClipboardText(text)
     }
 
     @JvmStatic
@@ -119,7 +132,7 @@ object DeviceIntegration {
     fun setClipboardSyncEnabled(context: Context, enabled: Boolean) {
         val app = context.applicationContext
         app.getSharedPreferences(EchoService.PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putBoolean("clipboard_sync_enabled", enabled).apply()
+            .edit().putBoolean(EchoService.PREF_CLIPBOARD_SYNC_ENABLED, enabled).apply()
         mainHandler.post {
             clipboardListener?.let { clipboard?.removePrimaryClipChangedListener(it) }
             clipboardListener = null
@@ -131,7 +144,7 @@ object DeviceIntegration {
     private fun clipboardSyncEnabled(context: Context): Boolean = context.getSharedPreferences(
         EchoService.PREFS_NAME,
         Context.MODE_PRIVATE,
-    ).getBoolean("clipboard_sync_enabled", true)
+    ).getBoolean(EchoService.PREF_CLIPBOARD_SYNC_ENABLED, true)
 
     @JvmStatic
     fun collectTelemetry(context: Context): String {
@@ -148,12 +161,42 @@ object DeviceIntegration {
             .put("is_charging", status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL)
             .put("wifi_connected", capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true)
             .put("bluetooth_enabled", runCatching { bluetooth.adapter?.isEnabled == true }.getOrDefault(false))
-            .put("sim_signals", JSONArray())
+            .put("sim_signals", collectSimSignals(app))
             .put("do_not_disturb_enabled", (app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL)
             .put("sound_profile", soundProfile(app))
             .put("media_playing", (app.getSystemService(Context.AUDIO_SERVICE) as AudioManager).isMusicActive)
             .put("find_phone_active", ringtone?.isPlaying == true)
             .toString()
+        return result
+    }
+
+    private fun collectSimSignals(context: Context): JSONArray {
+        if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.READ_PHONE_STATE) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) return JSONArray()
+
+        val subscriptions = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as SubscriptionManager
+        val telephony = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
+        val result = JSONArray()
+        runCatching { subscriptions.activeSubscriptionInfoList.orEmpty() }
+            .getOrDefault(emptyList())
+            .sortedBy { it.simSlotIndex }
+            .forEach { subscription ->
+                val signalLevel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    runCatching {
+                        telephony.createForSubscriptionId(subscription.subscriptionId).signalStrength?.level ?: 0
+                    }.getOrDefault(0)
+                } else {
+                    0
+                }
+                result.put(
+                    JSONObject()
+                        .put("subscription_id", subscription.subscriptionId)
+                        .put("slot_index", subscription.simSlotIndex)
+                        .put("carrier_name", subscription.carrierName?.toString().orEmpty())
+                        .put("signal_level", signalLevel.coerceIn(0, 4)),
+                )
+            }
         return result
     }
 

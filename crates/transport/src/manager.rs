@@ -175,6 +175,7 @@ fn default_receive_dir() -> PathBuf {
 pub struct ConnectionManager {
     tls: Arc<ClientConfig>,
     pairing: PairingContext,
+    local_device_info: Option<Packet>,
     active_outgoing: Option<Arc<Mutex<Option<mpsc::UnboundedSender<Packet>>>>>,
     active_transfer: Option<Arc<Mutex<Option<mpsc::UnboundedSender<Packet>>>>>,
 }
@@ -335,9 +336,18 @@ impl ConnectionManager {
         Self {
             tls,
             pairing,
+            local_device_info: None,
             active_outgoing: None,
             active_transfer: None,
         }
+    }
+
+    /// Advertise this side's human-readable identity after the TCP handshake.
+    /// Discovery only tells the desktop about the phone; the reverse identity
+    /// must be sent on the established connection so the phone can label it.
+    pub fn with_local_device_info(mut self, info: Packet) -> Self {
+        self.local_device_info = Some(info);
+        self
     }
 
     /// Publish the currently connected packet sender into `slot` while the
@@ -753,6 +763,9 @@ impl ConnectionManager {
             "connected; sending Hello"
         );
         let _ = conn.send(Packet::Hello);
+        if let Some(device_info) = self.local_device_info.clone() {
+            let _ = conn.send(device_info);
+        }
 
         // Await the peer's Hello (→ Event::Connected), answering any Ping in
         // the meantime. A peer that connects but goes silent must not block the
@@ -898,6 +911,9 @@ impl ConnectionManager {
         let conn = Connection::from_stream(tls_stream).await.ok()?;
         let mut events = conn.subscribe();
         conn.send(Packet::Hello).ok()?;
+        if let Some(device_info) = self.local_device_info.clone() {
+            conn.send(device_info).ok()?;
+        }
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             match tokio::time::timeout_at(deadline, events.recv()).await {

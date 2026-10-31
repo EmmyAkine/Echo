@@ -4,12 +4,14 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
+import com.echo.release.MainActivity
 
 class EchoNotificationActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             ACTION_DISCONNECT -> {
                 EchoBridge.disconnectPeer()
+                EchoService.markPeerDisconnected()
             }
             ACTION_CONNECT -> {
                 if (!EchoService.isRunning()) {
@@ -22,7 +24,7 @@ class EchoNotificationActionReceiver : BroadcastReceiver() {
     }
 
     private fun open(context: Context, destination: String) {
-        context.startActivity(Intent(context, Class.forName("com.echo.release.MainActivity")).apply {
+        context.startActivity(Intent(context, MainActivity::class.java).apply {
             putExtra("echo_destination", destination)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         })

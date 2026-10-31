@@ -1,11 +1,13 @@
 package com.echo.release
 
 import android.Manifest
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
@@ -24,6 +26,7 @@ import androidx.core.content.ContextCompat
 import com.echo.android.EchoBridge
 import com.echo.android.DeviceIntegration
 import com.echo.android.EchoLog
+import com.echo.android.EchoNotificationListenerService
 import com.echo.android.EchoShareLocation
 import com.echo.android.EchoService
 import org.json.JSONArray
@@ -37,17 +40,25 @@ class MainActivity : ComponentActivity() {
     private var showPrivacyPolicy by mutableStateOf(false)
     private var statusListener: ((String) -> Unit)? = null
     private var pairingAfterRestart = false
+    private var notificationSettingsOpened = false
 
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        refreshPermissionState()
+    }
+
+    private val storagePermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         refreshPermissionState()
     }
 
     private val smsPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         refreshPermissionState()
         if (state.smsPermissionsGranted) {
-            EchoBridge.setSmsEnabled(true)
             state = state.copy(smsEnabled = true)
+            getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE).edit()
+                .putBoolean(EchoService.PREF_SMS_ENABLED, true)
+                .apply()
         }
+        applySmsRuntimeState()
     }
 
     private val filePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -59,21 +70,22 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         applyNotificationDestination(intent)
         statusListener = { line -> runOnUiThread { applyStatus(line) } }
-        EchoLog.addListener(statusListener!!)
         val autoStart = getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE)
             .getBoolean(EchoService.PREF_ECHO_ENABLED, false)
         val darkMode = getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE)
-            .getBoolean("dark_mode", true)
+            .getBoolean(EchoService.PREF_DARK_MODE, true)
         val prefs = getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE)
         state = state.copy(
             autoStartEnabled = autoStart,
             darkMode = darkMode,
-            clipboardSyncEnabled = prefs.getBoolean("clipboard_sync_enabled", true),
-            smsEnabled = prefs.getBoolean("sms_enabled", true),
+            clipboardSyncEnabled = prefs.getBoolean(EchoService.PREF_CLIPBOARD_SYNC_ENABLED, true),
+            smsEnabled = prefs.getBoolean(EchoService.PREF_SMS_ENABLED, true),
+            transferHistory = loadTransferHistory(prefs),
             trustedPcs = loadTrustedPcs(),
         )
-        EchoBridge.setSmsEnabled(state.smsEnabled)
         refreshPermissionState()
+        applySmsRuntimeState()
+        EchoLog.addListener(statusListener!!)
         if (autoStart && !EchoService.isRunning()) startEcho()
 
         setContent {
@@ -86,11 +98,13 @@ class MainActivity : ComponentActivity() {
                 onUnavailableAction = { Toast.makeText(this, "Connect a PC first", Toast.LENGTH_SHORT).show() },
                 onPermissions = ::openAppSettings,
                 onRequestNotifications = ::requestNotificationPermission,
+                onNotificationAccessSettings = ::openNotificationAccessSettings,
+                onFileAccess = ::openFileAccessSettings,
                 onBatterySettings = ::openBatterySettings,
                 onClipboardSyncChanged = ::setClipboardSyncEnabled,
                 onSmsChanged = ::setSmsEnabled,
                 onStartService = ::startEcho,
-                onStopService = ::stopEcho,
+                onStopEcho = ::stopEcho,
                 onAutoStartChanged = ::setAutoStartEnabled,
                 onDarkModeChanged = ::setDarkModeEnabled,
                 onClearTransferHistory = ::clearTransferHistory,
@@ -135,7 +149,7 @@ class MainActivity : ComponentActivity() {
                         Text("If enabled, Echo reads and sends SMS only when you explicitly use the SMS Companion. The messages are transferred to your trusted PC over the local Echo connection and are not sent to a cloud relay. You can disable this at any time.")
                     },
                     confirmButton = {
-                        TextButton(onClick = { showSmsDisclosure = false; smsPermissions.launch(arrayOf(Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS)) }) { Text("Continue") }
+                        TextButton(onClick = { showSmsDisclosure = false; smsPermissions.launch(arrayOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS, Manifest.permission.SEND_SMS, Manifest.permission.READ_PHONE_STATE)) }) { Text("Continue") }
                     },
                     dismissButton = { TextButton(onClick = { showSmsDisclosure = false }) { Text("Cancel") } },
                 )
@@ -158,11 +172,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        refreshPermissionState()
-        val running = EchoService.isRunning()
-        if (running != state.serviceRunning) {
-            state = state.copy(serviceRunning = running)
+        if (notificationSettingsOpened && hasNotificationAccess()) {
+            getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE).edit()
+                .putBoolean(EchoService.PREF_NOTIFICATION_SYNC_ENABLED, true)
+                .apply()
         }
+        notificationSettingsOpened = false
+        refreshPermissionState()
+        applySmsRuntimeState()
+        val running = EchoService.isRunning()
+        state = state.copy(serviceRunning = running, connected = EchoService.isConnected())
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -182,11 +201,19 @@ class MainActivity : ComponentActivity() {
     private fun refreshPermissionState() {
         val notificationsGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        val notificationAccessGranted = hasNotificationAccess()
+        val notificationSyncEnabled = notificationAccessGranted && getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(EchoService.PREF_NOTIFICATION_SYNC_ENABLED, false)
         val smsPermissionsGranted = checkSelfPermission(Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED &&
-            checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
+            checkSelfPermission(Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED &&
+            checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED &&
+            checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
         val power = getSystemService(POWER_SERVICE) as PowerManager
         state = state.copy(
             notificationsGranted = notificationsGranted,
+            notificationAccessGranted = notificationAccessGranted,
+            notificationSyncEnabled = notificationSyncEnabled,
+            fileAccessGranted = hasFileAccess(),
             batteryOptimizationIgnored = power.isIgnoringBatteryOptimizations(packageName),
             smsPermissionsGranted = smsPermissionsGranted,
         )
@@ -200,6 +227,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun openNotificationAccessSettings() {
+        notificationSettingsOpened = true
+        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+    }
+
+    private fun hasNotificationAccess(): Boolean = getSystemService(android.app.NotificationManager::class.java)
+        .isNotificationListenerAccessGranted(ComponentName(this, EchoNotificationListenerService::class.java))
+
+    private fun openFileAccessSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+            }.onFailure { openAppSettings() }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            storagePermissions.launch(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE))
+        }
+    }
+
+    private fun hasFileAccess(): Boolean = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> Environment.isExternalStorageManager()
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.M -> checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        else -> true
+    }
+
     private fun openBatterySettings() {
         runCatching {
             startActivity(Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
@@ -211,7 +262,7 @@ class MainActivity : ComponentActivity() {
         runCatching {
             ContextCompat.startForegroundService(this, Intent(this, EchoService::class.java))
         }.onSuccess {
-            state = state.copy(serviceRunning = EchoService.isRunning(), statusMessage = "Starting Echo…")
+            state = state.copy(serviceRunning = true, autoStartEnabled = true, statusMessage = "Starting Echo…")
         }.onFailure { error ->
             state = state.copy(serviceRunning = false, statusMessage = "Could not start Echo: ${error.message ?: "startup failed"}".take(48))
             Toast.makeText(this, "Could not start Echo", Toast.LENGTH_LONG).show()
@@ -220,9 +271,14 @@ class MainActivity : ComponentActivity() {
 
     private fun stopEcho() {
         if (!EchoService.isRunning() && !state.serviceRunning) return
+        getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE).edit()
+            .putBoolean(EchoService.PREF_ECHO_ENABLED, false)
+            .apply()
+        // Rust sends Goodbye before the Android service is torn down.
         EchoBridge.stopEchoService()
         stopService(Intent(this, EchoService::class.java))
-        state = state.copy(serviceRunning = false, connected = false, pairingActive = false, pairingModeOpen = false, pairingConfirmationOpen = false, pairingCode = null, statusMessage = "Stopped")
+        EchoService.markPeerDisconnected()
+        state = state.copy(autoStartEnabled = false, serviceRunning = false, connected = false, pairingActive = false, pairingConfirmationOpen = false, pairingModeOpen = false, pairingCode = null, statusMessage = "Echo stopped")
     }
 
     private fun setAutoStartEnabled(enabled: Boolean) {
@@ -236,7 +292,7 @@ class MainActivity : ComponentActivity() {
     private fun setDarkModeEnabled(enabled: Boolean) {
         getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE)
             .edit()
-            .putBoolean("dark_mode", enabled)
+            .putBoolean(EchoService.PREF_DARK_MODE, enabled)
             .apply()
         state = state.copy(darkMode = enabled)
     }
@@ -251,13 +307,43 @@ class MainActivity : ComponentActivity() {
             showSmsDisclosure = true
             return
         }
-        getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE).edit().putBoolean("sms_enabled", enabled).apply()
-        EchoBridge.setSmsEnabled(enabled)
+        getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE).edit().putBoolean(EchoService.PREF_SMS_ENABLED, enabled).apply()
         state = state.copy(smsEnabled = enabled)
+        applySmsRuntimeState()
     }
 
     private fun clearTransferHistory() {
         state = state.copy(transferHistory = emptyList())
+        getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE).edit()
+            .remove(EchoService.PREF_TRANSFER_HISTORY)
+            .apply()
+    }
+
+    private fun applySmsRuntimeState() {
+        EchoBridge.setSmsEnabled(state.smsEnabled && state.smsPermissionsGranted)
+    }
+
+    private fun loadTransferHistory(prefs: android.content.SharedPreferences): List<String> = runCatching {
+        val stored = JSONArray(prefs.getString(EchoService.PREF_TRANSFER_HISTORY, "[]"))
+        buildList {
+            for (index in 0 until stored.length()) {
+                stored.optString(index).takeIf { it.isNotBlank() }?.let(::add)
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    private fun saveTransferHistory(history: List<String>) {
+        val stored = JSONArray()
+        history.take(20).forEach(stored::put)
+        getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE).edit()
+            .putString(EchoService.PREF_TRANSFER_HISTORY, stored.toString())
+            .apply()
+    }
+
+    private fun appendTransferHistory(label: String) {
+        val history = (listOf(label) + state.transferHistory.filterNot { it == label }).take(20)
+        state = state.copy(transferHistory = history)
+        saveTransferHistory(history)
     }
 
     private fun openPairingMode() {
@@ -271,6 +357,7 @@ class MainActivity : ComponentActivity() {
             state = state.copy(connected = false, serviceRunning = false, statusMessage = "Disconnecting current PC…")
             ContextCompat.startForegroundService(this, Intent(this, EchoService::class.java))
         } else if (!EchoService.isRunning()) {
+            pairingAfterRestart = true
             startEcho()
         } else {
             EchoBridge.enablePairingMode(120)
@@ -290,9 +377,16 @@ class MainActivity : ComponentActivity() {
         val peerFingerprint = Regex("\\bpeer_fingerprint=([0-9a-fA-F]{64})\\b").find(line)?.groupValues?.get(1)
         val peerDeviceId = Regex("\\bdevice_id=([0-9a-fA-F-]{36})\\b").find(line)?.groupValues?.get(1)
         val peerName = Regex("\\bname=(.+)$").find(line)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+        val transferId = Regex("transfer_(?:complete|failed)\\s+(\\S+)", RegexOption.IGNORE_CASE)
+            .find(line)?.groupValues?.get(1)
+        val transferHistoryEntry = when {
+            normalized.startsWith("transfer_complete") -> transferId?.take(8)?.let { "Transfer $it completed" } ?: "File transfer completed"
+            normalized.startsWith("transfer_failed") -> transferId?.take(8)?.let { "Transfer $it failed" } ?: "File transfer failed"
+            else -> null
+        }
         val connected = when {
             normalized.contains("disconnected") -> false
-            normalized.contains("connected") || normalized.contains("heartbeat") -> true
+            normalized.startsWith("connected") -> true
             else -> state.connected
         }
         val pairingActive = when {
@@ -334,10 +428,11 @@ class MainActivity : ComponentActivity() {
             pairingCode = pairingCode ?: state.pairingCode,
             pendingPeerFingerprint = peerFingerprint ?: state.pendingPeerFingerprint,
             statusMessage = line.substringAfter(':', line).trim().take(48),
+            selectedFileName = if (progress != null && state.selectedFileName == null) "File transfer" else state.selectedFileName,
             transferProgress = progress ?: if (normalized.startsWith("transfer_complete")) 100 else state.transferProgress,
             transferActive = if (progress != null) true else if (normalized.startsWith("transfer_complete") || normalized.startsWith("transfer_failed")) false else state.transferActive,
-            transferHistory = if (normalized.startsWith("transfer_complete")) (listOf("File transfer completed") + state.transferHistory).take(20) else if (normalized.startsWith("transfer_failed")) (listOf("File transfer failed") + state.transferHistory).take(20) else state.transferHistory,
         )
+        transferHistoryEntry?.let(::appendTransferHistory)
         if (normalized.startsWith("ready") && pairingAfterRestart) {
             pairingAfterRestart = false
             EchoBridge.enablePairingMode(120)
@@ -366,6 +461,10 @@ class MainActivity : ComponentActivity() {
 
     private fun stageFile(uri: Uri) {
         try {
+            if (!EchoService.isConnected()) {
+                onUnavailableActionForShare()
+                return
+            }
             val targetDir = EchoShareLocation.directory(this)
             targetDir.mkdirs()
             val name = displayName(uri).ifBlank { "shared-${System.currentTimeMillis()}" }
@@ -374,11 +473,15 @@ class MainActivity : ComponentActivity() {
                 ?: error("Could not open selected file")
             if (!EchoService.isRunning()) startEcho()
             EchoBridge.requestSharePull(EchoShareLocation.remotePath(target))
-            state = state.copy(selectedFileName = target.name, transferProgress = 0, transferActive = true, statusMessage = "File sent to PC")
-            Toast.makeText(this, "${target.name} sent to the connected PC", Toast.LENGTH_SHORT).show()
+            state = state.copy(selectedFileName = target.name, transferProgress = 0, transferActive = true, statusMessage = "File queued for PC")
+            Toast.makeText(this, "${target.name} queued for the connected PC", Toast.LENGTH_SHORT).show()
         } catch (error: Exception) {
             Toast.makeText(this, "Could not stage file: ${error.message}", Toast.LENGTH_LONG).show()
         }
+    }
+
+    private fun onUnavailableActionForShare() {
+        Toast.makeText(this, "Connect a PC first", Toast.LENGTH_SHORT).show()
     }
 
     private fun displayName(uri: Uri): String = contentResolver.query(uri, arrayOf("_display_name"), null, null, null)?.use { cursor ->

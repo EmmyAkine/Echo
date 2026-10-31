@@ -1,9 +1,12 @@
 package com.echo.android
 
 import android.content.Context
+import android.content.pm.PackageManager
+import android.provider.CallLog
 import android.provider.Telephony
 import android.telephony.SubscriptionManager
 import android.util.Log
+import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -11,7 +14,38 @@ import org.json.JSONObject
 object ProductivityProvider {
     @JvmStatic fun invalidateSmsCache() { Log.d("Echo", "SMS provider change observed") }
     @JvmStatic fun invalidateCallLogCache() { Log.d("Echo", "Call-log provider change observed") }
-    @JvmStatic fun callLog(context: Context, sinceTimestampUnix: Long): String = JSONArray().toString()
+    @JvmStatic
+    fun callLog(context: Context, sinceTimestampUnix: Long): String {
+        if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
+            return JSONArray().toString()
+        }
+        val result = JSONArray()
+        val selection = if (sinceTimestampUnix > 0) "${CallLog.Calls.DATE} > ?" else null
+        val selectionArgs = if (sinceTimestampUnix > 0) arrayOf(toProviderMillis(sinceTimestampUnix).toString()) else null
+        context.contentResolver.query(
+            CallLog.Calls.CONTENT_URI,
+            arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.CACHED_NAME, CallLog.Calls.DATE, CallLog.Calls.DURATION, CallLog.Calls.TYPE),
+            selection,
+            selectionArgs,
+            "${CallLog.Calls.DATE} DESC",
+        )?.use { cursor ->
+            while (cursor.moveToNext()) {
+                result.put(
+                    JSONObject()
+                        .put("number", cursor.getString(0).orEmpty())
+                        .put("contact_name", cursor.getString(1))
+                        .put("timestamp_unix", cursor.getLong(2) / 1000)
+                        .put("duration_seconds", cursor.getLong(3).toInt())
+                        .put("direction", when (cursor.getInt(4)) {
+                            CallLog.Calls.MISSED_TYPE -> "missed"
+                            CallLog.Calls.OUTGOING_TYPE -> "outgoing"
+                            else -> "incoming"
+                        }),
+                )
+            }
+        }
+        return result.toString()
+    }
 
     @JvmStatic fun smsThreads(context: Context, sinceTimestampUnix: Long): String = querySmsThreads(context, sinceTimestampUnix)
     @JvmStatic fun smsMessages(context: Context, threadId: String, sinceTimestampUnix: Long): String = querySmsMessages(context, threadId, sinceTimestampUnix)
@@ -28,6 +62,9 @@ object ProductivityProvider {
     }
 
     private fun querySmsThreads(context: Context, since: Long): String {
+        if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
+            return JSONArray().toString()
+        }
         val rows = linkedMapOf<String, JSONObject>()
         val selection = if (since > 0) "${Telephony.Sms.DATE} > ?" else null
         val args = if (since > 0) arrayOf((since.coerceAtMost(Long.MAX_VALUE / 1000) * 1000).toString()) else null
@@ -42,6 +79,9 @@ object ProductivityProvider {
     }
 
     private fun querySmsMessages(context: Context, threadId: String, since: Long): String {
+        if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
+            return JSONArray().toString()
+        }
         val result = JSONArray()
         val selection = if (since > 0) "${Telephony.Sms.THREAD_ID} = ? AND ${Telephony.Sms.DATE} > ?" else "${Telephony.Sms.THREAD_ID} = ?"
         val args = if (since > 0) arrayOf(threadId, (since.coerceAtMost(Long.MAX_VALUE / 1000) * 1000).toString()) else arrayOf(threadId)
@@ -50,4 +90,7 @@ object ProductivityProvider {
         }
         return result.toString()
     }
+
+    private fun toProviderMillis(timestampUnix: Long): Long =
+        timestampUnix.coerceIn(0, Long.MAX_VALUE / 1000) * 1000
 }

@@ -12,11 +12,11 @@ pub mod local_control;
 use identity::{FileIdentityStore, FileKeyStore};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use protocol::Packet;
+use protocol::{Capabilities, Packet, Platform, PROTOCOL_VERSION};
 use transport::keys as keys;
 use transport::keys::KeyStore;
 use transport::trust::{FileTrustStore, PairingContext, PairingControl, TrustStore};
-use transport::{Event, IdentityStore};
+use transport::{Event, IdentityStore, TCP_PORT};
 use uuid::Uuid;
 
 /// The desktop application, wired once and shared by the CLI and the GUI.
@@ -118,6 +118,25 @@ impl EchoApp {
         self.control.clone()
     }
 
+    /// Build the desktop identity sent after the TCP handshake. The phone's
+    /// discovery response identifies the phone to the desktop, but the phone
+    /// otherwise has no way to learn the desktop's human-readable name.
+    pub fn local_device_info(&self) -> Packet {
+        let name = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "Echo Desktop".to_owned());
+        Packet::DeviceInfo {
+            device_id: self.device_id,
+            name,
+            platform: Platform::Windows,
+            protocol_version: PROTOCOL_VERSION,
+            tcp_port: TCP_PORT,
+            capabilities: Capabilities::FILE_TRANSFER,
+        }
+    }
+
     /// Approve the pending pairing prompt, if one is awaiting an answer.
     pub fn confirm_pairing(&self) {
         self.control.confirm_pairing("");
@@ -163,6 +182,7 @@ impl EchoApp {
             self.tls_client.clone(),
             pairing,
         )
+        .with_local_device_info(self.local_device_info())
         .with_active_outgoing(self.active_outgoing.clone())
         .with_active_transfer(self.active_transfer.clone());
         let event_tx = self.event_tx.clone();
