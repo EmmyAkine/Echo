@@ -202,9 +202,11 @@ object DeviceIntegration {
 
     private fun publishTelemetry(context: Context) {
         val json = runCatching { collectTelemetry(context) }.getOrNull() ?: return
-        if (json == lastTelemetry) return
-        lastTelemetry = json
-        EchoBridge.pushDeviceTelemetry(json)
+        if (json != lastTelemetry) {
+            lastTelemetry = json
+            EchoBridge.pushDeviceTelemetry(json)
+        }
+        if (EchoService.isConnected()) EchoBridge.requestComputerTelemetry()
     }
 
     @JvmStatic

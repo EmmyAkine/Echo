@@ -59,6 +59,8 @@ pub struct NotificationEvent {
 pub enum DeviceLiveEvent {
     Telemetry(protocol::DeviceTelemetry),
     ClipboardText(String),
+    RequestComputerTelemetry,
+    ActionRequest(protocol::QuickActionType),
 }
 
 pub struct ProductivityProvider {

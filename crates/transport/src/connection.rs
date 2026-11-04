@@ -228,6 +228,44 @@ pub(crate) async fn handle_phone_connection(
                     tracing::info!(%device_id, %name, "received peer DeviceInfo");
                     report(status, &format!("peer_info device_id={} name={}", device_id, name));
                 }
+                Ok(Event::ComputerTelemetryReceived { telemetry }) => {
+                    report(
+                        status,
+                        &format!(
+                            "computer_telemetry wifi_connected={} wifi_link_mbps={} battery_level={} on_ac_power={}",
+                            telemetry.wifi_connected,
+                            telemetry
+                                .wifi_link_mbps
+                                .map(|value| value.to_string())
+                                .unwrap_or_else(|| "unknown".to_owned()),
+                            telemetry
+                                .battery_level
+                                .map(|value| value.to_string())
+                                .unwrap_or_else(|| "unknown".to_owned()),
+                            telemetry.on_ac_power,
+                        ),
+                    );
+                }
+                Ok(Event::DeviceActionResultReceived {
+                    action,
+                    success,
+                    message,
+                }) => {
+                    let action_name = match action {
+                        protocol::QuickActionType::ToggleDoNotDisturb => "toggle_do_not_disturb",
+                        protocol::QuickActionType::CycleSoundProfile => "cycle_sound_profile",
+                        protocol::QuickActionType::ToggleMediaControls => "toggle_media_controls",
+                        protocol::QuickActionType::FindMyPhone => "find_my_phone",
+                        protocol::QuickActionType::LockPc => "lock_pc",
+                    };
+                    report(
+                        status,
+                        &format!(
+                            "remote_action_result action={} success={} message={}",
+                            action_name, success, message
+                        ),
+                    );
+                }
                 Ok(Event::PingReceived) => {
                     tracing::info!("received Ping; replying Pong");
                     let _ = conn.send(Packet::Pong);
@@ -902,7 +940,7 @@ pub(crate) async fn handle_phone_connection(
                 | Ok(Event::CallLogEntriesReceived { .. })
                 | Ok(Event::CallLogEntryAdded { .. })
                 | Ok(Event::DeviceTelemetryReceived { .. })
-                | Ok(Event::DeviceActionResultReceived { .. })
+                | Ok(Event::ComputerTelemetryRequested)
                 | Ok(Event::MediaStateChanged { .. }) => {}
                 Ok(Event::ErrorReceived { message }) => {
                     tracing::warn!(%message, "received Error event");
@@ -944,6 +982,12 @@ pub(crate) async fn handle_phone_connection(
                 match device_event {
                     Some(DeviceLiveEvent::Telemetry(telemetry)) => {
                         let _ = conn.send(Packet::DeviceTelemetryUpdate { telemetry });
+                    }
+                    Some(DeviceLiveEvent::RequestComputerTelemetry) => {
+                        let _ = conn.send(Packet::RequestComputerTelemetry);
+                    }
+                    Some(DeviceLiveEvent::ActionRequest(action)) => {
+                        let _ = conn.send(Packet::DeviceActionRequest { action });
                     }
                     Some(DeviceLiveEvent::ClipboardText(text)) => {
                         tracing::info!(characters = text.chars().count(), "sending phone clipboard packet to desktop");

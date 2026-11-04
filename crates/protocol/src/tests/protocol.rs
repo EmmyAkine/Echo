@@ -267,6 +267,15 @@ fn all_variants() -> Vec<Packet> {
         Packet::ShareFileRequest {
             path: "/storage/emulated/0/Download/report.pdf".to_string(),
         },
+        Packet::RequestComputerTelemetry,
+        Packet::ComputerTelemetryUpdate {
+            telemetry: ComputerTelemetry {
+                wifi_connected: true,
+                wifi_link_mbps: Some(240),
+                battery_level: Some(84),
+                on_ac_power: true,
+            },
+        },
     ]
 }
 
@@ -646,6 +655,22 @@ fn packet_type_ids_are_stable() {
         Packet::TYPE_DEVICE_ACTION_RESULT
     );
     assert_eq!(
+        Packet::RequestComputerTelemetry.packet_type_id(),
+        Packet::TYPE_REQUEST_COMPUTER_TELEMETRY
+    );
+    assert_eq!(
+        Packet::ComputerTelemetryUpdate {
+            telemetry: ComputerTelemetry {
+                wifi_connected: false,
+                wifi_link_mbps: None,
+                battery_level: None,
+                on_ac_power: false,
+            }
+        }
+        .packet_type_id(),
+        Packet::TYPE_COMPUTER_TELEMETRY_UPDATE
+    );
+    assert_eq!(
         Packet::ShareFileRequest {
             path: String::new(),
         }
@@ -877,4 +902,3 @@ fn rejects_clipboard_image_over_max_thumbnail_size() {
         other => panic!("expected PayloadTooLarge for ClipboardUpdate, got {other:?}"),
     }
 }
-

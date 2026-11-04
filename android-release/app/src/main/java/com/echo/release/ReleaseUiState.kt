@@ -4,6 +4,10 @@ package com.echo.release
 data class ReleaseUiState(
     val connected: Boolean = false,
     val pairedPcName: String? = null,
+    val pcWifiConnected: Boolean = false,
+    val pcWifiLinkMbps: Int? = null,
+    val pcBatteryLevel: Int? = null,
+    val pcOnAcPower: Boolean = false,
     val pairingActive: Boolean = false,
     val pairingModeOpen: Boolean = false,
     val pairingScanCycle: Int = 0,

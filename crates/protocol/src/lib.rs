@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 /// Version of the wire protocol spoken by this build. Bump whenever the wire
 /// format changes in an incompatible way.
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 
 /// Upper bound on a frame's declared length. Frames declaring more than this
 /// are rejected *before* any payload is read or allocated.
@@ -99,6 +99,16 @@ pub struct DeviceTelemetry {
     pub find_phone_active: bool,
 }
 
+/// Live system information collected by the Windows desktop and displayed on
+/// the connected Android device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputerTelemetry {
+    pub wifi_connected: bool,
+    pub wifi_link_mbps: Option<u32>,
+    pub battery_level: Option<u8>,
+    pub on_ac_power: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuickActionType {
@@ -106,6 +116,7 @@ pub enum QuickActionType {
     CycleSoundProfile,
     ToggleMediaControls,
     FindMyPhone,
+    LockPc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,6 +380,10 @@ pub enum Packet {
     ShareFileRequest {
         path: String,
     },
+    RequestComputerTelemetry,
+    ComputerTelemetryUpdate {
+        telemetry: ComputerTelemetry,
+    },
 }
 
 /// Error raised while decoding a frame from raw bytes.
@@ -489,6 +504,8 @@ impl Packet {
     pub const TYPE_DEVICE_TELEMETRY_UPDATE: u8 = 0x30;
     pub const TYPE_DEVICE_ACTION_REQUEST: u8 = 0x31;
     pub const TYPE_DEVICE_ACTION_RESULT: u8 = 0x32;
+    pub const TYPE_REQUEST_COMPUTER_TELEMETRY: u8 = 0x34;
+    pub const TYPE_COMPUTER_TELEMETRY_UPDATE: u8 = 0x35;
 
     /// The stable [`u8`] discriminant this variant is serialized with.
     pub fn packet_type_id(&self) -> u8 {
@@ -544,6 +561,8 @@ impl Packet {
             Packet::DeviceTelemetryUpdate { .. } => Self::TYPE_DEVICE_TELEMETRY_UPDATE,
             Packet::DeviceActionRequest { .. } => Self::TYPE_DEVICE_ACTION_REQUEST,
             Packet::DeviceActionResult { .. } => Self::TYPE_DEVICE_ACTION_RESULT,
+            Packet::RequestComputerTelemetry => Self::TYPE_REQUEST_COMPUTER_TELEMETRY,
+            Packet::ComputerTelemetryUpdate { .. } => Self::TYPE_COMPUTER_TELEMETRY_UPDATE,
         }
     }
 
@@ -601,6 +620,8 @@ impl Packet {
                 | Self::TYPE_DEVICE_TELEMETRY_UPDATE
                 | Self::TYPE_DEVICE_ACTION_REQUEST
                 | Self::TYPE_DEVICE_ACTION_RESULT
+                | Self::TYPE_REQUEST_COMPUTER_TELEMETRY
+                | Self::TYPE_COMPUTER_TELEMETRY_UPDATE
         )
     }
 }

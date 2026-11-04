@@ -254,8 +254,20 @@ private fun ConnectionCard(state: ReleaseUiState, onAction: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Icon(Icons.Default.Wifi, null, tint = Primary, modifier = Modifier.size(19.dp)); Text("Local Wi-Fi", color = TextPrimary, fontSize = 12.sp)
-            Text("•", color = TextMuted); Text(if (state.connected) "Link active" else "Link unavailable", color = TextMuted, fontSize = 12.sp)
+            Icon(Icons.Default.Wifi, null, tint = if (state.pcWifiConnected) Primary else TextMuted, modifier = Modifier.size(19.dp))
+            Text(
+                state.pcWifiLinkMbps?.let { "Wi-Fi ${it} Mbps" }
+                    ?: if (state.pcWifiConnected) "Local Wi-Fi" else "Wi-Fi unavailable",
+                color = TextPrimary,
+                fontSize = 12.sp,
+            )
+            Text("•", color = TextMuted)
+            if (state.pcBatteryLevel != null) {
+                Icon(Icons.Default.BatteryStd, null, tint = TextMuted, modifier = Modifier.size(16.dp))
+                Text("${state.pcBatteryLevel}%", color = TextMuted, fontSize = 12.sp)
+                Text("•", color = TextMuted)
+            }
+            Text(if (state.pcOnAcPower) "AC Power" else if (state.connected) "Link active" else "Link unavailable", color = TextMuted, fontSize = 12.sp)
         }
     }
 }

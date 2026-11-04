@@ -140,6 +140,118 @@ fn directory_entries(path: &str) -> std::io::Result<Vec<protocol::DirEntry>> {
     Ok(entries)
 }
 
+/// Collect the small set of desktop facts shown by the Android connection
+/// card. The Windows APIs are used for power state; `netsh` is the built-in
+/// Windows Wi-Fi diagnostic command and avoids adding a native dependency just
+/// for link speed discovery.
+fn computer_telemetry() -> protocol::ComputerTelemetry {
+    let (wifi_connected, wifi_link_mbps) = wifi_telemetry();
+    let (battery_level, on_ac_power) = power_telemetry();
+    protocol::ComputerTelemetry {
+        wifi_connected,
+        wifi_link_mbps,
+        battery_level,
+        on_ac_power,
+    }
+}
+
+#[cfg(windows)]
+fn wifi_telemetry() -> (bool, Option<u32>) {
+    let output = std::process::Command::new("netsh")
+        .args(["wlan", "show", "interfaces"])
+        .output();
+    let Ok(output) = output else {
+        return (false, None);
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut connected = false;
+    let mut link_mbps: Option<u32> = None;
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        let Some((_, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if lower.contains("state") {
+            connected = value.eq_ignore_ascii_case("connected");
+        }
+        if lower.contains("receive rate") || lower.contains("transmit rate") {
+            if let Some(rate) = value
+                .split_whitespace()
+                .next()
+                .and_then(|value| value.parse::<u32>().ok())
+            {
+                link_mbps = Some(link_mbps.map_or(rate, |current| current.max(rate)));
+            }
+        }
+    }
+    (connected, link_mbps)
+}
+
+#[cfg(not(windows))]
+fn wifi_telemetry() -> (bool, Option<u32>) {
+    (false, None)
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WindowsSystemPowerStatus {
+    ac_line_status: u8,
+    battery_flag: u8,
+    battery_life_percent: u8,
+    reserved: u8,
+    battery_life_time: u32,
+    battery_full_life_time: u32,
+}
+
+#[cfg(windows)]
+extern "system" {
+    fn GetSystemPowerStatus(status: *mut WindowsSystemPowerStatus) -> i32;
+}
+
+#[cfg(windows)]
+fn power_telemetry() -> (Option<u8>, bool) {
+    let mut status = WindowsSystemPowerStatus {
+        ac_line_status: 0,
+        battery_flag: 0,
+        battery_life_percent: 255,
+        reserved: 0,
+        battery_life_time: 0,
+        battery_full_life_time: 0,
+    };
+    let success = unsafe { GetSystemPowerStatus(&mut status) } != 0;
+    if !success {
+        return (None, false);
+    }
+    let battery_level = (status.battery_life_percent != 255)
+        .then_some(status.battery_life_percent);
+    (battery_level, status.ac_line_status == 1)
+}
+
+#[cfg(not(windows))]
+fn power_telemetry() -> (Option<u8>, bool) {
+    (None, false)
+}
+
+#[cfg(windows)]
+fn lock_workstation() -> Result<String, String> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn LockWorkStation() -> i32;
+    }
+    let success = unsafe { LockWorkStation() } != 0;
+    if success {
+        Ok("PC lock requested".to_owned())
+    } else {
+        Err("Windows rejected the lock request".to_owned())
+    }
+}
+
+#[cfg(not(windows))]
+fn lock_workstation() -> Result<String, String> {
+    Err("remote PC lock is only available on Windows".to_owned())
+}
+
 fn incoming_transfer_paths(path: &str) -> std::io::Result<(PathBuf, PathBuf)> {
     let base = std::env::var_os("ECHO_RECEIVE_DIR")
         .map(PathBuf::from)
@@ -850,7 +962,9 @@ impl ConnectionManager {
                 | Ok(Ok(Event::SmsMessagesSyncRequested { .. }))
                 | Ok(Ok(Event::CallLogSyncRequested { .. }))
                 | Ok(Ok(Event::DeviceTelemetryRequested))
+                | Ok(Ok(Event::ComputerTelemetryRequested))
                 | Ok(Ok(Event::DeviceTelemetryReceived { .. }))
+                | Ok(Ok(Event::ComputerTelemetryReceived { .. }))
                 | Ok(Ok(Event::DeviceActionRequested { .. }))
                 | Ok(Ok(Event::DeviceActionResultReceived { .. }))
                 | Ok(Ok(Event::ClipboardUpdateReceived { .. }))
@@ -1094,6 +1208,26 @@ impl ConnectionManager {
                                 .to_string(),
                         });
                     }
+                    Event::ComputerTelemetryRequested => {
+                        let sender = sender.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let telemetry = computer_telemetry();
+                            let _ = sender.send(Packet::ComputerTelemetryUpdate { telemetry });
+                        });
+                    }
+                    Event::DeviceActionRequested {
+                        action: protocol::QuickActionType::LockPc,
+                    } => {
+                        let (success, message) = match lock_workstation() {
+                            Ok(message) => (true, message),
+                            Err(message) => (false, message),
+                        };
+                        let _ = conn.send(Packet::DeviceActionResult {
+                            action: protocol::QuickActionType::LockPc,
+                            success,
+                            message,
+                        });
+                    }
                     Event::DeviceTelemetryRequested | Event::DeviceActionRequested { .. } => {
                         let _ = conn.send(Packet::Error {
                             message: "device telemetry and quick actions are only available from the phone endpoint"
@@ -1272,6 +1406,7 @@ impl ConnectionManager {
                     | Event::CallLogEntriesReceived { .. }
                     | Event::CallLogEntryAdded { .. }
                     | Event::DeviceTelemetryReceived { .. }
+                    | Event::ComputerTelemetryReceived { .. }
                     | Event::DeviceActionResultReceived { .. }
                     | Event::ClipboardUpdateReceived { .. }
                     | Event::MediaStateChanged { .. }) => {

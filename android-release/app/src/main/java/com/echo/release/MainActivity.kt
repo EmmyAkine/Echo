@@ -168,7 +168,11 @@ class MainActivity : ComponentActivity() {
                     title = { Text("Lock ${state.pairedPcName ?: "your PC"}?") },
                     text = { Text("Windows will return to the lock screen while Echo keeps running in the background.") },
                     confirmButton = {
-                        TextButton(onClick = { showLockDialog = false; Toast.makeText(this, "Lock command queued", Toast.LENGTH_SHORT).show() }) { Text("Lock PC") }
+                        TextButton(onClick = {
+                            showLockDialog = false
+                            state = state.copy(statusMessage = "Locking PC…")
+                            EchoBridge.requestRemoteLock()
+                        }) { Text("Lock PC") }
                     },
                     dismissButton = { TextButton(onClick = { showLockDialog = false }) { Text("Cancel") } },
                 )
@@ -424,6 +428,9 @@ class MainActivity : ComponentActivity() {
 
     private fun applyStatus(line: String) {
         val normalized = line.lowercase()
+        fun statusValue(key: String): String? =
+            Regex("\\b$key=([^\\s]+)").find(line)?.groupValues?.get(1)
+
         val progress = Regex("TRANSFER_PROGRESS\\s+\\S+\\s+(\\d+)/(\\d+)").find(line)?.let { match ->
             val done = match.groupValues[1].toLongOrNull() ?: 0L
             val total = match.groupValues[2].toLongOrNull() ?: 0L
@@ -440,6 +447,14 @@ class MainActivity : ComponentActivity() {
             normalized.startsWith("transfer_failed") -> transferId?.take(8)?.let { "Transfer $it failed" } ?: "File transfer failed"
             else -> null
         }
+        val pcTelemetry = normalized.startsWith("computer_telemetry")
+        val pcWifiConnected = if (pcTelemetry) statusValue("wifi_connected")?.equals("true", ignoreCase = true) else null
+        val pcWifiLinkMbps = if (pcTelemetry) statusValue("wifi_link_mbps")?.toIntOrNull() else null
+        val pcBatteryLevel = if (pcTelemetry) statusValue("battery_level")?.toIntOrNull() else null
+        val pcOnAcPower = if (pcTelemetry) statusValue("on_ac_power")?.equals("true", ignoreCase = true) else null
+        val clearPcTelemetry = normalized.startsWith("disconnected") || stopRequested
+        val remoteAction = Regex("remote_action_result\\s+action=(\\S+)\\s+success=(true|false)\\s+message=(.*)$")
+            .find(line)
         val connected = when {
             stopRequested -> false
             normalized.contains("disconnected") -> false
@@ -484,11 +499,26 @@ class MainActivity : ComponentActivity() {
             pairingModeOpen = pairingModeOpen,
             pairingCode = pairingCode ?: state.pairingCode,
             pendingPeerFingerprint = peerFingerprint ?: state.pendingPeerFingerprint,
-            statusMessage = line.substringAfter(':', line).trim().take(48),
             selectedFileName = if (progress != null && state.selectedFileName == null) "File transfer" else state.selectedFileName,
             transferProgress = progress ?: if (normalized.startsWith("transfer_complete")) 100 else state.transferProgress,
             transferActive = if (progress != null) true else if (normalized.startsWith("transfer_complete") || normalized.startsWith("transfer_failed")) false else state.transferActive,
+            pcWifiConnected = if (clearPcTelemetry) false else pcWifiConnected ?: state.pcWifiConnected,
+            pcWifiLinkMbps = if (clearPcTelemetry || pcTelemetry) pcWifiLinkMbps else state.pcWifiLinkMbps,
+            pcBatteryLevel = if (clearPcTelemetry || pcTelemetry) pcBatteryLevel else state.pcBatteryLevel,
+            pcOnAcPower = if (clearPcTelemetry) false else pcOnAcPower ?: state.pcOnAcPower,
+            statusMessage = remoteAction?.groupValues?.get(3)?.take(48)
+                ?: line.substringAfter(':', line).trim().take(48),
         )
+        remoteAction?.let { match ->
+            if (match.groupValues[1] == "lock_pc") {
+                val success = match.groupValues[2].toBoolean()
+                Toast.makeText(
+                    this,
+                    if (success) "PC lock requested" else "Could not lock PC: ${match.groupValues[3]}",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
         transferHistoryEntry?.let(::appendTransferHistory)
         if (normalized.startsWith("ready") && pairingAfterRestart) {
             pairingAfterRestart = false

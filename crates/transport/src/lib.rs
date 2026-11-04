@@ -233,6 +233,10 @@ pub enum Event {
     DeviceTelemetryReceived {
         telemetry: protocol::DeviceTelemetry,
     },
+    ComputerTelemetryRequested,
+    ComputerTelemetryReceived {
+        telemetry: protocol::ComputerTelemetry,
+    },
     DeviceActionRequested {
         action: protocol::QuickActionType,
     },
@@ -668,6 +672,10 @@ fn translate(packet: Packet, peer_device_id: Option<Uuid>) -> Option<Event> {
         Packet::RequestDeviceTelemetry => Some(Event::DeviceTelemetryRequested),
         Packet::DeviceTelemetryUpdate { telemetry } => {
             Some(Event::DeviceTelemetryReceived { telemetry })
+        }
+        Packet::RequestComputerTelemetry => Some(Event::ComputerTelemetryRequested),
+        Packet::ComputerTelemetryUpdate { telemetry } => {
+            Some(Event::ComputerTelemetryReceived { telemetry })
         }
         Packet::DeviceActionRequest { action } => Some(Event::DeviceActionRequested { action }),
         Packet::DeviceActionResult {

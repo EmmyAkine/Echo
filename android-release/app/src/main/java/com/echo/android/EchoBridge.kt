@@ -37,6 +37,8 @@ object EchoBridge {
     )
     external fun dismissNotification(id: String)
     external fun pushDeviceTelemetry(telemetryJson: String)
+    external fun requestComputerTelemetry()
+    external fun requestRemoteLock()
     external fun pushClipboardText(text: String)
     external fun confirmPairing()
     external fun rejectPairing()

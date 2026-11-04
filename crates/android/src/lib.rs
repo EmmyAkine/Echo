@@ -437,6 +437,34 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_pushDeviceTelemetry<'loc
     }
 }
 
+/// Ask the connected desktop to send its current Wi-Fi and power telemetry.
+#[no_mangle]
+pub extern "system" fn Java_com_echo_android_EchoBridge_requestComputerTelemetry<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+) {
+    if let Some(sender) = device_event_tx().lock().unwrap().as_ref().cloned() {
+        let _ = sender.send(transport::phone::DeviceLiveEvent::RequestComputerTelemetry);
+    } else {
+        tracing::debug!("computer telemetry requested before the phone event channel was ready");
+    }
+}
+
+/// Ask the connected Windows desktop to lock its current workstation.
+#[no_mangle]
+pub extern "system" fn Java_com_echo_android_EchoBridge_requestRemoteLock<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+) {
+    if let Some(sender) = device_event_tx().lock().unwrap().as_ref().cloned() {
+        let _ = sender.send(transport::phone::DeviceLiveEvent::ActionRequest(
+            protocol::QuickActionType::LockPc,
+        ));
+    } else {
+        tracing::warn!("remote lock requested before the phone event channel was ready");
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_echo_android_EchoBridge_pushClipboardText<'local>(
     mut env: JNIEnv<'local>,
@@ -703,6 +731,9 @@ fn build_productivity_provider(
                     protocol::QuickActionType::CycleSoundProfile => "cycle_sound_profile",
                     protocol::QuickActionType::ToggleMediaControls => "toggle_media_controls",
                     protocol::QuickActionType::FindMyPhone => "find_my_phone",
+                    protocol::QuickActionType::LockPc => {
+                        return Err("lock_pc is only available on the desktop endpoint".to_owned())
+                    }
                 })
                 .map_err(jni_error_text)?;
             let message = env

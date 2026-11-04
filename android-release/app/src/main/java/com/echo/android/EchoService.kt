@@ -106,6 +106,7 @@ class EchoService : Service() {
             normalized.startsWith("connected") || normalized.contains("connected to") -> {
                 connected = true
                 connectedState = true
+                EchoBridge.requestComputerTelemetry()
                 updateNotification("Connected${pcName?.let { " to $it" } ?: ""}")
             }
             normalized.startsWith("peer_info") -> {
