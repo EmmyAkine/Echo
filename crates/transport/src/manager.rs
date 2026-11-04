@@ -316,6 +316,12 @@ async fn run_transfer_channel(conn: Connection, event_tx: broadcast::Sender<Even
             ) => {
                 let _ = event_tx.send(event);
             }
+            // Keep the transfer channel tolerant of older phone builds that
+            // may still emit the share trigger there. New phone builds route
+            // it through the control channel only.
+            Ok(Event::ShareFileRequested { path }) => {
+                let _ = event_tx.send(Event::ShareFileRequested { path });
+            }
             Ok(Event::ErrorReceived { message }) => {
                 let _ = event_tx.send(Event::ErrorReceived { message });
             }

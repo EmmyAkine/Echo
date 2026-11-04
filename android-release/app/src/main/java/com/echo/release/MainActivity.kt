@@ -481,6 +481,7 @@ class MainActivity : ComponentActivity() {
                 ?: error("Could not open selected file")
             if (!EchoService.isRunning()) startEcho()
             EchoBridge.requestSharePull(EchoShareLocation.remotePath(target))
+            EchoLog.onStatus("share pull requested: ${target.absolutePath}")
             state = state.copy(selectedFileName = target.name, transferProgress = 0, transferActive = true, statusMessage = "File queued for PC")
             Toast.makeText(this, "${target.name} queued for the connected PC", Toast.LENGTH_SHORT).show()
         } catch (error: Exception) {

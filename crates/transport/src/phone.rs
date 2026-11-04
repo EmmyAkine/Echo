@@ -459,7 +459,10 @@ pub async fn run_phone_with_providers(
                         pairing_mode.clone(),
                         thumbnail_provider.clone(),
                         productivity_provider.clone(),
-                        share_requests.clone(),
+                        // ShareFileRequest is a control-plane trigger. Keep
+                        // its queue on the control channel so the bulk
+                        // transfer reader cannot consume and drop it.
+                        None,
                     ));
                 }
             }

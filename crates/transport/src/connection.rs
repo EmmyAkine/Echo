@@ -305,6 +305,10 @@ pub(crate) async fn handle_phone_connection(
                                     paused: false,
                                 },
                             );
+                            report(
+                                status,
+                                &format!("TRANSFER_PROGRESS {transfer_id} 0/{size_bytes}"),
+                            );
                             if conn
                                 .send(Packet::FileOffer {
                                     transfer_id,
@@ -313,14 +317,20 @@ pub(crate) async fn handle_phone_connection(
                                 })
                                 .is_err()
                             {
+                                report(
+                                    status,
+                                    &format!("TRANSFER_FAILED {transfer_id}: transfer channel closed"),
+                                );
                                 outgoing.remove(&transfer_id);
                             }
                         }
                         Err(error) => {
+                            let reason = format!("pull failed for {path}: {error}");
                             let _ = conn.send(Packet::FileReject {
                                 transfer_id,
-                                reason: format!("pull failed for {path}: {error}"),
+                                reason: reason.clone(),
                             });
+                            report(status, &format!("TRANSFER_FAILED {transfer_id}: {reason}"));
                         }
                     }
                 }
@@ -329,7 +339,20 @@ pub(crate) async fn handle_phone_connection(
                         transfer.accepted = true;
                         if let Err(reason) = pump_outgoing(&conn, transfer) {
                             let _ = conn.send(Packet::FileCancel { transfer_id, reason: reason.to_string() });
+                            report(status, &format!("TRANSFER_FAILED {transfer_id}: {reason}"));
                             outgoing.remove(&transfer_id);
+                        } else {
+                            let bytes_done = (transfer.acked_sequence as u64)
+                                .saturating_mul(MAX_CHUNK_SIZE as u64)
+                                .min(transfer.bytes_total);
+                            report(
+                                status,
+                                &format!("TRANSFER_PROGRESS {transfer_id} {bytes_done}/{}", transfer.bytes_total),
+                            );
+                            if transfer.complete_sent {
+                                report(status, &format!("TRANSFER_COMPLETE {transfer_id}"));
+                                outgoing.remove(&transfer_id);
+                            }
                         }
                     }
                 }
@@ -338,10 +361,26 @@ pub(crate) async fn handle_phone_connection(
                         transfer.acked_sequence = transfer.acked_sequence.max(sequence + 1);
                         if let Err(reason) = pump_outgoing(&conn, transfer) {
                             let _ = conn.send(Packet::FileCancel { transfer_id, reason: reason.to_string() });
+                            report(status, &format!("TRANSFER_FAILED {transfer_id}: {reason}"));
                             outgoing.remove(&transfer_id);
-                        } else if transfer.complete_sent {
-                            outgoing.remove(&transfer_id);
+                        } else {
+                            let bytes_done = (transfer.acked_sequence as u64)
+                                .saturating_mul(MAX_CHUNK_SIZE as u64)
+                                .min(transfer.bytes_total);
+                            report(
+                                status,
+                                &format!("TRANSFER_PROGRESS {transfer_id} {bytes_done}/{}", transfer.bytes_total),
+                            );
+                            if transfer.complete_sent {
+                                report(status, &format!("TRANSFER_COMPLETE {transfer_id}"));
+                                outgoing.remove(&transfer_id);
+                            }
                         }
+                    }
+                }
+                Ok(Event::FileRejectReceived { transfer_id, reason }) => {
+                    if outgoing.remove(&transfer_id).is_some() {
+                        report(status, &format!("TRANSFER_FAILED {transfer_id}: {reason}"));
                     }
                 }
                 Ok(Event::FilePauseReceived { transfer_id }) => {
@@ -850,7 +889,6 @@ pub(crate) async fn handle_phone_connection(
                 | Ok(Event::UntrustedPeerRejected { .. })
                 | Ok(Event::PairingModeOpened { .. })
                 | Ok(Event::PairingModeClosed)
-                | Ok(Event::FileRejectReceived { .. })
                 | Ok(Event::DirectoryListingReceived { .. })
                 | Ok(Event::ThumbnailDataReceived { .. })
                 | Ok(Event::TransferProgress { .. })
