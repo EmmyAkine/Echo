@@ -18,7 +18,6 @@ object EchoBridge {
 
     external fun startEchoService(storagePath: String, listener: EchoStatusListener, context: Context)
     external fun stopEchoService()
-    external fun disconnectPeer()
     external fun requestSharePull(remotePath: String)
     external fun listTrustedDevices(storagePath: String): String
     external fun forgetTrustedDevice(storagePath: String, fingerprint: String)

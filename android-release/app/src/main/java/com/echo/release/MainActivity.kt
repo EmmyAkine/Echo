@@ -41,6 +41,7 @@ class MainActivity : ComponentActivity() {
     private var statusListener: ((String) -> Unit)? = null
     private var pairingAfterRestart = false
     private var notificationSettingsOpened = false
+    private var stopRequested = false
 
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         refreshPermissionState()
@@ -103,7 +104,7 @@ class MainActivity : ComponentActivity() {
                 onBatterySettings = ::openBatterySettings,
                 onClipboardSyncChanged = ::setClipboardSyncEnabled,
                 onSmsChanged = ::setSmsEnabled,
-                onStartService = ::startEcho,
+                onStartService = { startEcho(redirectToPairing = state.trustedPcs.isEmpty()) },
                 onStopEcho = ::stopEcho,
                 onAutoStartChanged = ::setAutoStartEnabled,
                 onDarkModeChanged = ::setDarkModeEnabled,
@@ -180,8 +181,8 @@ class MainActivity : ComponentActivity() {
         notificationSettingsOpened = false
         refreshPermissionState()
         applySmsRuntimeState()
-        val running = EchoService.isRunning()
-        state = state.copy(serviceRunning = running, connected = EchoService.isConnected())
+        val running = EchoService.isRunning() && !stopRequested
+        state = state.copy(serviceRunning = running, connected = running && EchoService.isConnected())
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -257,12 +258,16 @@ class MainActivity : ComponentActivity() {
         }.onFailure { openAppSettings() }
     }
 
-    private fun startEcho() {
+    private fun startEcho(redirectToPairing: Boolean = false) {
+        stopRequested = false
         if (EchoService.isRunning()) return
         runCatching {
             ContextCompat.startForegroundService(this, Intent(this, EchoService::class.java))
         }.onSuccess {
             state = state.copy(serviceRunning = true, autoStartEnabled = true, statusMessage = "Starting Echo…")
+            if (redirectToPairing && !EchoService.isConnected()) {
+                screen = ReleaseScreen.PAIRING
+            }
         }.onFailure { error ->
             state = state.copy(serviceRunning = false, statusMessage = "Could not start Echo: ${error.message ?: "startup failed"}".take(48))
             Toast.makeText(this, "Could not start Echo", Toast.LENGTH_LONG).show()
@@ -270,7 +275,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun stopEcho() {
+        if (stopRequested) return
         if (!EchoService.isRunning() && !state.serviceRunning) return
+        stopRequested = true
         getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE).edit()
             .putBoolean(EchoService.PREF_ECHO_ENABLED, false)
             .apply()
@@ -385,6 +392,7 @@ class MainActivity : ComponentActivity() {
             else -> null
         }
         val connected = when {
+            stopRequested -> false
             normalized.contains("disconnected") -> false
             normalized.startsWith("connected") -> true
             else -> state.connected
@@ -422,7 +430,7 @@ class MainActivity : ComponentActivity() {
         }
         state = state.copy(
             connected = connected,
-            serviceRunning = EchoService.isRunning() || state.serviceRunning,
+            serviceRunning = EchoService.isRunning() && !stopRequested,
             pairingActive = pairingActive,
             pairingModeOpen = pairingModeOpen,
             pairingCode = pairingCode ?: state.pairingCode,

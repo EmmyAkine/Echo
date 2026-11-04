@@ -3,36 +3,22 @@ package com.echo.android
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import androidx.core.content.ContextCompat
-import com.echo.release.MainActivity
 
 class EchoNotificationActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
-            ACTION_DISCONNECT -> {
-                EchoBridge.disconnectPeer()
-                EchoService.markPeerDisconnected()
+            ACTION_STOP_ECHO -> {
+                context.getSharedPreferences(EchoService.PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(EchoService.PREF_ECHO_ENABLED, false)
+                    .apply()
+                EchoBridge.stopEchoService()
+                context.stopService(Intent(context, EchoService::class.java))
             }
-            ACTION_CONNECT -> {
-                if (!EchoService.isRunning()) {
-                    ContextCompat.startForegroundService(context, Intent(context, EchoService::class.java))
-                }
-                open(context, "PAIRING")
-            }
-            ACTION_MANAGE -> open(context, "SETTINGS")
         }
     }
 
-    private fun open(context: Context, destination: String) {
-        context.startActivity(Intent(context, MainActivity::class.java).apply {
-            putExtra("echo_destination", destination)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        })
-    }
-
     companion object {
-        const val ACTION_CONNECT = "com.echo.release.action.CONNECT"
-        const val ACTION_DISCONNECT = "com.echo.release.action.DISCONNECT"
-        const val ACTION_MANAGE = "com.echo.release.action.MANAGE"
+        const val ACTION_STOP_ECHO = "com.echo.release.action.STOP_ECHO"
     }
 }

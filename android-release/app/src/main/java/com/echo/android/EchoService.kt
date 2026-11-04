@@ -26,6 +26,8 @@ class EchoService : Service() {
     private var connected = false
     private var pcName: String? = null
     private var pendingPeerFingerprint: String? = null
+    private val lifecycleLock = Any()
+    private val stopping = AtomicBoolean(false)
     private val statusListener: (String) -> Unit = { line -> handleStatus(line) }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -46,6 +48,7 @@ class EchoService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        stopping.set(false)
         editPrefs { putBoolean(PREF_ECHO_ENABLED, true) }
         EchoBridge.setSmsEnabled(
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(PREF_SMS_ENABLED, true) && hasSmsPermissions(),
@@ -57,19 +60,33 @@ class EchoService : Service() {
             startForeground(NOTIFICATION_ID, notification("Echo is running"))
         }
         Thread {
-            EchoBridge.startEchoService(filesDir.absolutePath, EchoLog, this)
-            DeviceIntegration.start(this)
+            // Serialize startup with onDestroy. Without this guard, a fast
+            // Start -> Stop can destroy the service before this worker enters
+            // JNI; the worker would then start the Rust role after the service
+            // had already stopped, making the UI appear to come back to life.
+            synchronized(lifecycleLock) {
+                if (stopping.get()) return@synchronized
+                EchoBridge.startEchoService(filesDir.absolutePath, EchoLog, this)
+                if (!stopping.get()) {
+                    DeviceIntegration.start(this)
+                } else {
+                    EchoBridge.stopEchoService()
+                }
+            }
         }.start()
         return START_STICKY
     }
 
     override fun onDestroy() {
+        synchronized(lifecycleLock) {
+            stopping.set(true)
+            EchoBridge.stopEchoService()
+            DeviceIntegration.stop(this)
+        }
         EchoLog.removeListener(statusListener)
         if (activeInstance === this) activeInstance = null
         running.set(false)
         connectedState = false
-        EchoBridge.stopEchoService()
-        DeviceIntegration.stop(this)
         super.onDestroy()
     }
 
@@ -125,15 +142,20 @@ class EchoService : Service() {
         updateNotification(if (connected) "Connected${pcName?.let { " to $it" } ?: ""}" else "Disconnected")
     }
 
-    private fun notification(text: String): Notification = NotificationCompat.Builder(this, CHANNEL)
-        .setContentTitle(getString(com.echo.release.R.string.app_name))
-        .setContentText(text)
-        .setSmallIcon(com.echo.release.R.drawable.ic_echo_notification)
-        .setOngoing(true)
-        .setContentIntent(mainIntent("HOME"))
-        .addAction(NotificationCompat.Action(0, if (connected) "Disconnect" else "Connect", actionIntent(if (connected) EchoNotificationActionReceiver.ACTION_DISCONNECT else EchoNotificationActionReceiver.ACTION_CONNECT)))
-        .addAction(NotificationCompat.Action(0, "Manage", mainIntent("SETTINGS")))
-        .build()
+    private fun notification(text: String): Notification {
+        val builder = NotificationCompat.Builder(this, CHANNEL)
+            .setContentTitle(getString(com.echo.release.R.string.app_name))
+            .setContentText(text)
+            .setSmallIcon(com.echo.release.R.drawable.ic_echo_notification)
+            .setOngoing(true)
+            .setContentIntent(mainIntent("HOME"))
+        if (connected) {
+            builder.addAction(NotificationCompat.Action(0, "Stop Echo", actionIntent(EchoNotificationActionReceiver.ACTION_STOP_ECHO)))
+        }
+        return builder
+            .addAction(NotificationCompat.Action(0, "Manage", mainIntent("SETTINGS")))
+            .build()
+    }
 
     private fun mainIntent(destination: String): PendingIntent = PendingIntent.getActivity(
         this, destination.hashCode(), Intent(this, MainActivity::class.java).putExtra("echo_destination", destination),

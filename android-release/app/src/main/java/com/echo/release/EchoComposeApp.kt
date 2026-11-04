@@ -150,8 +150,8 @@ private fun BottomNav(selected: ReleaseScreen, onNavigate: (ReleaseScreen) -> Un
 @Composable
 private fun Home(state: ReleaseUiState, onSelectFile: () -> Unit, onLock: () -> Unit, onUnavailableAction: () -> Unit, onNavigate: (ReleaseScreen) -> Unit, onStartService: () -> Unit, onStopEcho: () -> Unit) {
     var showConnectionInfo by remember { mutableStateOf(false) }
-    AppHeader(state.pairedPcName, onInfo = { showConnectionInfo = true }, onManage = { onNavigate(ReleaseScreen.SETTINGS) })
-    ConnectionCard(state, onAction = { when { !state.serviceRunning -> onStartService(); state.connected -> onStopEcho(); else -> onNavigate(ReleaseScreen.PAIRING) } })
+    AppHeader(state.pairedPcName, statusColor = if (state.connected) Primary else TextMuted, onInfo = { showConnectionInfo = true }, onManage = { onNavigate(ReleaseScreen.SETTINGS) })
+    ConnectionCard(state, onAction = { if (!state.serviceRunning) onStartService() else onStopEcho() })
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         ActionTile(Modifier.weight(1f), Icons.Default.Lock, "Lock PC", "Secure workstation", true, onClick = { if (state.connected) onLock() else onUnavailableAction() })
         ActionTile(Modifier.weight(1f), Icons.Default.UploadFile, "Send File", "Transfer to PC", false, onClick = { if (state.connected) onSelectFile() else onUnavailableAction() })
@@ -195,9 +195,9 @@ private fun ConnectionCard(state: ReleaseUiState, onAction: () -> Unit) {
             IconBox(Icons.Default.LaptopMac, filled = false)
             Column(Modifier.weight(1f).padding(start = 14.dp)) {
                 OneShotOverflowText(state.pairedPcName ?: if (state.connected) "Connected PC" else "No PC connected", Modifier.fillMaxWidth(), TextPrimary, MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 6.dp)) { Dot(Primary); Text(if (state.connected) "Connected" else "Disconnected", color = if (state.connected) Primary else TextMuted, fontSize = 13.sp, modifier = Modifier.padding(start = 7.dp)) }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 6.dp)) { Dot(if (state.connected) Primary else TextMuted); Text(if (state.connected) "Connected" else "Disconnected", color = if (state.connected) Primary else TextMuted, fontSize = 13.sp, modifier = Modifier.padding(start = 7.dp)) }
             }
-            OutlinedButton(onClick = onAction, contentPadding = PaddingValues(horizontal = 12.dp), modifier = Modifier.height(38.dp)) { Icon(if (!state.serviceRunning) Icons.Default.PlayArrow else if (state.connected) Icons.Default.LinkOff else Icons.Default.Link, null, Modifier.size(17.dp)); Spacer(Modifier.width(5.dp)); Text(if (!state.serviceRunning) "Start Echo" else if (state.connected) "Disconnect" else "Connect", fontSize = 12.sp) }
+            OutlinedButton(onClick = onAction, contentPadding = PaddingValues(horizontal = 12.dp), modifier = Modifier.height(38.dp)) { Icon(if (!state.serviceRunning) Icons.Default.PlayArrow else Icons.Default.Stop, null, Modifier.size(17.dp)); Spacer(Modifier.width(5.dp)); Text(if (!state.serviceRunning) "Start Echo" else "Stop Echo", fontSize = 12.sp) }
         }
         Row(
             Modifier.fillMaxWidth().background(SurfaceHigh.copy(alpha = .7f), RoundedCornerShape(22.dp)).padding(horizontal = 14.dp, vertical = 10.dp),
@@ -231,20 +231,20 @@ private fun OneShotOverflowText(text: String, modifier: Modifier = Modifier, col
 }
 
 @Composable
-private fun AppHeader(subtitle: String?, onInfo: () -> Unit = {}, onManage: () -> Unit = {}) {
+private fun AppHeader(subtitle: String?, statusColor: Color = Primary, onInfo: () -> Unit = {}, onManage: () -> Unit = {}) {
     Row(Modifier.fillMaxWidth().padding(bottom = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         Column {
             Text("Echo", color = TextPrimary, fontSize = 21.sp, fontWeight = FontWeight.SemiBold)
-            if (subtitle != null) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) { Dot(Primary); Text(subtitle, color = TextMuted, fontSize = 11.sp, modifier = Modifier.padding(start = 6.dp)) }
+            if (subtitle != null) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) { Dot(statusColor); Text(subtitle, color = TextMuted, fontSize = 11.sp, modifier = Modifier.padding(start = 6.dp)) }
         }
         Row { IconButton(onClick = onInfo) { Icon(Icons.Default.Info, "Connection details", tint = TextMuted) }; IconButton(onClick = onManage) { Icon(Icons.Default.Tune, "Open settings", tint = TextMuted) } }
     }
 }
 
 @Composable
-private fun PageHeader(title: String, subtitle: String, action: (@Composable () -> Unit)? = null) {
+private fun PageHeader(title: String, subtitle: String, statusColor: Color = Primary, action: (@Composable () -> Unit)? = null) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-        Column { Text(title, fontSize = 22.sp, fontWeight = FontWeight.SemiBold); Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) { Dot(Primary); Text(subtitle, color = TextMuted, fontSize = 11.sp, modifier = Modifier.padding(start = 6.dp)) } }
+        Column { Text(title, fontSize = 22.sp, fontWeight = FontWeight.SemiBold); Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) { Dot(statusColor); Text(subtitle, color = TextMuted, fontSize = 11.sp, modifier = Modifier.padding(start = 6.dp)) } }
         action?.invoke()
     }
 }
@@ -287,7 +287,7 @@ private fun ActivityRow(title: String) { Row(Modifier.fillMaxWidth().padding(ver
 @Composable
 private fun Transfers(state: ReleaseUiState, onSelectFile: () -> Unit, onUnavailableAction: () -> Unit, onClearTransferHistory: () -> Unit) {
     var selectedTab by remember { mutableStateOf("All") }
-    PageHeader("Transfers", "${state.pairedPcName ?: "No PC paired"}  •  ${if (state.connected) "Connected" else "Disconnected"}") { Button(onClick = { if (state.connected) onSelectFile() else onUnavailableAction() }, contentPadding = PaddingValues(horizontal = 14.dp), modifier = Modifier.height(34.dp)) { Icon(Icons.Default.Add, null, Modifier.size(15.dp)); Spacer(Modifier.width(4.dp)); Text("Send", fontSize = 12.sp) } }
+    PageHeader("Transfers", "${state.pairedPcName ?: "No PC paired"}  •  ${if (state.connected) "Connected" else "Disconnected"}", statusColor = if (state.connected) Primary else TextMuted) { Button(onClick = { if (state.connected) onSelectFile() else onUnavailableAction() }, contentPadding = PaddingValues(horizontal = 14.dp), modifier = Modifier.height(34.dp)) { Icon(Icons.Default.Add, null, Modifier.size(15.dp)); Spacer(Modifier.width(4.dp)); Text("Send", fontSize = 12.sp) } }
     Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         listOf("All", "Active", "History").forEach { tab ->
             Text(tab, color = if (selectedTab == tab) TextPrimary else TextMuted, modifier = Modifier.clickable { selectedTab = tab }.background(if (selectedTab == tab) Surface else Color.Transparent, RoundedCornerShape(6.dp)).padding(horizontal = 12.dp, vertical = 7.dp), fontSize = 13.sp)
@@ -309,7 +309,7 @@ private fun Transfers(state: ReleaseUiState, onSelectFile: () -> Unit, onUnavail
 @Composable
 private fun Pairing(state: ReleaseUiState, onStartPairing: () -> Unit, onAcceptPairing: () -> Unit, onConfirmPairing: () -> Unit, onRejectPairing: () -> Unit, onForgetTrustedPc: (TrustedPc) -> Unit) {
     var helpOpen by remember { mutableStateOf(false) }
-    PageHeader("Manage Trusted PCs", "Trusted devices and new connections") {
+    PageHeader("Manage Trusted PCs", state.pairedPcName ?: "No PC paired", statusColor = if (state.connected) Primary else TextMuted) {
         IconButton(onClick = { helpOpen = true }) { Icon(Icons.AutoMirrored.Filled.HelpOutline, contentDescription = "Pairing help", tint = TextMuted) }
     }
     when {
@@ -412,7 +412,7 @@ private fun TrustedDevice(pc: TrustedPc, active: Boolean, onForget: (TrustedPc) 
 
 @Composable
 private fun Permissions(state: ReleaseUiState, onPermissions: () -> Unit, onRequestNotifications: () -> Unit, onNotificationAccessSettings: () -> Unit, onFileAccess: () -> Unit, onBatterySettings: () -> Unit, onClipboardSyncChanged: (Boolean) -> Unit, onSmsChanged: (Boolean) -> Unit) {
-    PageHeader("Permissions", "Access Echo needs")
+    PageHeader("Permissions", state.pairedPcName ?: "No PC paired", statusColor = if (state.connected) Primary else TextMuted)
     Text("Echo only asks for what it needs to transfer files and keep connections alive.", color = TextMuted, fontSize = 13.sp, lineHeight = 19.sp)
     val activeCount = listOf(state.batteryOptimizationIgnored, state.fileAccessGranted, state.notificationsGranted, state.notificationSyncEnabled, state.clipboardSyncEnabled, state.smsEnabled && state.smsPermissionsGranted).count { it }
     SurfaceCard { Row(Modifier.padding(horizontal = 16.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically) { Dot(if (activeCount == 6) Primary else TextMuted); Text("$activeCount of 6 active", fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 10.dp)); Spacer(Modifier.weight(1f)); LinearProgressIndicator(progress = { activeCount / 6f }, modifier = Modifier.width(96.dp).height(6.dp), color = Primary, trackColor = SurfaceHigh) } }
@@ -439,7 +439,7 @@ private fun PermissionItem(icon: ImageVector, title: String, subtitle: String, g
 
 @Composable
 private fun Settings(state: ReleaseUiState, onAutoStartChanged: (Boolean) -> Unit, onDarkModeChanged: (Boolean) -> Unit, onManageTrustedPcs: () -> Unit, onPrivacyPolicy: () -> Unit) {
-    PageHeader("Settings", state.pairedPcName ?: "No PC paired")
+    PageHeader("Settings", state.pairedPcName ?: "No PC paired", statusColor = if (state.connected) Primary else TextMuted)
     SurfaceCard { Column(Modifier.padding(16.dp)) { Row(verticalAlignment = Alignment.CenterVertically) { IconBox(Icons.Default.Bolt, false); Column(Modifier.weight(1f).padding(start = 12.dp)) { Row(verticalAlignment = Alignment.CenterVertically) { Text("Background Service", fontSize = 15.sp, fontWeight = FontWeight.SemiBold); Spacer(Modifier.width(8.dp)); StatusPill(if (state.serviceRunning) "RUNNING" else "STOPPED") }; Text("Keep Echo available after leaving the app", color = TextMuted, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp)) }; Switch(checked = state.autoStartEnabled, onCheckedChange = onAutoStartChanged) }; HorizontalDivider(Modifier.padding(vertical = 14.dp), color = Outline); Text(if (state.serviceRunning) "Runtime active — use Home to stop Echo" else "Runtime stopped — use Home to start Echo", color = TextMuted, fontSize = 11.sp) } }
     SettingsGroup("UI") { SettingToggle(Icons.Default.DarkMode, state.darkMode, onDarkModeChanged) }
     SettingsGroup("BEHAVIOR") { SettingRow(Icons.Default.Devices, "Manage Trusted PCs", if (state.trustedPcs.isEmpty()) "None" else "${state.trustedPcs.size} linked", onManageTrustedPcs) }
