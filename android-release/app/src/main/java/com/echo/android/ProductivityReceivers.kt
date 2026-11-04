@@ -29,7 +29,6 @@ class EchoNotificationListenerService : NotificationListenerService() {
         @JvmStatic
         fun handleRemoteAction(id: String, actionType: String, payload: String?): Boolean {
             val service = activeInstance ?: return false
-            if (!service.notificationSyncEnabled()) return false
             return runCatching {
                 when (actionType) {
                     "DISMISS" -> service.cancelNotification(id)
@@ -65,9 +64,7 @@ class EchoNotificationListenerService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         activeInstance = this
-        if (notificationSyncEnabled()) {
-            activeNotifications?.forEach(::onNotificationPosted)
-        }
+        activeNotifications?.forEach(::onNotificationPosted)
     }
 
     override fun onListenerDisconnected() {
@@ -81,7 +78,7 @@ class EchoNotificationListenerService : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        if (sbn == null || sbn.packageName == packageName || !notificationSyncEnabled()) return
+        if (sbn == null || sbn.packageName == packageName) return
         val notification = sbn.notification ?: return
         if (notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
 
@@ -170,14 +167,9 @@ class EchoNotificationListenerService : NotificationListenerService() {
     private data class AppMetadata(val appName: String, val iconBase64: String)
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
-        if (sbn?.packageName == packageName || !notificationSyncEnabled()) return
+        if (sbn?.packageName == packageName) return
         sbn?.key?.let(EchoBridge::dismissNotification)
     }
-
-    private fun notificationSyncEnabled(): Boolean = getSharedPreferences(
-        EchoService.PREFS_NAME,
-        MODE_PRIVATE,
-    ).getBoolean(EchoService.PREF_NOTIFICATION_SYNC_ENABLED, false)
 }
 
 class SmsReceiver : BroadcastReceiver() {

@@ -198,11 +198,11 @@ class EchoService : Service() {
         const val PREF_CLIPBOARD_SYNC_ENABLED = "clipboard_sync_enabled"
         const val PREF_DARK_MODE = "dark_mode"
         const val PREF_TRANSFER_HISTORY = "transfer_history"
-        const val PREF_NOTIFICATION_SYNC_ENABLED = "notification_sync_enabled"
         private const val CHANNEL = "echo_service"
         private const val EVENT_CHANNEL = "echo_events"
         private const val NOTIFICATION_ID = 1001
         private const val EVENT_NOTIFICATION_ID = 1002
+        const val ACTION_ECHO_STOPPED = "com.echo.release.action.ECHO_STOPPED"
         private const val HEALTH_CHECK_JOB_ID = 2001
         private const val HEALTH_CHECK_INTERVAL_MS = 15 * 60 * 1000L
         private val running = AtomicBoolean(false)
@@ -216,6 +216,19 @@ class EchoService : Service() {
                 service.connected = false
                 service.updateNotification("Disconnected")
             }
+        }
+
+        fun stopFromNotification(context: Context) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_ECHO_ENABLED, false)
+                .apply()
+            EchoBridge.stopEchoService()
+            markPeerDisconnected()
+            context.stopService(Intent(context, EchoService::class.java))
+            context.sendBroadcast(
+                Intent(ACTION_ECHO_STOPPED).setPackage(context.packageName),
+            )
         }
 
         fun restartIfEnabled(context: Context) {

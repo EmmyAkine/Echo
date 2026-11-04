@@ -1,8 +1,10 @@
 package com.echo.release
 
 import android.Manifest
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -40,8 +42,25 @@ class MainActivity : ComponentActivity() {
     private var showPrivacyPolicy by mutableStateOf(false)
     private var statusListener: ((String) -> Unit)? = null
     private var pairingAfterRestart = false
-    private var notificationSettingsOpened = false
     private var stopRequested = false
+    private var echoStoppedReceiverRegistered = false
+
+    private val echoStoppedReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context, intent: Intent) {
+            if (intent.action != EchoService.ACTION_ECHO_STOPPED) return
+            stopRequested = true
+            state = state.copy(
+                autoStartEnabled = false,
+                serviceRunning = false,
+                connected = false,
+                pairingActive = false,
+                pairingConfirmationOpen = false,
+                pairingModeOpen = false,
+                pairingCode = null,
+                statusMessage = "Echo stopped",
+            )
+        }
+    }
 
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         refreshPermissionState()
@@ -173,16 +192,30 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (notificationSettingsOpened && hasNotificationAccess()) {
-            getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE).edit()
-                .putBoolean(EchoService.PREF_NOTIFICATION_SYNC_ENABLED, true)
-                .apply()
-        }
-        notificationSettingsOpened = false
         refreshPermissionState()
         applySmsRuntimeState()
         val running = EchoService.isRunning() && !stopRequested
         state = state.copy(serviceRunning = running, connected = running && EchoService.isConnected())
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val filter = IntentFilter(EchoService.ACTION_ECHO_STOPPED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(echoStoppedReceiver, filter, RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(echoStoppedReceiver, filter)
+        }
+        echoStoppedReceiverRegistered = true
+    }
+
+    override fun onStop() {
+        if (echoStoppedReceiverRegistered) {
+            unregisterReceiver(echoStoppedReceiver)
+            echoStoppedReceiverRegistered = false
+        }
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -203,8 +236,10 @@ class MainActivity : ComponentActivity() {
         val notificationsGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         val notificationAccessGranted = hasNotificationAccess()
-        val notificationSyncEnabled = notificationAccessGranted && getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE)
-            .getBoolean(EchoService.PREF_NOTIFICATION_SYNC_ENABLED, false)
+        // Notification Access is the source of truth. The old release added a
+        // second preference gate which defaulted to false, so already-granted
+        // listeners silently stopped forwarding notifications.
+        val notificationSyncEnabled = notificationAccessGranted
         val smsPermissionsGranted = checkSelfPermission(Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED &&
             checkSelfPermission(Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED &&
             checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED &&
@@ -229,7 +264,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openNotificationAccessSettings() {
-        notificationSettingsOpened = true
         startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
     }
 

@@ -1,8 +1,15 @@
 package com.echo.release
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,7 +47,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.input.pointer.pointerInput
 import kotlinx.coroutines.delay
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -48,6 +57,7 @@ private data class EchoPalette(
     val primary: Color,
     val background: Color,
     val surface: Color,
+    val connectionCardEnd: Color,
     val surfaceHigh: Color,
     val outline: Color,
     val textPrimary: Color,
@@ -55,12 +65,13 @@ private data class EchoPalette(
     val error: Color,
 )
 
-private val DarkPalette = EchoPalette(Color(0xFF4EDEA3), Color(0xFF0D0F12), Color(0xFF15181D), Color(0xFF1A1D23), Color(0xFF232832), Color(0xFFE2E2E6), Color(0xFF8E96A3), Color(0xFFF87171))
-private val LightPalette = EchoPalette(Color(0xFF079B70), Color(0xFFF5F7F9), Color(0xFFFFFFFF), Color(0xFFEEF2F5), Color(0xFFD6DDE5), Color(0xFF17202A), Color(0xFF637181), Color(0xFFC62828))
+private val DarkPalette = EchoPalette(Color(0xFF4EDEA3), Color(0xFF0D0F12), Color(0xFF15181D), Color(0xFF162322), Color(0xFF1A1D23), Color(0xFF232832), Color(0xFFE2E2E6), Color(0xFF8E96A3), Color(0xFFF87171))
+private val LightPalette = EchoPalette(Color(0xFF079B70), Color(0xFFF5F7F9), Color(0xFFFFFFFF), Color(0xFFEEF2F5), Color(0xFFEEF2F5), Color(0xFFD6DDE5), Color(0xFF17202A), Color(0xFF637181), Color(0xFFC62828))
 private val LocalEchoPalette = staticCompositionLocalOf { DarkPalette }
 private val Primary: Color @Composable get() = LocalEchoPalette.current.primary
 private val Background: Color @Composable get() = LocalEchoPalette.current.background
 private val Surface: Color @Composable get() = LocalEchoPalette.current.surface
+private val ConnectionCardEnd: Color @Composable get() = LocalEchoPalette.current.connectionCardEnd
 private val SurfaceHigh: Color @Composable get() = LocalEchoPalette.current.surfaceHigh
 private val Outline: Color @Composable get() = LocalEchoPalette.current.outline
 private val TextPrimary: Color @Composable get() = LocalEchoPalette.current.textPrimary
@@ -101,13 +112,35 @@ fun EchoComposeApp(
                 containerColor = Background,
                 bottomBar = { BottomNav(screen, onNavigate) },
             ) { padding ->
-                ScreenPage(Modifier.padding(padding)) {
-                    when (screen) {
-                        ReleaseScreen.HOME -> Home(state, onSelectFile, onLock, onUnavailableAction, onNavigate, onStartService, onStopEcho)
-                        ReleaseScreen.TRANSFERS -> Transfers(state, onSelectFile, onUnavailableAction, onClearTransferHistory)
-                        ReleaseScreen.PAIRING -> Pairing(state, onStartPairing, onAcceptPairing, onConfirmPairing, onRejectPairing, onForgetTrustedPc)
-                        ReleaseScreen.PERMISSIONS -> Permissions(state, onPermissions, onRequestNotifications, onNotificationAccessSettings, onFileAccess, onBatterySettings, onClipboardSyncChanged, onSmsChanged)
-                        ReleaseScreen.SETTINGS -> Settings(state, onAutoStartChanged, onDarkModeChanged, onManageTrustedPcs = { onNavigate(ReleaseScreen.PAIRING) }, onPrivacyPolicy)
+                ScreenPage(
+                    modifier = Modifier.padding(padding),
+                    onSwipe = { direction ->
+                        val currentIndex = ReleaseScreen.entries.indexOf(screen)
+                        val targetIndex = (currentIndex + direction).coerceIn(0, ReleaseScreen.entries.lastIndex)
+                        if (targetIndex != currentIndex) onNavigate(ReleaseScreen.entries[targetIndex])
+                    },
+                ) {
+                    AnimatedContent(
+                        targetState = screen,
+                        transitionSpec = {
+                            val direction = if (ReleaseScreen.entries.indexOf(targetState) >= ReleaseScreen.entries.indexOf(initialState)) 1 else -1
+                            (slideInHorizontally { width -> width * direction } + fadeIn()) togetherWith
+                                (slideOutHorizontally { width -> -width * direction } + fadeOut())
+                        },
+                        label = "tab transition",
+                    ) { destination ->
+                        Column(
+                            Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(20.dp),
+                        ) {
+                            when (destination) {
+                                ReleaseScreen.HOME -> Home(state, onSelectFile, onLock, onUnavailableAction, onNavigate, onStartService, onStopEcho)
+                                ReleaseScreen.TRANSFERS -> Transfers(state, onSelectFile, onUnavailableAction, onClearTransferHistory)
+                                ReleaseScreen.PAIRING -> Pairing(state, onStartPairing, onAcceptPairing, onConfirmPairing, onRejectPairing, onForgetTrustedPc)
+                                ReleaseScreen.PERMISSIONS -> Permissions(state, onPermissions, onRequestNotifications, onNotificationAccessSettings, onFileAccess, onBatterySettings, onClipboardSyncChanged, onSmsChanged)
+                                ReleaseScreen.SETTINGS -> Settings(state, onAutoStartChanged, onDarkModeChanged, onManageTrustedPcs = { onNavigate(ReleaseScreen.PAIRING) }, onPrivacyPolicy)
+                            }
+                        }
                     }
                 }
             }
@@ -116,8 +149,25 @@ fun EchoComposeApp(
 }
 
 @Composable
-private fun ScreenPage(modifier: Modifier, content: @Composable ColumnScope.() -> Unit) {
-    Box(modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+private fun ScreenPage(modifier: Modifier, onSwipe: (Int) -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    Box(
+        modifier
+            .fillMaxSize()
+            .pointerInput(onSwipe) {
+                var dragDistance = 0f
+                detectHorizontalDragGestures(
+                    onDragStart = { dragDistance = 0f },
+                    onHorizontalDrag = { change, dragAmount ->
+                        dragDistance += dragAmount
+                        change.consume()
+                    },
+                    onDragEnd = {
+                        if (abs(dragDistance) >= 80f) onSwipe(if (dragDistance < 0f) 1 else -1)
+                    },
+                )
+            },
+        contentAlignment = Alignment.TopCenter,
+    ) {
         Column(
             Modifier.fillMaxWidth().widthIn(max = 480.dp).verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 18.dp),
@@ -129,7 +179,7 @@ private fun ScreenPage(modifier: Modifier, content: @Composable ColumnScope.() -
 
 @Composable
 private fun BottomNav(selected: ReleaseScreen, onNavigate: (ReleaseScreen) -> Unit) {
-    Column(Modifier.fillMaxWidth().background(Background)) {
+    Column(Modifier.fillMaxWidth().background(Background).navigationBarsPadding()) {
         HorizontalDivider(color = Outline)
         Row(Modifier.fillMaxWidth().height(63.dp).padding(horizontal = 4.dp)) {
             ReleaseScreen.entries.forEach { destination ->
@@ -186,7 +236,7 @@ private fun ConnectionCard(state: ReleaseUiState, onAction: () -> Unit) {
     val shape = RoundedCornerShape(28.dp)
     Column(
         Modifier.fillMaxWidth().clip(shape)
-            .background(Brush.horizontalGradient(listOf(Surface, Color(0xFF162322))))
+            .background(Brush.horizontalGradient(listOf(Surface, ConnectionCardEnd)))
             .border(1.dp, Outline, shape)
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp),
@@ -237,7 +287,7 @@ private fun AppHeader(subtitle: String?, statusColor: Color = Primary, onInfo: (
             Text("Echo", color = TextPrimary, fontSize = 21.sp, fontWeight = FontWeight.SemiBold)
             if (subtitle != null) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) { Dot(statusColor); Text(subtitle, color = TextMuted, fontSize = 11.sp, modifier = Modifier.padding(start = 6.dp)) }
         }
-        Row { IconButton(onClick = onInfo) { Icon(Icons.Default.Info, "Connection details", tint = TextMuted) }; IconButton(onClick = onManage) { Icon(Icons.Default.Tune, "Open settings", tint = TextMuted) } }
+        Row { IconButton(onClick = onInfo) { Icon(Icons.Default.Info, "Connection details", tint = TextMuted) }; IconButton(onClick = onManage) { Icon(Icons.Default.Settings, "Open settings", tint = TextMuted) } }
     }
 }
 
