@@ -16,9 +16,11 @@ import android.service.notification.StatusBarNotification
 import android.telephony.TelephonyManager
 import android.util.Base64
 import android.util.Log
+import androidx.annotation.WorkerThread
 import org.json.JSONArray
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 /** Bridges Android notifications and their actions to the trusted desktop. */
 class EchoNotificationListenerService : NotificationListenerService() {
@@ -64,7 +66,7 @@ class EchoNotificationListenerService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         activeInstance = this
-        activeNotifications?.forEach(::onNotificationPosted)
+        activeNotifications.orEmpty().forEach(::enqueueNotification)
     }
 
     override fun onListenerDisconnected() {
@@ -74,14 +76,32 @@ class EchoNotificationListenerService : NotificationListenerService() {
 
     override fun onDestroy() {
         if (activeInstance === this) activeInstance = null
+        notificationExecutor.shutdownNow()
         super.onDestroy()
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        enqueueNotification(sbn)
+    }
+
+    private val notificationExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "EchoNotificationWorker")
+    }
+
+    private fun enqueueNotification(sbn: StatusBarNotification?) {
         if (sbn == null || sbn.packageName == packageName) return
         val notification = sbn.notification ?: return
         if (notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
 
+        runCatching {
+            notificationExecutor.execute { processNotification(sbn, notification) }
+        }.onFailure { error ->
+            Log.e("EchoNotifications", "failed to queue notification ${sbn.key}", error)
+        }
+    }
+
+    @WorkerThread
+    private fun processNotification(sbn: StatusBarNotification, notification: Notification) {
         val extras = notification.extras
         val title = extras.getCharSequence("android.title")?.toString().orEmpty()
         val body = extras.getCharSequence("android.text")?.toString().orEmpty()
@@ -110,6 +130,7 @@ class EchoNotificationListenerService : NotificationListenerService() {
         EchoLog.report("notification received: ${metadata.appName} - ${title.ifEmpty { "untitled" }}")
     }
 
+    @WorkerThread
     private fun resolveAppMetadata(sbn: StatusBarNotification, notification: Notification): AppMetadata {
         val cacheKey = "${sbn.user}:${sbn.packageName}"
         appMetadataCache[cacheKey]?.let { cached ->
@@ -117,8 +138,8 @@ class EchoNotificationListenerService : NotificationListenerService() {
             return cached.copy(iconBase64 = notificationIconBase64(sbn.packageName, notification))
         }
 
-        val resolved = runCatching {
-            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val info = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 packageManager.getApplicationInfo(
                     sbn.packageName,
                     android.content.pm.PackageManager.ApplicationInfoFlags.of(0),
@@ -127,11 +148,43 @@ class EchoNotificationListenerService : NotificationListenerService() {
                 @Suppress("DEPRECATION")
                 packageManager.getApplicationInfo(sbn.packageName, 0)
             }
+        } catch (error: Exception) {
+            val channel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                notification.channelId
+            } else {
+                "<pre-O>"
+            }
+            Log.e(
+                "EchoNotifications",
+                "getApplicationInfo failed " +
+                    "package=${sbn.packageName} " +
+                    "sbnUser=${sbn.user} " +
+                    "listenerUser=${android.os.Process.myUserHandle()} " +
+                    "uid=${sbn.uid} " +
+                    "id=${sbn.id} " +
+                    "tag=${sbn.tag} " +
+                    "key=${sbn.key} " +
+                    "channel=$channel " +
+                    "sdk=${Build.VERSION.SDK_INT} " +
+                    "device=${Build.MANUFACTURER} ${Build.MODEL}",
+                error,
+            )
+            return AppMetadata(sbn.packageName, notificationIconBase64(sbn.packageName, notification))
+        }
+
+        val resolved = try {
             AppMetadata(
                 appName = packageManager.getApplicationLabel(info).toString(),
                 iconBase64 = drawableBase64(packageManager.getApplicationIcon(info)),
             )
-        }.getOrNull()
+        } catch (error: Exception) {
+            Log.e(
+                "EchoNotifications",
+                "application label/icon resolution failed package=${sbn.packageName} key=${sbn.key}",
+                error,
+            )
+            null
+        }
 
         if (resolved != null) {
             appMetadataCache[cacheKey] = resolved
