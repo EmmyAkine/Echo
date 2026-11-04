@@ -59,6 +59,7 @@ class EchoService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification("Echo is running"))
         }
+        sendBroadcast(Intent(ACTION_ECHO_STARTED).setPackage(packageName))
         Thread {
             // Serialize startup with onDestroy. Without this guard, a fast
             // Start -> Stop can destroy the service before this worker enters
@@ -203,6 +204,7 @@ class EchoService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val EVENT_NOTIFICATION_ID = 1002
         const val ACTION_ECHO_STOPPED = "com.echo.release.action.ECHO_STOPPED"
+        const val ACTION_ECHO_STARTED = "com.echo.release.action.ECHO_STARTED"
         private const val HEALTH_CHECK_JOB_ID = 2001
         private const val HEALTH_CHECK_INTERVAL_MS = 15 * 60 * 1000L
         private val running = AtomicBoolean(false)
@@ -226,10 +228,71 @@ class EchoService : Service() {
             EchoBridge.stopEchoService()
             markPeerDisconnected()
             context.stopService(Intent(context, EchoService::class.java))
+            // Android removes the foreground-service notification as part of
+            // stopService(). Keep a truthful, dismissible stopped-state
+            // notification visible so the user can start Echo again without
+            // having to open the app first.
+            context.getSystemService(NotificationManager::class.java).notify(
+                NOTIFICATION_ID,
+                stoppedNotification(context),
+            )
             context.sendBroadcast(
                 Intent(ACTION_ECHO_STOPPED).setPackage(context.packageName),
             )
         }
+
+        fun startFromNotification(context: Context) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_ECHO_ENABLED, true)
+                .apply()
+            ContextCompat.startForegroundService(context, Intent(context, EchoService::class.java))
+        }
+
+        private fun stoppedNotification(context: Context): Notification =
+            NotificationCompat.Builder(context, CHANNEL)
+                .setContentTitle(context.getString(com.echo.release.R.string.app_name))
+                .setContentText("Echo is stopped")
+                .setSmallIcon(com.echo.release.R.drawable.ic_echo_notification)
+                .setOngoing(false)
+                .setAutoCancel(false)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(
+                    PendingIntent.getActivity(
+                        context,
+                        "HOME".hashCode(),
+                        Intent(context, MainActivity::class.java)
+                            .putExtra("echo_destination", "HOME"),
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    ),
+                )
+                .addAction(
+                    NotificationCompat.Action(
+                        0,
+                        "Start Echo",
+                        PendingIntent.getBroadcast(
+                            context,
+                            EchoNotificationActionReceiver.ACTION_START_ECHO.hashCode(),
+                            Intent(context, EchoNotificationActionReceiver::class.java)
+                                .setAction(EchoNotificationActionReceiver.ACTION_START_ECHO),
+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                        ),
+                    ),
+                )
+                .addAction(
+                    NotificationCompat.Action(
+                        0,
+                        "Manage",
+                        PendingIntent.getActivity(
+                            context,
+                            "SETTINGS".hashCode(),
+                            Intent(context, MainActivity::class.java)
+                                .putExtra("echo_destination", "SETTINGS"),
+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                        ),
+                    ),
+                )
+                .build()
 
         fun restartIfEnabled(context: Context) {
             if (isRunning()) return

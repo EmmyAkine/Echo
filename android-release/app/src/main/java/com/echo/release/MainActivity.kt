@@ -47,18 +47,30 @@ class MainActivity : ComponentActivity() {
 
     private val echoStoppedReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: android.content.Context, intent: Intent) {
-            if (intent.action != EchoService.ACTION_ECHO_STOPPED) return
-            stopRequested = true
-            state = state.copy(
-                autoStartEnabled = false,
-                serviceRunning = false,
-                connected = false,
-                pairingActive = false,
-                pairingConfirmationOpen = false,
-                pairingModeOpen = false,
-                pairingCode = null,
-                statusMessage = "Echo stopped",
-            )
+            when (intent.action) {
+                EchoService.ACTION_ECHO_STOPPED -> {
+                    stopRequested = true
+                    state = state.copy(
+                        autoStartEnabled = false,
+                        serviceRunning = false,
+                        connected = false,
+                        pairingActive = false,
+                        pairingConfirmationOpen = false,
+                        pairingModeOpen = false,
+                        pairingCode = null,
+                        statusMessage = "Echo stopped",
+                    )
+                }
+                EchoService.ACTION_ECHO_STARTED -> {
+                    stopRequested = false
+                    state = state.copy(
+                        autoStartEnabled = true,
+                        serviceRunning = true,
+                        connected = false,
+                        statusMessage = "Starting Echo…",
+                    )
+                }
+            }
         }
     }
 
@@ -200,7 +212,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        val filter = IntentFilter(EchoService.ACTION_ECHO_STOPPED)
+        val filter = IntentFilter().apply {
+            addAction(EchoService.ACTION_ECHO_STOPPED)
+            addAction(EchoService.ACTION_ECHO_STARTED)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(echoStoppedReceiver, filter, RECEIVER_NOT_EXPORTED)
         } else {
