@@ -80,6 +80,7 @@ object ProductivityProvider {
     @JvmStatic
     fun callLog(context: Context, sinceTimestampUnix: Long): String {
         if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
+            Log.w("Echo", "call-log query skipped: READ_CALL_LOG is not granted")
             return JSONArray().toString()
         }
         val result = JSONArray()

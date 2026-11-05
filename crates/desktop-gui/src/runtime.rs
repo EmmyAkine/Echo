@@ -16,6 +16,7 @@ pub(crate) async fn run_runtime(
     command_tx: tokio::sync::mpsc::UnboundedSender<GuiCommand>,
     mut command_rx: tokio::sync::mpsc::UnboundedReceiver<GuiCommand>,
     app_handle: tauri::AppHandle,
+    telemetry_logs_enabled: bool,
 ) {
     let subscribers = Subscribers::default();
     if let Err(error) = start_control_server(command_tx.clone(), subscribers.clone()) {
@@ -268,12 +269,22 @@ pub(crate) async fn run_runtime(
                     }
                     apply_push_event(&core, &event, &mut push_state);
                     if let Some(progress) = push_progress_event(&event, &push_state) {
-                        emit_event(&app_handle, &progress, &pending_pairing);
+                        emit_event(
+                            &app_handle,
+                            &progress,
+                            &pending_pairing,
+                            telemetry_logs_enabled,
+                        );
                         broadcast_event(&subscribers, &progress);
                     }
                     apply_pull_event(&event, &mut pull_state);
                     apply_list_event(&event, &mut list_state);
-                    emit_event(&app_handle, &event, &pending_pairing);
+                    emit_event(
+                        &app_handle,
+                        &event,
+                        &pending_pairing,
+                        telemetry_logs_enabled,
+                    );
                     broadcast_event(&subscribers, &event);
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {

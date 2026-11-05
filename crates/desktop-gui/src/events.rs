@@ -83,6 +83,7 @@ pub(crate) fn emit_event(
     app: &tauri::AppHandle,
     event: &Event,
     pending_pairing: &Arc<Mutex<Option<UiEvent>>>,
+    telemetry_logs_enabled: bool,
 ) {
     let (kind, pairing_code, fingerprint) = match event {
         Event::PairingRequired {
@@ -116,7 +117,9 @@ pub(crate) fn emit_event(
         Event::ErrorReceived { .. } => ("error".to_owned(), None, None),
         _ => ("event".to_owned(), None, None),
     };
-    tracing::info!(event_kind = %kind, "desktop received transport event");
+    if telemetry_logs_enabled || !matches!(event, Event::DeviceTelemetryReceived { .. }) {
+        tracing::info!(event_kind = %kind, "desktop received transport event");
+    }
     let state = match event {
         Event::StateChanged { to, .. } => Some(state_text(to)),
         Event::Disconnected { reason } => Some(format!("Disconnected: {reason}")),

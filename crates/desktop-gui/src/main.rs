@@ -47,6 +47,7 @@ fn main() {
         transport::manager::HeartbeatLogMode::Full
     };
     transport::manager::set_heartbeat_log_mode(heartbeat_mode);
+    let telemetry_logs_enabled = !args.iter().any(|arg| arg == "--no-telemetry-logs");
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -175,6 +176,7 @@ fn main() {
                         command_tx,
                         command_rx,
                         app_handle,
+                        telemetry_logs_enabled,
                     ));
                 })
                 .expect("Echo runtime thread should start");

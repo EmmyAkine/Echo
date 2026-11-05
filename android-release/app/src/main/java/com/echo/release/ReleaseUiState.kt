@@ -31,6 +31,7 @@ data class ReleaseUiState(
     val clipboardSyncEnabled: Boolean = true,
     val smsEnabled: Boolean = true,
     val smsPermissionsGranted: Boolean = false,
+    val callLogPermissionGranted: Boolean = false,
     val statusMessage: String = "Ready",
     val trustedPcs: List<TrustedPc> = emptyList(),
 )

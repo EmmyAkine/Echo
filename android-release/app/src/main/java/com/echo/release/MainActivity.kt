@@ -98,6 +98,10 @@ class MainActivity : ComponentActivity() {
         applySmsRuntimeState()
     }
 
+    private val callLogPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        refreshPermissionState()
+    }
+
     private val filePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri ?: return@registerForActivityResult
         stageFile(uri)
@@ -142,6 +146,7 @@ class MainActivity : ComponentActivity() {
                 onBatterySettings = ::openBatterySettings,
                 onClipboardSyncChanged = ::setClipboardSyncEnabled,
                 onSmsChanged = ::setSmsEnabled,
+                onCallLogAccess = ::requestCallLogAccess,
                 onStartService = { startEcho(redirectToPairing = state.trustedPcs.isEmpty()) },
                 onStopEcho = ::stopEcho,
                 onAutoStartChanged = ::setAutoStartEnabled,
@@ -204,7 +209,7 @@ class MainActivity : ComponentActivity() {
                     title = { Text("Echo Privacy & Data") },
                     text = {
                         Text(
-                            "Echo is a local PC companion. It processes device identity, trusted-device records, selected files, clipboard text when Clipboard Sync is enabled, and SMS data when SMS Companion is enabled.\n\nThese features transfer data only between this phone and a trusted PC over the Echo peer connection. Echo does not use advertising identifiers, cloud relays, or analytics for these features. Device identity, keys, and trusted-device records remain in app-private storage.\n\nYou control Clipboard Sync and SMS Companion from Permissions. Pairing requires your confirmation of the six-digit code. Files are selected through Android's system picker.",
+                            "Echo is a local PC companion. It processes device identity, trusted-device records, selected files, clipboard text when Clipboard Sync is enabled, SMS data when SMS Companion is enabled, and call history when Call history access is enabled.\n\nThese features transfer data only between this phone and a trusted PC over the Echo peer connection. Echo does not use advertising identifiers, cloud relays, or analytics for these features. Device identity, keys, and trusted-device records remain in app-private storage.\n\nYou control Clipboard Sync, SMS Companion, and Call history access from Permissions. Pairing requires your confirmation of the six-digit code. Files are selected through Android's system picker.",
                             modifier = androidx.compose.ui.Modifier.verticalScroll(rememberScrollState()),
                         )
                     },
@@ -275,6 +280,7 @@ class MainActivity : ComponentActivity() {
             checkSelfPermission(Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED &&
             checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED &&
             checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+        val callLogPermissionGranted = checkSelfPermission(Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED
         val power = getSystemService(POWER_SERVICE) as PowerManager
         state = state.copy(
             notificationsGranted = notificationsGranted,
@@ -283,6 +289,7 @@ class MainActivity : ComponentActivity() {
             fileAccessGranted = hasFileAccess(),
             batteryOptimizationIgnored = power.isIgnoringBatteryOptimizations(packageName),
             smsPermissionsGranted = smsPermissionsGranted,
+            callLogPermissionGranted = callLogPermissionGranted,
         )
     }
 
@@ -434,6 +441,12 @@ class MainActivity : ComponentActivity() {
         getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE).edit().putBoolean(EchoService.PREF_SMS_ENABLED, enabled).apply()
         state = state.copy(smsEnabled = enabled)
         applySmsRuntimeState()
+    }
+
+    private fun requestCallLogAccess() {
+        if (!state.callLogPermissionGranted) {
+            callLogPermission.launch(Manifest.permission.READ_CALL_LOG)
+        }
     }
 
     private fun clearTransferHistory() {
