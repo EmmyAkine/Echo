@@ -438,6 +438,21 @@ pub(crate) async fn handle_phone_connection(
                 Ok(Event::NotificationDismissed { id }) => {
                     report(status, &format!("NOTIFICATION_DISMISSED {id}"));
                 }
+                Ok(Event::ShowPhoneNotificationRequested {
+                    id,
+                    app_name,
+                    title,
+                    body,
+                }) => {
+                    let result = productivity_provider
+                        .as_ref()
+                        .and_then(|provider| provider.show_phone_notification.as_ref())
+                        .ok_or_else(|| "phone notification provider is unavailable".to_owned())
+                        .and_then(|show| show(id, app_name, title, body));
+                    if let Err(message) = result {
+                        tracing::warn!(%message, "failed to show desktop notification on phone");
+                    }
+                }
                 Ok(Event::NotificationSyncRequested)
                 => {
                     if !is_control {

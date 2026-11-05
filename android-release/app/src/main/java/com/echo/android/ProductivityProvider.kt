@@ -1,17 +1,80 @@
 package com.echo.android
 
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
 import android.provider.CallLog
 import android.provider.Telephony
 import android.telephony.SubscriptionManager
 import android.util.Log
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Android provider used by the release bridge for the desktop SMS surface. */
+/** Android provider used by the release bridge for phone productivity surfaces. */
 object ProductivityProvider {
+    private const val PHONE_NOTIFICATION_CHANNEL = "echo_phone_notifications"
+
+    @JvmStatic
+    fun showPhoneNotification(
+        context: Context,
+        id: String,
+        appName: String,
+        title: String,
+        body: String,
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            Log.w("Echo", "desktop notification was not shown because notifications are disabled")
+            return
+        }
+
+        val notificationManager = context.getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            notificationManager.createNotificationChannel(
+                NotificationChannel(
+                    PHONE_NOTIFICATION_CHANNEL,
+                    "Echo desktop notifications",
+                    NotificationManager.IMPORTANCE_DEFAULT,
+                ),
+            )
+        }
+
+        val contentTitle = when {
+            appName.isBlank() -> title.ifBlank { "Echo Desktop" }
+            title.isBlank() -> appName
+            else -> "$appName · $title"
+        }
+        val contentBody = body.ifBlank { "New notification from Echo Desktop" }
+        val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
+        val contentIntent = launchIntent?.let {
+            PendingIntent.getActivity(
+                context,
+                id.hashCode(),
+                it,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+
+        val builder = NotificationCompat.Builder(context, PHONE_NOTIFICATION_CHANNEL)
+            .setSmallIcon(com.echo.release.R.drawable.ic_echo_notification)
+            .setContentTitle(contentTitle)
+            .setContentText(contentBody)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(contentBody))
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setAutoCancel(true)
+
+        if (contentIntent != null) builder.setContentIntent(contentIntent)
+        notificationManager.notify(id.ifBlank { "$appName:$title:$body" }.hashCode(), builder.build())
+    }
+
     @JvmStatic fun invalidateSmsCache() { Log.d("Echo", "SMS provider change observed") }
     @JvmStatic fun invalidateCallLogCache() { Log.d("Echo", "Call-log provider change observed") }
     @JvmStatic

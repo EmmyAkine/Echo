@@ -84,6 +84,8 @@ pub struct ProductivityProvider {
     pub notification_action: Option<
         Arc<dyn Fn(String, protocol::NotificationActionType) -> Result<(), String> + Send + Sync>,
     >,
+    pub show_phone_notification:
+        Option<Arc<dyn Fn(String, String, String, String) -> Result<(), String> + Send + Sync>>,
 }
 
 struct IncomingTransfer {

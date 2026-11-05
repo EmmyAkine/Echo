@@ -237,6 +237,15 @@ pub enum Event {
     ComputerTelemetryReceived {
         telemetry: protocol::ComputerTelemetry,
     },
+    /// Desktop-originated request for the phone to display a local
+    /// notification. The phone handles this locally; it is never mirrored
+    /// back as a desktop notification.
+    ShowPhoneNotificationRequested {
+        id: String,
+        app_name: String,
+        title: String,
+        body: String,
+    },
     DeviceActionRequested {
         action: protocol::QuickActionType,
     },
@@ -677,6 +686,17 @@ fn translate(packet: Packet, peer_device_id: Option<Uuid>) -> Option<Event> {
         Packet::ComputerTelemetryUpdate { telemetry } => {
             Some(Event::ComputerTelemetryReceived { telemetry })
         }
+        Packet::ShowPhoneNotification {
+            id,
+            app_name,
+            title,
+            body,
+        } => Some(Event::ShowPhoneNotificationRequested {
+            id,
+            app_name,
+            title,
+            body,
+        }),
         Packet::DeviceActionRequest { action } => Some(Event::DeviceActionRequested { action }),
         Packet::DeviceActionResult {
             action,

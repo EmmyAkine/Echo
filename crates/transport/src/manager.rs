@@ -946,6 +946,7 @@ impl ConnectionManager {
                 | Ok(Ok(Event::NotificationSyncRequested))
                 | Ok(Ok(Event::NotificationSyncResponse { .. }))
                 | Ok(Ok(Event::NotificationActionRequested { .. }))
+                | Ok(Ok(Event::ShowPhoneNotificationRequested { .. }))
                 | Ok(Ok(Event::SmsThreadsRequested))
                 | Ok(Ok(Event::SmsThreadListReceived { .. }))
                 | Ok(Ok(Event::SmsMessagesRequested { .. }))
@@ -1242,6 +1243,11 @@ impl ConnectionManager {
                     | Event::NotificationSyncRequested
                     | Event::NotificationActionRequested { .. } => {
                         let _ = event_tx.send(event);
+                    }
+                    Event::ShowPhoneNotificationRequested { .. } => {
+                        tracing::warn!(
+                            "ignored phone-notification command received on the desktop endpoint"
+                        );
                     }
                     Event::MediaCommandReceived { action } => {
                         let _ = event_tx.send(Event::MediaCommandReceived { action });

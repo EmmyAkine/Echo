@@ -553,6 +553,8 @@ fn build_productivity_provider(
     let quick_action_context = context.clone();
     let clipboard_vm = vm.clone();
     let clipboard_context = context.clone();
+    let show_phone_notification_vm = vm.clone();
+    let show_phone_notification_context = context.clone();
     let notification_action_vm = vm;
     let notification_action_context = context;
     Some(Arc::new(transport::phone::ProductivityProvider {
@@ -833,6 +835,34 @@ fn build_productivity_provider(
             } else {
                 Err("phone could not execute notification action".to_owned())
             }
+        })),
+        show_phone_notification: Some(Arc::new(move |id, app_name, title, body| {
+            let mut env = show_phone_notification_vm
+                .attach_current_thread_as_daemon()
+                .map_err(jni_error_text)?;
+            let provider = productivity_class(
+                &mut env,
+                show_phone_notification_context.as_obj(),
+            )
+            .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            let id = env.new_string(id).map_err(jni_error_text)?;
+            let app_name = env.new_string(app_name).map_err(jni_error_text)?;
+            let title = env.new_string(title).map_err(jni_error_text)?;
+            let body = env.new_string(body).map_err(jni_error_text)?;
+            env.call_static_method(
+                &provider,
+                "showPhoneNotification",
+                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                &[
+                    JValue::Object(show_phone_notification_context.as_obj()),
+                    JValue::Object(&id),
+                    JValue::Object(&app_name),
+                    JValue::Object(&title),
+                    JValue::Object(&body),
+                ],
+            )
+            .map_err(|error| jni_error_text_clear(&mut env, error))?;
+            Ok(())
         })),
     }))
 }

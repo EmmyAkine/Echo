@@ -384,6 +384,15 @@ pub enum Packet {
     ComputerTelemetryUpdate {
         telemetry: ComputerTelemetry,
     },
+    /// Desktop-originated request to show a notification locally on the phone.
+    /// This is distinct from `NotificationPosted`, which mirrors phone
+    /// notifications to the desktop.
+    ShowPhoneNotification {
+        id: String,
+        app_name: String,
+        title: String,
+        body: String,
+    },
 }
 
 /// Error raised while decoding a frame from raw bytes.
@@ -506,6 +515,7 @@ impl Packet {
     pub const TYPE_DEVICE_ACTION_RESULT: u8 = 0x32;
     pub const TYPE_REQUEST_COMPUTER_TELEMETRY: u8 = 0x34;
     pub const TYPE_COMPUTER_TELEMETRY_UPDATE: u8 = 0x35;
+    pub const TYPE_SHOW_PHONE_NOTIFICATION: u8 = 0x36;
 
     /// The stable [`u8`] discriminant this variant is serialized with.
     pub fn packet_type_id(&self) -> u8 {
@@ -563,6 +573,7 @@ impl Packet {
             Packet::DeviceActionResult { .. } => Self::TYPE_DEVICE_ACTION_RESULT,
             Packet::RequestComputerTelemetry => Self::TYPE_REQUEST_COMPUTER_TELEMETRY,
             Packet::ComputerTelemetryUpdate { .. } => Self::TYPE_COMPUTER_TELEMETRY_UPDATE,
+            Packet::ShowPhoneNotification { .. } => Self::TYPE_SHOW_PHONE_NOTIFICATION,
         }
     }
 
@@ -622,6 +633,7 @@ impl Packet {
                 | Self::TYPE_DEVICE_ACTION_RESULT
                 | Self::TYPE_REQUEST_COMPUTER_TELEMETRY
                 | Self::TYPE_COMPUTER_TELEMETRY_UPDATE
+                | Self::TYPE_SHOW_PHONE_NOTIFICATION
         )
     }
 }

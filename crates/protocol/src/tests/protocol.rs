@@ -276,6 +276,12 @@ fn all_variants() -> Vec<Packet> {
                 on_ac_power: true,
             },
         },
+        Packet::ShowPhoneNotification {
+            id: "desktop-test-1".to_string(),
+            app_name: "Echo Desktop".to_string(),
+            title: "Test notification".to_string(),
+            body: "This notification was sent to the phone".to_string(),
+        },
     ]
 }
 
