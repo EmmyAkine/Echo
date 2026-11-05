@@ -31,7 +31,8 @@ pub(crate) async fn run_runtime(
     let mut push_state: Option<PushState> = None;
     let mut pull_state: Option<PullState> = None;
     let mut list_state: Option<ListState> = None;
-    let mut refresh_productivity_on_connected = false;
+    let mut refresh_call_log_on_connected = false;
+    let mut refresh_sms_threads_on_connected = false;
     let mut refresh_sms_messages = false;
 
     loop {
@@ -104,13 +105,23 @@ pub(crate) async fn run_runtime(
                                 transport::keys::fingerprint_hex(fingerprint),
                             );
                             match productivity.set_source_scope(&source_scope) {
-                                Ok(true) => {
-                                    tracing::info!(%device_id, "productivity cache scope changed; requesting fresh phone data");
-                                    refresh_productivity_on_connected = true;
-                                    refresh_sms_messages = true;
-                                    let _ = app_handle.emit("echo://productivity-cache-reset", ());
+                                Ok(scope_changed) => {
+                                    let call_cache_empty = productivity
+                                        .call_logs()
+                                        .map(|entries| entries.is_empty())
+                                        .unwrap_or(true);
+                                    let sms_cache_empty = productivity
+                                        .sms_threads()
+                                        .map(|threads| threads.is_empty())
+                                        .unwrap_or(true);
+                                    refresh_call_log_on_connected = scope_changed || call_cache_empty;
+                                    refresh_sms_threads_on_connected = scope_changed || sms_cache_empty;
+                                    refresh_sms_messages = scope_changed || sms_cache_empty;
+                                    if scope_changed {
+                                        tracing::info!(%device_id, "productivity cache scope changed; requesting fresh phone data");
+                                        let _ = app_handle.emit("echo://productivity-cache-reset", ());
+                                    }
                                 }
-                                Ok(false) => {}
                                 Err(error) => tracing::warn!(%error, %device_id, "could not validate productivity cache scope"),
                             }
                         }
@@ -231,22 +242,25 @@ pub(crate) async fn run_runtime(
                     if let Event::StateChanged { to, .. } = &event {
                         current_status = to.clone();
                         if let Ok(mut value) = status.lock() { *value = to.clone(); }
-                        if matches!(to, ConnectionState::Connected)
-                            && refresh_productivity_on_connected
-                        {
-                            refresh_productivity_on_connected = false;
-                            queue_runtime_packet(
-                                &command_tx,
-                                Packet::SyncCallLogRequest {
-                                    since_timestamp_unix: 0,
-                                },
-                            );
-                            queue_runtime_packet(
-                                &command_tx,
-                                Packet::SyncSmsThreadsRequest {
-                                    since_timestamp_unix: 0,
-                                },
-                            );
+                        if matches!(to, ConnectionState::Connected) {
+                            if refresh_call_log_on_connected {
+                                refresh_call_log_on_connected = false;
+                                queue_runtime_packet(
+                                    &command_tx,
+                                    Packet::SyncCallLogRequest {
+                                        since_timestamp_unix: 0,
+                                    },
+                                );
+                            }
+                            if refresh_sms_threads_on_connected {
+                                refresh_sms_threads_on_connected = false;
+                                queue_runtime_packet(
+                                    &command_tx,
+                                    Packet::SyncSmsThreadsRequest {
+                                        since_timestamp_unix: 0,
+                                    },
+                                );
+                            }
                         }
                     } else if let Event::Disconnected { reason } = &event {
                         current_status = ConnectionState::Disconnected(reason.clone());

@@ -754,6 +754,8 @@ function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyl
   useEffect(() => {
     let cancelled = false;
     let refreshInFlight = false;
+    let refreshTimer: number | undefined;
+    let disposeListeners: Array<() => void> = [];
     const refreshThreads = async () => {
       if (refreshInFlight) return;
       refreshInFlight = true;
@@ -769,13 +771,45 @@ function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyl
         refreshInFlight = false;
       }
     };
-    void refreshThreads();
-    const refreshTimer = connected
-      ? window.setInterval(() => void refreshThreads(), PRODUCTIVITY_REFRESH_INTERVAL_MS)
-      : undefined;
+    const initialize = async () => {
+      const [unlistenThreads, unlistenMessages, unlistenReset] = await Promise.all([
+        listen<SmsThreadSummary[]>("echo://sms-threads-updated", (event) => {
+          setThreads((current) => mergeSmsThreads(current, event.payload));
+          setSelectedThread((current) => {
+            if (!current) return current;
+            const updated = event.payload.find((thread) => thread.thread_id === current.thread_id);
+            return updated && updated.timestamp_unix >= current.timestamp_unix ? updated : current;
+          });
+        }),
+        listen<SmsMessagesUpdate>("echo://sms-messages-updated", (event) => {
+          if (selectedThreadId.current === event.payload.thread_id) {
+            setMessages((current) => mergeSmsMessages(current, event.payload.messages));
+          }
+        }),
+        listen<void>("echo://productivity-cache-reset", () => {
+          selectedThreadId.current = null;
+          setThreads([]);
+          setMessages([]);
+          setSelectedThread(null);
+        }),
+      ]);
+      if (cancelled) {
+        unlistenThreads();
+        unlistenMessages();
+        unlistenReset();
+        return;
+      }
+      disposeListeners = [unlistenThreads, unlistenMessages, unlistenReset];
+      await refreshThreads();
+      if (!cancelled && connected) {
+        refreshTimer = window.setInterval(() => void refreshThreads(), PRODUCTIVITY_REFRESH_INTERVAL_MS);
+      }
+    };
+    void initialize();
     return () => {
       cancelled = true;
       if (refreshTimer !== undefined) window.clearInterval(refreshTimer);
+      disposeListeners.forEach((dispose) => dispose());
     };
   }, [connected]);
 
@@ -807,33 +841,6 @@ function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyl
       disposeListener?.();
     };
   }, [connected]);
-
-  useEffect(() => {
-    const unlistenThreads = listen<SmsThreadSummary[]>("echo://sms-threads-updated", (event) => {
-      setThreads((current) => mergeSmsThreads(current, event.payload));
-      setSelectedThread((current) => {
-        if (!current) return current;
-        const updated = event.payload.find((thread) => thread.thread_id === current.thread_id);
-        return updated && updated.timestamp_unix >= current.timestamp_unix ? updated : current;
-      });
-    });
-    const unlistenMessages = listen<SmsMessagesUpdate>("echo://sms-messages-updated", (event) => {
-      if (selectedThreadId.current === event.payload.thread_id) {
-        setMessages((current) => mergeSmsMessages(current, event.payload.messages));
-      }
-    });
-    const unlistenReset = listen<void>("echo://productivity-cache-reset", () => {
-      selectedThreadId.current = null;
-      setThreads([]);
-      setMessages([]);
-      setSelectedThread(null);
-    });
-    return () => {
-      void unlistenThreads.then((unlisten) => unlisten());
-      void unlistenMessages.then((unlisten) => unlisten());
-      void unlistenReset.then((unlisten) => unlisten());
-    };
-  }, []);
 
   useEffect(() => {
     const threadId = selectedThread?.thread_id;
@@ -987,6 +994,8 @@ function CallsView({ styles, connected }: { styles: ReturnType<typeof useStyles>
   useEffect(() => {
     let cancelled = false;
     let refreshInFlight = false;
+    let refreshTimer: number | undefined;
+    let disposeListeners: Array<() => void> = [];
     const refreshCalls = async () => {
       if (refreshInFlight) return;
       refreshInFlight = true;
@@ -1002,27 +1011,33 @@ function CallsView({ styles, connected }: { styles: ReturnType<typeof useStyles>
         refreshInFlight = false;
       }
     };
-    void refreshCalls();
-    const refreshTimer = connected
-      ? window.setInterval(() => void refreshCalls(), PRODUCTIVITY_REFRESH_INTERVAL_MS)
-      : undefined;
+    const initialize = async () => {
+      const [unlisten, unlistenReset] = await Promise.all([
+        listen<CallLogEntry[]>("echo://call-logs-updated", (event) => {
+          setCalls((current) => mergeCallLogs(current, event.payload));
+        }),
+        listen<void>("echo://productivity-cache-reset", () => {
+          setCalls([]);
+        }),
+      ]);
+      if (cancelled) {
+        unlisten();
+        unlistenReset();
+        return;
+      }
+      disposeListeners = [unlisten, unlistenReset];
+      await refreshCalls();
+      if (!cancelled && connected) {
+        refreshTimer = window.setInterval(() => void refreshCalls(), PRODUCTIVITY_REFRESH_INTERVAL_MS);
+      }
+    };
+    void initialize();
     return () => {
       cancelled = true;
       if (refreshTimer !== undefined) window.clearInterval(refreshTimer);
+      disposeListeners.forEach((dispose) => dispose());
     };
   }, [connected]);
-  useEffect(() => {
-    const unlisten = listen<CallLogEntry[]>("echo://call-logs-updated", (event) => {
-      setCalls((current) => mergeCallLogs(current, event.payload));
-    });
-    const unlistenReset = listen<void>("echo://productivity-cache-reset", () => {
-      setCalls([]);
-    });
-    return () => {
-      void unlisten.then((dispose) => dispose());
-      void unlistenReset.then((dispose) => dispose());
-    };
-  }, []);
   return <div className="tab-scroll"><section className={`${styles.panel} calls-panel`}>
     <div className="productivity-header"><div><h2 className={styles.panelTitle}>Calls</h2><Text className={styles.muted}>Call history from Echo Phone.</Text></div></div>
     {error && <MessageBar intent="error" className="message"><MessageBarBody>{error}</MessageBarBody></MessageBar>}
