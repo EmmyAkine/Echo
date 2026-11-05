@@ -4,6 +4,13 @@
 //! contributors without requiring them to read the application bootstrap.
 
 use super::*;
+use serde::Serialize;
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct PairingQrPayload {
+    pub(crate) payload: String,
+    pub(crate) fingerprint: String,
+}
 
 #[tauri::command]
 pub(crate) fn desktop_status(state: tauri::State<'_, AppState>) -> StatusPayload {
@@ -27,6 +34,21 @@ pub(crate) fn device_info(state: tauri::State<'_, AppState>) -> DeviceInfo {
         device_id: state.core.device_id().to_string(),
         fingerprint: fingerprint_text(&state.core.local_fingerprint()),
     }
+}
+
+#[tauri::command]
+pub(crate) fn pairing_qr(state: tauri::State<'_, AppState>) -> Result<PairingQrPayload, String> {
+    let fingerprint = fingerprint_text(&state.core.local_fingerprint());
+    let payload = serde_json::json!({
+        "v": 1,
+        "fingerprint": fingerprint,
+        "name": "Echo Desktop",
+    })
+    .to_string();
+    Ok(PairingQrPayload {
+        payload,
+        fingerprint,
+    })
 }
 
 #[tauri::command]

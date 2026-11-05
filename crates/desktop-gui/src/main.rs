@@ -110,6 +110,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             desktop_status,
             device_info,
+            pairing_qr,
             pending_pairing,
             request_directory,
             request_thumbnail,

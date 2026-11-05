@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
+import QRCode from "qrcode";
 import {
   ArrowDownload24Regular,
   ArrowLeft24Regular,
@@ -60,6 +61,8 @@ import "./styles.css";
 
 type View = "overview" | "files" | "messages" | "calls" | "activity" | "settings" | "help";
 type Status = { owner: string; control: number; state: string; device_id: string; fingerprint: string };
+type PairingQrTarget = { payload: string; fingerprint: string };
+type PairingQr = PairingQrTarget & { svg: string };
 type DirectoryEntry = { name: string; is_dir: boolean; size_bytes: number; modified_unix: number };
 type SmsThreadSummary = { thread_id: string; display_name: string; last_body: string; timestamp_unix: number; unread_count: number };
 type SmsMessage = { id: string; address: string; body: string; timestamp_unix: number; outgoing: boolean };
@@ -167,10 +170,22 @@ function App() {
   const [error, setError] = useState<string | null>(null);
   const [telemetry, setTelemetry] = useState<DeviceTelemetry | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
+  const [pairingQr, setPairingQr] = useState<PairingQr | null>(null);
   const [clipboardSync, setClipboardSyncState] = useState(
     () => window.localStorage.getItem("echo.clipboardSync") === "true",
   );
   const [clipboardSyncReady, setClipboardSyncReady] = useState(false);
+
+  useEffect(() => {
+    void invoke<PairingQrTarget>("pairing_qr")
+      .then((target) => QRCode.toString(target.payload, {
+        type: "svg",
+        margin: 1,
+        width: 320,
+        color: { dark: "#111315", light: "#ffffff" },
+      }).then((svg) => setPairingQr({ ...target, svg })))
+      .catch((reason) => setError(String(reason)));
+  }, []);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -307,7 +322,7 @@ function App() {
         </nav>
         <div className={`${styles.content} content-shell`}>
           {error && <MessageBar intent="error" className="message"><MessageBarBody>{error}</MessageBarBody></MessageBar>}
-          {loading ? <div className="loading"><Spinner label="Starting Echo" /></div> : renderView(view, styles, status, events, connected, deviceId, setView, clipboardSync, setClipboardSyncState)}
+          {loading ? <div className="loading"><Spinner label="Starting Echo" /></div> : renderView(view, styles, status, events, connected, deviceId, setView, clipboardSync, setClipboardSyncState, pairingQr)}
         </div>
       </main>
       {pairing && <div className="pairing-overlay"><Card className="pairing-card"><div className="pairing-icon">!</div><Title1>Confirm this device</Title1><Text>Compare the code on both screens before trusting the connection.</Text><div className="pairing-code">{pairing.pairing_code}</div><Caption1>{pairing.fingerprint}</Caption1><div className="pairing-actions"><Button appearance="secondary" onClick={() => pair("reject_pairing")}>Reject</Button><Button appearance="primary" onClick={() => pair("confirm_pairing")}>Confirm</Button></div></Card></div>}
@@ -353,14 +368,25 @@ function DeviceStatusCard({ styles, connected, state, telemetry, actionMessage, 
   </div>;
 }
 
-function renderView(view: View, styles: ReturnType<typeof useStyles>, status: Status | null, events: EchoEvent[], connected: boolean, deviceId: string, setView: (view: View) => void, clipboardSync: boolean, setClipboardSync: (enabled: boolean) => void) {
+function renderView(view: View, styles: ReturnType<typeof useStyles>, status: Status | null, events: EchoEvent[], connected: boolean, deviceId: string, setView: (view: View) => void, clipboardSync: boolean, setClipboardSync: (enabled: boolean) => void, pairingQr: PairingQr | null) {
   if (view === "files") return <FilesView styles={styles} connected={connected} events={events} />;
   if (view === "messages") return <MessagesView styles={styles} connected={connected} />;
   if (view === "calls") return <CallsView styles={styles} connected={connected} />;
   if (view === "activity") return <ActivityView styles={styles} events={events} />;
-  if (view === "settings") return <SimplePanel styles={styles} title="Settings"><div className="setting-row"><Text>Desktop device ID</Text><Caption1>{status?.device_id ?? "Unavailable"}</Caption1></div><div className="setting-row"><Text>Certificate fingerprint</Text><Caption1 className="fingerprint">{status?.fingerprint ?? "Unavailable"}</Caption1></div><div className="setting-row clipboard-setting"><div><Text weight="semibold">Cross-device copy and paste</Text><Caption1>Synchronize plain text while Echo is connected.</Caption1></div><Switch checked={clipboardSync} onChange={(_, data) => setClipboardSync(data.checked)} /></div><div className="clipboard-help"><Clipboard20Regular /><div><Text weight="semibold">Android background access</Text><Caption1>Android 10+ may restrict background clipboard reads and writes. For a development device, run both commands and restart Echo on the phone:</Caption1><code>adb shell appops set --uid com.echo.android READ_CLIPBOARD allow{"\n"}adb shell appops set --uid com.echo.android WRITE_CLIPBOARD allow</code><Caption1>Availability still depends on the Android build and OEM policy.</Caption1></div></div></SimplePanel>;
+  if (view === "settings") return <SimplePanel styles={styles} title="Settings"><div className="setting-row"><Text>Desktop device ID</Text><Caption1>{status?.device_id ?? "Unavailable"}</Caption1></div><div className="setting-row"><Text>Certificate fingerprint</Text><Caption1 className="fingerprint">{status?.fingerprint ?? "Unavailable"}</Caption1></div><PairingQrCard qr={pairingQr} /><div className="setting-row clipboard-setting"><div><Text weight="semibold">Cross-device copy and paste</Text><Caption1>Synchronize plain text while Echo is connected.</Caption1></div><Switch checked={clipboardSync} onChange={(_, data) => setClipboardSync(data.checked)} /></div><div className="clipboard-help"><Clipboard20Regular /><div><Text weight="semibold">Android background access</Text><Caption1>Android 10+ may restrict background clipboard reads and writes. For a development device, run both commands and restart Echo on the phone:</Caption1><code>adb shell appops set --uid com.echo.android READ_CLIPBOARD allow{"\n"}adb shell appops set --uid com.echo.android WRITE_CLIPBOARD allow</code><Caption1>Availability still depends on the Android build and OEM policy.</Caption1></div></div></SimplePanel>;
   if (view === "help") return <SimplePanel styles={styles} title="Help & Support">Echo connects to your phone over the local Wi-Fi network. Pairing always requires confirmation on both devices.</SimplePanel>;
   return <OverviewView styles={styles} events={events} connected={connected} deviceId={deviceId} onOpenFiles={() => setView("files")} />;
+}
+
+function PairingQrCard({ qr }: { qr: PairingQr | null }) {
+  return <section className="pairing-qr-card">
+    <div className="pairing-qr-copy">
+      <Text weight="semibold">Pair a new Android phone</Text>
+      <Caption1>On Echo Android, choose Add New PC → Scan QR, then scan this code. The fingerprint targets this desktop and the normal six-digit confirmation still protects the connection.</Caption1>
+      {qr ? <Caption1 className="fingerprint">Desktop fingerprint: {qr.fingerprint}</Caption1> : <Caption1>Preparing pairing code…</Caption1>}
+    </div>
+    {qr ? <img className="pairing-qr-image" src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(qr.svg)}`} alt="Echo Desktop pairing QR code" /> : <div className="pairing-qr-loading"><Spinner label="Preparing QR code" /></div>}
+  </section>;
 }
 
 function OverviewView({ styles, events, connected, deviceId, onOpenFiles }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[]; connected: boolean; deviceId: string; onOpenFiles: () => void }) {

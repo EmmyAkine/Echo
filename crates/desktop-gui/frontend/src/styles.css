@@ -47,6 +47,12 @@ button { font: inherit; }
 .clipboard-help > div { min-width: 0; display: grid; gap: 7px; }
 .clipboard-help code { padding: 8px 10px; overflow-x: auto; color: #d6d6d6; background: #111; border-radius: 4px; font: 12px ui-monospace, monospace; white-space: pre-wrap; }
 .fingerprint { max-width: 560px; overflow-wrap: anywhere; text-align: right; }
+.pairing-qr-card { display: flex; align-items: center; gap: 22px; margin: 22px 0; padding: 18px; background: #1b1b1b; border: 1px solid #2e2e2e; border-radius: 8px; }
+.pairing-qr-copy { display: grid; flex: 1; min-width: 0; gap: 8px; }
+.pairing-qr-copy .fingerprint { max-width: none; color: #737373; text-align: left; }
+.pairing-qr-image, .pairing-qr-loading { width: 188px; height: 188px; flex: 0 0 188px; padding: 10px; background: #fff; border-radius: 6px; }
+.pairing-qr-image { display: block; }
+.pairing-qr-loading { display: grid; place-items: center; }
 .files-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
 .remote-path { display: flex; gap: 10px; margin: 24px 0 16px; }
 .remote-path input { flex: 1; min-width: 0; height: 36px; padding: 0 12px; color: #f0f0f0; background: #171717; border: 1px solid #454545; border-radius: 4px; font: inherit; }
