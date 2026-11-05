@@ -125,7 +125,7 @@ class MainActivity : ComponentActivity() {
         refreshPermissionState()
         applySmsRuntimeState()
         EchoLog.addListener(statusListener!!)
-        if (autoStart && !EchoService.isRunning()) startEcho()
+        if (autoStart && !EchoService.isRunning() && EchoService.shouldRecoverBackgroundService(this)) startEcho()
 
         setContent {
             EchoComposeApp(
@@ -395,6 +395,7 @@ class MainActivity : ComponentActivity() {
         if (!EchoService.isRunning() && !state.serviceRunning) return
         stopRequested = true
         EchoService.setBackgroundServiceEnabled(this, false)
+        EchoService.markExplicitStop(this)
         // Rust sends Goodbye before the Android service is torn down.
         EchoBridge.stopEchoService()
         stopService(Intent(this, EchoService::class.java))
