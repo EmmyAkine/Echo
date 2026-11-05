@@ -1,5 +1,5 @@
 use protocol::{CallDirection, CallLogEntry, SmsMessage, SmsThreadSummary};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -23,6 +23,10 @@ impl ProductivityStore {
         connection
             .execute_batch(
                 "PRAGMA foreign_keys = ON;
+                 CREATE TABLE IF NOT EXISTS productivity_cache_meta (
+                     cache_key TEXT PRIMARY KEY,
+                     cache_value TEXT NOT NULL
+                 );
                  CREATE TABLE IF NOT EXISTS sms_threads (
                      thread_id TEXT PRIMARY KEY,
                      display_name TEXT NOT NULL,
@@ -60,6 +64,54 @@ impl ProductivityStore {
         Ok(Self {
             connection: Mutex::new(connection),
         })
+    }
+
+    /// Select the validated phone identity whose productivity data is cached.
+    ///
+    /// The identity is deliberately supplied by the transport trust boundary
+    /// rather than by a display name. A missing scope is treated as legacy
+    /// unscoped data, so the first validated phone connection clears it before
+    /// accepting new rows.
+    pub fn set_source_scope(&self, source_scope: &str) -> Result<bool, String> {
+        if source_scope.trim().is_empty() {
+            return Err("productivity source scope must not be empty".to_owned());
+        }
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+        let current_scope = transaction
+            .query_row(
+                "SELECT cache_value FROM productivity_cache_meta WHERE cache_key=?1",
+                params!["source_scope"],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        if current_scope.as_deref() == Some(source_scope) {
+            transaction.commit().map_err(|error| error.to_string())?;
+            return Ok(false);
+        }
+
+        transaction
+            .execute("DELETE FROM sms_messages", [])
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute("DELETE FROM sms_threads", [])
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute("DELETE FROM call_logs", [])
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute(
+                "INSERT INTO productivity_cache_meta (cache_key, cache_value)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(cache_key) DO UPDATE SET cache_value=excluded.cache_value",
+                params!["source_scope", source_scope],
+            )
+            .map_err(|error| error.to_string())?;
+        transaction.commit().map_err(|error| error.to_string())?;
+        Ok(true)
     }
 
     pub fn upsert_sms_threads(&self, threads: &[SmsThreadSummary]) -> Result<(), String> {

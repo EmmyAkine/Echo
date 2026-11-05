@@ -18,7 +18,7 @@ pub(crate) async fn run_runtime(
     app_handle: tauri::AppHandle,
 ) {
     let subscribers = Subscribers::default();
-    if let Err(error) = start_control_server(command_tx, subscribers.clone()) {
+    if let Err(error) = start_control_server(command_tx.clone(), subscribers.clone()) {
         tracing::error!(%error, "GUI local control server could not start");
         emit_log(&app_handle, format!("Local control unavailable: {error}"));
         return;
@@ -31,6 +31,8 @@ pub(crate) async fn run_runtime(
     let mut push_state: Option<PushState> = None;
     let mut pull_state: Option<PullState> = None;
     let mut list_state: Option<ListState> = None;
+    let mut refresh_productivity_on_connected = false;
+    let mut refresh_sms_messages = false;
 
     loop {
         tokio::select! {
@@ -95,11 +97,40 @@ pub(crate) async fn run_runtime(
                         Event::NotificationSyncResponse { notifications: snapshot } => {
                             if let Err(error) = notifications.replace_snapshot(snapshot) { tracing::warn!(%error, "notification cache reconciliation failed"); }
                         }
+                        Event::PeerIdentityValidated { device_id, fingerprint } => {
+                            let source_scope = format!(
+                                "{}:{}",
+                                device_id,
+                                transport::keys::fingerprint_hex(fingerprint),
+                            );
+                            match productivity.set_source_scope(&source_scope) {
+                                Ok(true) => {
+                                    tracing::info!(%device_id, "productivity cache scope changed; requesting fresh phone data");
+                                    refresh_productivity_on_connected = true;
+                                    refresh_sms_messages = true;
+                                    let _ = app_handle.emit("echo://productivity-cache-reset", ());
+                                }
+                                Ok(false) => {}
+                                Err(error) => tracing::warn!(%error, %device_id, "could not validate productivity cache scope"),
+                            }
+                        }
                         Event::SmsThreadListReceived { threads } => {
                             if let Err(error) = productivity.upsert_sms_threads(threads) {
                                 tracing::warn!(%error, "SMS thread cache update failed");
                             } else if !threads.is_empty() {
                                 let _ = app_handle.emit("echo://sms-threads-updated", threads);
+                            }
+                            if refresh_sms_messages {
+                                refresh_sms_messages = false;
+                                for thread in threads {
+                                    queue_runtime_packet(
+                                        &command_tx,
+                                        Packet::SyncSmsMessagesRequest {
+                                            thread_id: thread.thread_id.clone(),
+                                            since_timestamp_unix: 0,
+                                        },
+                                    );
+                                }
                             }
                         }
                         Event::SmsMessagesReceived { thread_id, messages } => {
@@ -200,6 +231,23 @@ pub(crate) async fn run_runtime(
                     if let Event::StateChanged { to, .. } = &event {
                         current_status = to.clone();
                         if let Ok(mut value) = status.lock() { *value = to.clone(); }
+                        if matches!(to, ConnectionState::Connected)
+                            && refresh_productivity_on_connected
+                        {
+                            refresh_productivity_on_connected = false;
+                            queue_runtime_packet(
+                                &command_tx,
+                                Packet::SyncCallLogRequest {
+                                    since_timestamp_unix: 0,
+                                },
+                            );
+                            queue_runtime_packet(
+                                &command_tx,
+                                Packet::SyncSmsThreadsRequest {
+                                    since_timestamp_unix: 0,
+                                },
+                            );
+                        }
                     } else if let Event::Disconnected { reason } = &event {
                         current_status = ConnectionState::Disconnected(reason.clone());
                         if let Ok(mut value) = status.lock() { *value = current_status.clone(); }
@@ -221,6 +269,17 @@ pub(crate) async fn run_runtime(
             }
         }
     }
+}
+
+fn queue_runtime_packet(
+    command_tx: &tokio::sync::mpsc::UnboundedSender<GuiCommand>,
+    packet: Packet,
+) {
+    let (response, _ignored) = std_mpsc::channel();
+    let _ = command_tx.send(GuiCommand::Control {
+        command: ControlCommand::SendPacket { packet },
+        response,
+    });
 }
 
 pub(crate) fn start_control_server(

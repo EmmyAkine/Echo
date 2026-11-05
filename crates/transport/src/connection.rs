@@ -228,6 +228,7 @@ pub(crate) async fn handle_phone_connection(
                     tracing::info!(%device_id, %name, "received peer DeviceInfo");
                     report(status, &format!("peer_info device_id={} name={}", device_id, name));
                 }
+                Ok(Event::PeerIdentityValidated { .. }) => {}
                 Ok(Event::ComputerTelemetryReceived { telemetry }) => {
                     report(
                         status,

@@ -822,9 +822,16 @@ function MessagesView({ styles, connected }: { styles: ReturnType<typeof useStyl
         setMessages((current) => mergeSmsMessages(current, event.payload.messages));
       }
     });
+    const unlistenReset = listen<void>("echo://productivity-cache-reset", () => {
+      selectedThreadId.current = null;
+      setThreads([]);
+      setMessages([]);
+      setSelectedThread(null);
+    });
     return () => {
       void unlistenThreads.then((unlisten) => unlisten());
       void unlistenMessages.then((unlisten) => unlisten());
+      void unlistenReset.then((unlisten) => unlisten());
     };
   }, []);
 
@@ -1008,7 +1015,13 @@ function CallsView({ styles, connected }: { styles: ReturnType<typeof useStyles>
     const unlisten = listen<CallLogEntry[]>("echo://call-logs-updated", (event) => {
       setCalls((current) => mergeCallLogs(current, event.payload));
     });
-    return () => { void unlisten.then((dispose) => dispose()); };
+    const unlistenReset = listen<void>("echo://productivity-cache-reset", () => {
+      setCalls([]);
+    });
+    return () => {
+      void unlisten.then((dispose) => dispose());
+      void unlistenReset.then((dispose) => dispose());
+    };
   }, []);
   return <div className="tab-scroll"><section className={`${styles.panel} calls-panel`}>
     <div className="productivity-header"><div><h2 className={styles.panelTitle}>Calls</h2><Text className={styles.muted}>Call history from Echo Phone.</Text></div></div>

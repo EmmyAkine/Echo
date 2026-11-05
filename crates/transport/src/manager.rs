@@ -901,6 +901,10 @@ impl ConnectionManager {
                     else {
                         return ConnectOutcome::Failed;
                     };
+                    let _ = event_tx.send(Event::PeerIdentityValidated {
+                        device_id: info.device_id,
+                        fingerprint: peer_fp,
+                    });
                     return ConnectOutcome::Connected {
                         control: conn,
                         transfer,
@@ -923,6 +927,7 @@ impl ConnectionManager {
                 | Ok(Ok(Event::UntrustedPeerRejected { .. }))
                 | Ok(Ok(Event::PairingModeOpened { .. }))
                 | Ok(Ok(Event::PairingModeClosed))
+                | Ok(Ok(Event::PeerIdentityValidated { .. }))
                 | Ok(Ok(Event::DirectoryListingReceived { .. }))
                 | Ok(Ok(Event::ListDirectoryRequested { .. }))
                 | Ok(Ok(Event::FileRequestReceived { .. }))
@@ -1433,7 +1438,8 @@ impl ConnectionManager {
                     | Event::TrustedPeerKeyChanged { .. }
                     | Event::UntrustedPeerRejected { .. }
                     | Event::PairingModeOpened { .. }
-                    | Event::PairingModeClosed => {}
+                    | Event::PairingModeClosed
+                    | Event::PeerIdentityValidated { .. } => {}
                     Event::DeviceInfoReceived {
                         device_id,
                         name,

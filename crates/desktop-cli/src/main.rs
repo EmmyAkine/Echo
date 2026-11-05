@@ -6,7 +6,7 @@
 
 mod commands;
 
-use commands::{parse_shell_command, shell_words, ShellCommand};
+use commands::{parse_shell_command, ShellCommand};
 use desktop_core::identity::{FileIdentityStore, FileKeyStore};
 use desktop_core::local_control::{self, ControlCommand};
 use desktop_core::EchoApp;

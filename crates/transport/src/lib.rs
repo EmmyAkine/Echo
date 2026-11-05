@@ -63,6 +63,13 @@ pub enum Event {
         platform: protocol::Platform,
         capabilities: protocol::Capabilities,
     },
+    /// The peer completed the trust gate and the transport handshake. The
+    /// certificate fingerprint is included so device-scoped desktop caches
+    /// can be invalidated when a trusted device is re-keyed or replaced.
+    PeerIdentityValidated {
+        device_id: Uuid,
+        fingerprint: [u8; 32],
+    },
     ErrorReceived {
         message: String,
     },

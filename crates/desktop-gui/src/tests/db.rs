@@ -88,5 +88,42 @@
         assert_eq!(store.latest_call_timestamp().unwrap(), 20);
     }
 
+    #[test]
+    fn changing_productivity_source_clears_legacy_and_previous_phone_data() {
+        let store = store();
+        let call = CallLogEntry {
+            number: "+100".to_owned(),
+            contact_name: Some("Old phone".to_owned()),
+            timestamp_unix: 10,
+            duration_seconds: 2,
+            direction: CallDirection::Incoming,
+        };
+        let thread = SmsThreadSummary {
+            thread_id: "old-thread".to_owned(),
+            display_name: "+100".to_owned(),
+            last_body: "old".to_owned(),
+            timestamp_unix: 10,
+            unread_count: 0,
+        };
+        store.upsert_call_logs(&[call]).unwrap();
+        store.upsert_sms_threads(&[thread]).unwrap();
+
+        assert!(store.set_source_scope("phone-a:key-a").unwrap());
+        assert!(store.call_logs().unwrap().is_empty());
+        assert!(store.sms_threads().unwrap().is_empty());
+        assert!(!store.set_source_scope("phone-a:key-a").unwrap());
+
+        let fresh_thread = SmsThreadSummary {
+            thread_id: "fresh-thread".to_owned(),
+            display_name: "+200".to_owned(),
+            last_body: "fresh".to_owned(),
+            timestamp_unix: 20,
+            unread_count: 0,
+        };
+        store.upsert_sms_threads(&[fresh_thread]).unwrap();
+        assert!(store.set_source_scope("phone-b:key-b").unwrap());
+        assert!(store.call_logs().unwrap().is_empty());
+        assert!(store.sms_threads().unwrap().is_empty());
+    }
 
 
