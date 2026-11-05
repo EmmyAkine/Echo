@@ -44,12 +44,13 @@ class EchoService : Service() {
                 NotificationChannel(EVENT_CHANNEL, "Echo activity", NotificationManager.IMPORTANCE_DEFAULT),
             )
         }
-        scheduleHealthCheck()
+        syncHealthCheckSchedule(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         stopping.set(false)
-        editPrefs { putBoolean(PREF_ECHO_ENABLED, true) }
+        val backgroundServiceEnabled = canUseBackgroundService(this)
+        syncHealthCheckSchedule(this)
         EchoBridge.setSmsEnabled(
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(PREF_SMS_ENABLED, true) && hasSmsPermissions(),
         )
@@ -60,6 +61,9 @@ class EchoService : Service() {
             startForeground(NOTIFICATION_ID, notification("Echo is running"))
         }
         sendBroadcast(Intent(ACTION_ECHO_STARTED).setPackage(packageName))
+        if (intent?.action == ACTION_REFRESH_BACKGROUND_POLICY) {
+            return if (backgroundServiceEnabled) START_STICKY else START_NOT_STICKY
+        }
         Thread {
             // Serialize startup with onDestroy. Without this guard, a fast
             // Start -> Stop can destroy the service before this worker enters
@@ -75,7 +79,7 @@ class EchoService : Service() {
                 }
             }
         }.start()
-        return START_STICKY
+        return if (backgroundServiceEnabled) START_STICKY else START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -183,16 +187,6 @@ class EchoService : Service() {
         Manifest.permission.READ_PHONE_STATE,
     ).all { ContextCompat.checkSelfPermission(this, it) == android.content.pm.PackageManager.PERMISSION_GRANTED }
 
-    private fun scheduleHealthCheck() {
-        val scheduler = getSystemService(JOB_SCHEDULER_SERVICE) as JobScheduler
-        scheduler.schedule(
-            JobInfo.Builder(HEALTH_CHECK_JOB_ID, ComponentName(this, EchoHealthCheckService::class.java))
-                .setPeriodic(HEALTH_CHECK_INTERVAL_MS)
-                .setPersisted(true)
-                .build(),
-        )
-    }
-
     companion object {
         const val PREFS_NAME = "echo_prefs"
         const val PREF_ECHO_ENABLED = "echo_enabled"
@@ -206,6 +200,7 @@ class EchoService : Service() {
         private const val EVENT_NOTIFICATION_ID = 1002
         const val ACTION_ECHO_STOPPED = "com.echo.release.action.ECHO_STOPPED"
         const val ACTION_ECHO_STARTED = "com.echo.release.action.ECHO_STARTED"
+        private const val ACTION_REFRESH_BACKGROUND_POLICY = "com.echo.release.action.REFRESH_BACKGROUND_POLICY"
         private const val HEALTH_CHECK_JOB_ID = 2001
         private const val HEALTH_CHECK_INTERVAL_MS = 15 * 60 * 1000L
         private val running = AtomicBoolean(false)
@@ -213,6 +208,43 @@ class EchoService : Service() {
         @Volatile private var connectedState = false
         fun isRunning(): Boolean = running.get()
         fun isConnected(): Boolean = connectedState
+
+        fun isBackgroundServiceEnabled(context: Context): Boolean = context
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(PREF_ECHO_ENABLED, false)
+
+        fun canUseBackgroundService(context: Context): Boolean {
+            val power = context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            return isBackgroundServiceEnabled(context) && power.isIgnoringBatteryOptimizations(context.packageName)
+        }
+
+        fun setBackgroundServiceEnabled(context: Context, enabled: Boolean) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_ECHO_ENABLED, enabled)
+                .apply()
+            syncHealthCheckSchedule(context)
+            if (isRunning()) {
+                ContextCompat.startForegroundService(
+                    context,
+                    Intent(context, EchoService::class.java).setAction(ACTION_REFRESH_BACKGROUND_POLICY),
+                )
+            }
+        }
+
+        private fun syncHealthCheckSchedule(context: Context) {
+            val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+            if (canUseBackgroundService(context)) {
+                scheduler.schedule(
+                    JobInfo.Builder(HEALTH_CHECK_JOB_ID, ComponentName(context, EchoHealthCheckService::class.java))
+                        .setPeriodic(HEALTH_CHECK_INTERVAL_MS)
+                        .setPersisted(true)
+                        .build(),
+                )
+            } else {
+                scheduler.cancel(HEALTH_CHECK_JOB_ID)
+            }
+        }
         fun markPeerDisconnected() {
             connectedState = false
             activeInstance?.let { service ->
@@ -222,10 +254,7 @@ class EchoService : Service() {
         }
 
         fun stopFromNotification(context: Context) {
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean(PREF_ECHO_ENABLED, false)
-                .apply()
+            setBackgroundServiceEnabled(context, false)
             EchoBridge.stopEchoService()
             markPeerDisconnected()
             context.stopService(Intent(context, EchoService::class.java))
@@ -243,10 +272,6 @@ class EchoService : Service() {
         }
 
         fun startFromNotification(context: Context) {
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean(PREF_ECHO_ENABLED, true)
-                .apply()
             ContextCompat.startForegroundService(context, Intent(context, EchoService::class.java))
         }
 
@@ -297,9 +322,7 @@ class EchoService : Service() {
 
         fun restartIfEnabled(context: Context) {
             if (isRunning()) return
-            val enabled = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getBoolean(PREF_ECHO_ENABLED, false)
-            if (!enabled) return
+            if (!canUseBackgroundService(context)) return
             runCatching {
                 ContextCompat.startForegroundService(context, Intent(context, EchoService::class.java))
             }

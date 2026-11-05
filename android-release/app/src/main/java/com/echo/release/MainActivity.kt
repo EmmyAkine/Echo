@@ -31,7 +31,11 @@ import com.echo.android.EchoLog
 import com.echo.android.EchoNotificationListenerService
 import com.echo.android.EchoShareLocation
 import com.echo.android.EchoService
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -64,7 +68,8 @@ class MainActivity : ComponentActivity() {
                 EchoService.ACTION_ECHO_STARTED -> {
                     stopRequested = false
                     state = state.copy(
-                        autoStartEnabled = true,
+                        autoStartEnabled = getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE)
+                            .getBoolean(EchoService.PREF_ECHO_ENABLED, false),
                         serviceRunning = true,
                         connected = false,
                         statusMessage = "Starting Echo…",
@@ -102,8 +107,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         applyNotificationDestination(intent)
         statusListener = { line -> runOnUiThread { applyStatus(line) } }
-        val autoStart = getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE)
+        val requestedAutoStart = getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE)
             .getBoolean(EchoService.PREF_ECHO_ENABLED, false)
+        val autoStart = requestedAutoStart && EchoService.canUseBackgroundService(this)
+        if (requestedAutoStart && !autoStart) EchoService.setBackgroundServiceEnabled(this, false)
         val darkMode = getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE)
             .getBoolean(EchoService.PREF_DARK_MODE, true)
         val prefs = getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE)
@@ -141,7 +148,8 @@ class MainActivity : ComponentActivity() {
                 onDarkModeChanged = ::setDarkModeEnabled,
                 onClearTransferHistory = ::clearTransferHistory,
                 onPrivacyPolicy = { showPrivacyPolicy = true },
-                onStartPairing = ::openPairingMode,
+                onStartPairing = { openPairingMode() },
+                onScanQr = ::startQrScanner,
                 onAcceptPairing = {
                     EchoBridge.enablePairingMode(0)
                     state = state.copy(pairingConfirmationOpen = true, pairingModeOpen = false)
@@ -152,7 +160,7 @@ class MainActivity : ComponentActivity() {
                     // discovery window; do not leave pairing open for another
                     // unknown PC while this connection is becoming active.
                     EchoBridge.enablePairingMode(0)
-                    state = state.copy(pairingConfirmationOpen = false, pairingModeOpen = false)
+                    state = state.copy(pairingConfirmationOpen = false, pairingModeOpen = false, qrPairingTargetFingerprint = null, qrPairingTargetName = null)
                 },
                 onRejectPairing = {
                     EchoBridge.rejectPairing()
@@ -210,6 +218,10 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         refreshPermissionState()
         applySmsRuntimeState()
+        if (state.autoStartEnabled && !state.batteryOptimizationIgnored) {
+            EchoService.setBackgroundServiceEnabled(this, false)
+            state = state.copy(autoStartEnabled = false)
+        }
         val running = EchoService.isRunning() && !stopRequested
         state = state.copy(serviceRunning = running, connected = running && EchoService.isConnected())
     }
@@ -311,13 +323,64 @@ class MainActivity : ComponentActivity() {
         }.onFailure { openAppSettings() }
     }
 
+    private fun startQrScanner() {
+        val options = GmsBarcodeScannerOptions.Builder()
+            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+            .enableAutoZoom()
+            .build()
+        GmsBarcodeScanning.getClient(this, options)
+            .startScan()
+            .addOnSuccessListener { barcode -> handleQrPayload(barcode.rawValue) }
+            .addOnCanceledListener { }
+            .addOnFailureListener { error ->
+                Toast.makeText(this, "Could not scan QR code: ${error.message ?: "scanner unavailable"}", Toast.LENGTH_LONG).show()
+            }
+    }
+
+    private fun handleQrPayload(rawValue: String?) {
+        val raw = rawValue?.trim().orEmpty()
+        if (raw.isEmpty()) {
+            Toast.makeText(this, "The QR code did not contain an Echo pairing target", Toast.LENGTH_LONG).show()
+            return
+        }
+        val uri = runCatching { Uri.parse(raw) }.getOrNull()
+        val pairingUri = uri?.takeIf { parsed ->
+            parsed.scheme.equals("echo", ignoreCase = true) &&
+                parsed.host.equals("pair", ignoreCase = true)
+        }
+        val json = if (raw.startsWith("{")) runCatching { JSONObject(raw) }.getOrNull() else null
+        val fingerprint = when {
+            json != null -> json.optString("fingerprint").takeIf { it.isNotBlank() }
+            pairingUri != null -> pairingUri.getQueryParameter("fingerprint")
+            raw.matches(Regex("(?i)[0-9a-f]{64}")) -> raw
+            else -> null
+        }?.lowercase()?.takeIf { it.matches(Regex("[0-9a-f]{64}")) }
+        val displayName = when {
+            json != null -> json.optString("name").takeIf { it.isNotBlank() }
+            pairingUri != null -> pairingUri.getQueryParameter("name")?.takeIf { it.isNotBlank() }
+            else -> null
+        }
+        if (fingerprint == null) {
+            Toast.makeText(this, "This is not a valid Echo pairing QR code", Toast.LENGTH_LONG).show()
+            return
+        }
+        state = state.copy(
+            pairedPcName = displayName ?: state.pairedPcName,
+            qrPairingTargetFingerprint = fingerprint,
+            qrPairingTargetName = displayName,
+            statusMessage = "QR target found${displayName?.let { ": $it" } ?: ""}",
+        )
+        Toast.makeText(this, "QR target found${displayName?.let { " — $it" } ?: ""}", Toast.LENGTH_SHORT).show()
+        openPairingMode(clearQrTarget = false)
+    }
+
     private fun startEcho(redirectToPairing: Boolean = false) {
         stopRequested = false
         if (EchoService.isRunning()) return
         runCatching {
             ContextCompat.startForegroundService(this, Intent(this, EchoService::class.java))
         }.onSuccess {
-            state = state.copy(serviceRunning = true, autoStartEnabled = true, statusMessage = "Starting Echo…")
+            state = state.copy(serviceRunning = true, statusMessage = "Starting Echo…")
             if (redirectToPairing && !EchoService.isConnected()) {
                 screen = ReleaseScreen.PAIRING
             }
@@ -331,21 +394,21 @@ class MainActivity : ComponentActivity() {
         if (stopRequested) return
         if (!EchoService.isRunning() && !state.serviceRunning) return
         stopRequested = true
-        getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE).edit()
-            .putBoolean(EchoService.PREF_ECHO_ENABLED, false)
-            .apply()
+        EchoService.setBackgroundServiceEnabled(this, false)
         // Rust sends Goodbye before the Android service is torn down.
         EchoBridge.stopEchoService()
         stopService(Intent(this, EchoService::class.java))
         EchoService.markPeerDisconnected()
-        state = state.copy(autoStartEnabled = false, serviceRunning = false, connected = false, pairingActive = false, pairingConfirmationOpen = false, pairingModeOpen = false, pairingCode = null, statusMessage = "Echo stopped")
+        state = state.copy(autoStartEnabled = false, serviceRunning = false, connected = false, pairingActive = false, pairingConfirmationOpen = false, pairingModeOpen = false, pairingCode = null, qrPairingTargetFingerprint = null, qrPairingTargetName = null, statusMessage = "Echo stopped")
     }
 
     private fun setAutoStartEnabled(enabled: Boolean) {
-        getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE)
-            .edit()
-            .putBoolean(EchoService.PREF_ECHO_ENABLED, enabled)
-            .apply()
+        if (enabled && !state.batteryOptimizationIgnored) {
+            Toast.makeText(this, "Enable Background Service & Battery in Access first", Toast.LENGTH_LONG).show()
+            screen = ReleaseScreen.PERMISSIONS
+            return
+        }
+        EchoService.setBackgroundServiceEnabled(this, enabled)
         state = state.copy(autoStartEnabled = enabled)
     }
 
@@ -406,7 +469,7 @@ class MainActivity : ComponentActivity() {
         saveTransferHistory(history)
     }
 
-    private fun openPairingMode() {
+    private fun openPairingMode(clearQrTarget: Boolean = true) {
         if (state.connected) {
             // The phone role owns the active peer connection. Restart it before
             // opening pairing so the current PC cannot remain attached while a
@@ -422,7 +485,15 @@ class MainActivity : ComponentActivity() {
         } else {
             EchoBridge.enablePairingMode(120)
         }
-        state = state.copy(pairingModeOpen = true, pairingScanCycle = state.pairingScanCycle + 1, pairingConfirmationOpen = false, pairingCode = null, statusMessage = "Pairing mode open")
+        state = state.copy(
+            pairingModeOpen = true,
+            pairingScanCycle = state.pairingScanCycle + 1,
+            pairingConfirmationOpen = false,
+            pairingCode = null,
+            qrPairingTargetFingerprint = if (clearQrTarget) null else state.qrPairingTargetFingerprint,
+            qrPairingTargetName = if (clearQrTarget) null else state.qrPairingTargetName,
+            statusMessage = if (clearQrTarget) "Pairing mode open" else "Scanning for QR target",
+        )
         screen = ReleaseScreen.PAIRING
     }
 
@@ -460,6 +531,21 @@ class MainActivity : ComponentActivity() {
             normalized.contains("disconnected") -> false
             normalized.startsWith("connected") -> true
             else -> state.connected
+        }
+        if (normalized.startsWith("pairing_required") && peerFingerprint != null) {
+            val expectedFingerprint = state.qrPairingTargetFingerprint
+            if (expectedFingerprint != null && !expectedFingerprint.equals(peerFingerprint, ignoreCase = true)) {
+                EchoBridge.rejectPairing()
+                state = state.copy(
+                    pairingActive = false,
+                    pairingConfirmationOpen = false,
+                    pairingCode = null,
+                    pendingPeerFingerprint = null,
+                    statusMessage = "Ignored a different PC while scanning the QR target",
+                )
+                Toast.makeText(this, "That PC does not match the scanned QR code", Toast.LENGTH_LONG).show()
+                return
+            }
         }
         val pairingActive = when {
             normalized.startsWith("pairing_required") -> true
@@ -499,6 +585,7 @@ class MainActivity : ComponentActivity() {
             pairingModeOpen = pairingModeOpen,
             pairingCode = pairingCode ?: state.pairingCode,
             pendingPeerFingerprint = peerFingerprint ?: state.pendingPeerFingerprint,
+            pairedPcName = state.pairedPcName ?: state.qrPairingTargetName,
             selectedFileName = if (progress != null && state.selectedFileName == null) "File transfer" else state.selectedFileName,
             transferProgress = progress ?: if (normalized.startsWith("transfer_complete")) 100 else state.transferProgress,
             transferActive = if (progress != null) true else if (normalized.startsWith("transfer_complete") || normalized.startsWith("transfer_failed")) false else state.transferActive,

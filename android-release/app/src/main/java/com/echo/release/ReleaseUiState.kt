@@ -14,6 +14,8 @@ data class ReleaseUiState(
     val pairingConfirmationOpen: Boolean = false,
     val pairingCode: String? = null,
     val pendingPeerFingerprint: String? = null,
+    val qrPairingTargetFingerprint: String? = null,
+    val qrPairingTargetName: String? = null,
     val selectedFileName: String? = null,
     val transferProgress: Int = 0,
     val transferActive: Boolean = false,

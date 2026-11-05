@@ -96,6 +96,7 @@ fun EchoComposeApp(
     onStartService: () -> Unit = {},
     onStopEcho: () -> Unit = {},
     onStartPairing: () -> Unit = {},
+    onScanQr: () -> Unit = {},
     onAcceptPairing: () -> Unit = {},
     onConfirmPairing: () -> Unit = {},
     onRejectPairing: () -> Unit = {},
@@ -136,7 +137,7 @@ fun EchoComposeApp(
                             when (destination) {
                                 ReleaseScreen.HOME -> Home(state, onSelectFile, onLock, onUnavailableAction, onNavigate, onStartService, onStopEcho)
                                 ReleaseScreen.TRANSFERS -> Transfers(state, onSelectFile, onUnavailableAction, onClearTransferHistory)
-                                ReleaseScreen.PAIRING -> Pairing(state, onStartPairing, onAcceptPairing, onConfirmPairing, onRejectPairing, onForgetTrustedPc)
+                                ReleaseScreen.PAIRING -> Pairing(state, onStartPairing, onScanQr, onAcceptPairing, onConfirmPairing, onRejectPairing, onForgetTrustedPc)
                                 ReleaseScreen.PERMISSIONS -> Permissions(state, onPermissions, onRequestNotifications, onNotificationAccessSettings, onFileAccess, onBatterySettings, onClipboardSyncChanged, onSmsChanged)
                                 ReleaseScreen.SETTINGS -> Settings(state, onAutoStartChanged, onDarkModeChanged, onManageTrustedPcs = { onNavigate(ReleaseScreen.PAIRING) }, onPrivacyPolicy)
                             }
@@ -369,16 +370,16 @@ private fun Transfers(state: ReleaseUiState, onSelectFile: () -> Unit, onUnavail
 }
 
 @Composable
-private fun Pairing(state: ReleaseUiState, onStartPairing: () -> Unit, onAcceptPairing: () -> Unit, onConfirmPairing: () -> Unit, onRejectPairing: () -> Unit, onForgetTrustedPc: (TrustedPc) -> Unit) {
+private fun Pairing(state: ReleaseUiState, onStartPairing: () -> Unit, onScanQr: () -> Unit, onAcceptPairing: () -> Unit, onConfirmPairing: () -> Unit, onRejectPairing: () -> Unit, onForgetTrustedPc: (TrustedPc) -> Unit) {
     var helpOpen by remember { mutableStateOf(false) }
     PageHeader("Manage Trusted PCs", state.pairedPcName ?: "No PC paired", statusColor = if (state.connected) Primary else TextMuted) {
         IconButton(onClick = { helpOpen = true }) { Icon(Icons.AutoMirrored.Filled.HelpOutline, contentDescription = "Pairing help", tint = TextMuted) }
     }
     when {
-        state.pairingActive && state.pairingConfirmationOpen -> PairingConfirmationCard(state, onConfirmPairing, onRejectPairing)
-        state.pairingActive -> FoundPcCard(state, onAcceptPairing, onRejectPairing)
-        state.pairingModeOpen -> ScanningCard(state.pairingScanCycle, onStartPairing)
-        else -> DiscoveryIdleCard(onStartPairing)
+        state.pairingActive && state.pairingConfirmationOpen -> PairingConfirmationCard(state, onScanQr, onConfirmPairing, onRejectPairing)
+        state.pairingActive -> FoundPcCard(state, onScanQr, onAcceptPairing, onRejectPairing)
+        state.pairingModeOpen -> ScanningCard(state.pairingScanCycle, state.qrPairingTargetFingerprint != null, onStartPairing, onScanQr)
+        else -> DiscoveryIdleCard(state.qrPairingTargetFingerprint != null, onStartPairing, onScanQr)
     }
     Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) { Text("TRUSTED DEVICES", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
     if (state.trustedPcs.isEmpty()) SurfaceCard {
@@ -396,39 +397,48 @@ private fun Pairing(state: ReleaseUiState, onStartPairing: () -> Unit, onAcceptP
         AlertDialog(
             onDismissRequest = { helpOpen = false },
             title = { Text("Pairing help") },
-            text = { Text("Keep Echo Desktop open on the same Wi-Fi, then scan for nearby PCs. Select a discovered PC, compare the six-digit code on both devices, and confirm only when the codes match. QR pairing is coming soon.") },
+            text = { Text("Keep Echo Desktop open on the same Wi-Fi, then scan for nearby PCs. Select a discovered PC, compare the six-digit code on both devices, and confirm only when the codes match. QR pairing narrows discovery to the PC encoded by the scanned code.") },
             confirmButton = { TextButton(onClick = { helpOpen = false }) { Text("Got it") } },
         )
     }
 }
 
 @Composable
-private fun PairingTabs() {
-    Row(Modifier.fillMaxWidth().background(Background, RoundedCornerShape(12.dp)).border(1.dp, Outline, RoundedCornerShape(12.dp)).padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(Modifier.weight(1f).background(SurfaceHigh, RoundedCornerShape(9.dp)).padding(vertical = 9.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Default.Wifi, null, tint = Primary, modifier = Modifier.size(16.dp))
-            Text("Scan Network", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 7.dp))
+private fun PairingTabs(qrSelected: Boolean, onScanQr: () -> Unit) {
+    Row(Modifier.fillMaxWidth().height(48.dp).background(Background, RoundedCornerShape(12.dp)).border(1.dp, Outline, RoundedCornerShape(12.dp)).padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(
+            Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(9.dp)).background(if (!qrSelected) SurfaceHigh else Color.Transparent),
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Wifi, null, tint = if (!qrSelected) Primary else TextMuted, modifier = Modifier.size(16.dp))
+                Text("Scan Network", color = if (!qrSelected) TextPrimary else TextMuted, fontSize = 12.sp, fontWeight = if (!qrSelected) FontWeight.Medium else FontWeight.Normal)
+            }
         }
-        Row(Modifier.weight(1f).padding(vertical = 9.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Default.QrCodeScanner, null, tint = TextMuted, modifier = Modifier.size(16.dp))
-            Text("Scan QR", color = TextMuted, fontSize = 12.sp, modifier = Modifier.padding(start = 6.dp))
-            Text("Soon", color = TextMuted, fontSize = 9.sp, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp).background(SurfaceHigh, RoundedCornerShape(3.dp)).border(1.dp, Outline, RoundedCornerShape(3.dp)).padding(horizontal = 2.dp))
+        Box(
+            Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(9.dp)).background(if (qrSelected) SurfaceHigh else Color.Transparent).clickable(onClick = onScanQr),
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.QrCodeScanner, null, tint = if (qrSelected) Primary else TextMuted, modifier = Modifier.size(16.dp))
+                Text("Scan QR", color = if (qrSelected) TextPrimary else TextMuted, fontSize = 12.sp, fontWeight = if (qrSelected) FontWeight.Medium else FontWeight.Normal)
+            }
         }
     }
 }
 
 @Composable
-private fun DiscoveryIdleCard(onStartPairing: () -> Unit) {
+private fun DiscoveryIdleCard(qrSelected: Boolean, onStartPairing: () -> Unit, onScanQr: () -> Unit) {
     SurfaceCard { Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         CardTitle("NEW CONNECTION", "Add New PC", Icons.Default.LaptopMac, Primary)
-        PairingTabs()
+        PairingTabs(qrSelected, onScanQr)
         SurfaceCard(Modifier.background(Background, RoundedCornerShape(12.dp))) { Row(Modifier.padding(14.dp), verticalAlignment = Alignment.Top) { Icon(Icons.Default.Info, null, tint = Primary, modifier = Modifier.size(20.dp)); Column(Modifier.padding(start = 10.dp)) { Text("How discovery works", fontSize = 12.sp, fontWeight = FontWeight.SemiBold); Text("Ensure Echo Desktop is running on the same Wi-Fi. Scan listens for nearby peers without cloud relays.", color = TextMuted, fontSize = 11.sp, lineHeight = 16.sp, modifier = Modifier.padding(top = 4.dp)) } } }
         Button(onStartPairing, Modifier.fillMaxWidth().height(48.dp)) { Icon(Icons.Default.Search, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Scan for Nearby PCs") }
     } }
 }
 
 @Composable
-private fun ScanningCard(scanCycle: Int, onStartPairing: () -> Unit) {
+private fun ScanningCard(scanCycle: Int, qrSelected: Boolean, onStartPairing: () -> Unit, onScanQr: () -> Unit) {
     var scanExpired by remember { mutableStateOf(false) }
     LaunchedEffect(scanCycle) {
         scanExpired = false
@@ -437,7 +447,7 @@ private fun ScanningCard(scanCycle: Int, onStartPairing: () -> Unit) {
     }
     SurfaceCard(Modifier.border(1.dp, Primary.copy(alpha = .35f), RoundedCornerShape(16.dp))) { Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         CardTitle("SCANNING ACTIVE", "Add New PC", Icons.Default.Sync, Primary)
-        PairingTabs()
+        PairingTabs(qrSelected, onScanQr)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) { Row(verticalAlignment = Alignment.CenterVertically) { Dot(Primary); Text("Listening on local Wi-Fi…", color = TextMuted, fontSize = 11.sp, modifier = Modifier.padding(start = 8.dp)) }; Text("Scanning", color = Primary, fontSize = 11.sp) }
         SurfaceCard { Column(Modifier.padding(18.dp), horizontalAlignment = Alignment.CenterHorizontally) { CircularProgressIndicator(color = Primary, modifier = Modifier.size(30.dp), strokeWidth = 2.dp); Text("Searching for Echo Desktop", fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 12.dp)); Text("Found devices will appear here", color = TextMuted, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp)) } }
         if (scanExpired) OutlinedButton(onClick = onStartPairing, Modifier.fillMaxWidth()) { Text("Keep scanning") }
@@ -445,10 +455,10 @@ private fun ScanningCard(scanCycle: Int, onStartPairing: () -> Unit) {
 }
 
 @Composable
-private fun FoundPcCard(state: ReleaseUiState, onAcceptPairing: () -> Unit, onRejectPairing: () -> Unit) {
+private fun FoundPcCard(state: ReleaseUiState, onScanQr: () -> Unit, onAcceptPairing: () -> Unit, onRejectPairing: () -> Unit) {
     SurfaceCard(Modifier.border(1.dp, Primary.copy(alpha = .35f), RoundedCornerShape(16.dp))) { Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         CardTitle("DEVICE FOUND", "Add New PC", Icons.Default.LaptopMac, Primary)
-        PairingTabs()
+        PairingTabs(state.qrPairingTargetFingerprint != null, onScanQr)
         Row(Modifier.fillMaxWidth().background(Background, RoundedCornerShape(12.dp)).border(1.dp, Primary.copy(alpha = .4f), RoundedCornerShape(12.dp)).padding(14.dp), verticalAlignment = Alignment.CenterVertically) { IconBox(Icons.Default.Computer, false); Column(Modifier.weight(1f).padding(start = 12.dp)) { Text(state.pairedPcName ?: "New PC", fontSize = 14.sp, fontWeight = FontWeight.SemiBold); Text("Nearby  •  Connection request", color = TextMuted, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp)) }; Button(onAcceptPairing, contentPadding = PaddingValues(horizontal = 12.dp), modifier = Modifier.height(36.dp)) { Text("Accept", fontSize = 12.sp); Icon(Icons.AutoMirrored.Filled.ArrowForward, null, Modifier.size(15.dp).padding(start = 3.dp)) } }
         Text("Accept to review the secure six-digit verification code before trusting this PC.", color = TextMuted, fontSize = 11.sp, modifier = Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
         TextButton(onClick = onRejectPairing, modifier = Modifier.align(Alignment.CenterHorizontally)) { Text("Reject request", color = Error, fontSize = 11.sp) }
@@ -456,10 +466,10 @@ private fun FoundPcCard(state: ReleaseUiState, onAcceptPairing: () -> Unit, onRe
 }
 
 @Composable
-private fun PairingConfirmationCard(state: ReleaseUiState, onConfirmPairing: () -> Unit, onRejectPairing: () -> Unit) {
+private fun PairingConfirmationCard(state: ReleaseUiState, onScanQr: () -> Unit, onConfirmPairing: () -> Unit, onRejectPairing: () -> Unit) {
     SurfaceCard { Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         CardTitle("SECURITY CHECK", "Add New PC", Icons.Default.VerifiedUser, Color(0xFFFFC857), state.pairedPcName ?: "Target PC")
-        PairingTabs()
+        PairingTabs(state.qrPairingTargetFingerprint != null, onScanQr)
         SurfaceCard { Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) { Text("COMPARE PAIRING DIGITS", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold); Text("Verify this code matches Echo Desktop.", color = TextMuted, fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp)); Text(formatPairingCode(state.pairingCode), color = Primary, fontSize = 27.sp, fontWeight = FontWeight.Bold, letterSpacing = 4.sp, modifier = Modifier.padding(vertical = 14.dp)); Row(verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Default.Lock, null, tint = Primary, modifier = Modifier.size(14.dp)); Text("Direct P2P encrypted session", color = TextMuted, fontSize = 11.sp, modifier = Modifier.padding(start = 5.dp)) } } }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) { OutlinedButton(onRejectPairing, Modifier.weight(1f).height(46.dp)) { Icon(Icons.Default.Close, null, modifier = Modifier.size(17.dp), tint = Error); Spacer(Modifier.width(5.dp)); Text("Reject", fontSize = 12.sp) }; Button(onConfirmPairing, Modifier.weight(1f).height(46.dp)) { Icon(Icons.Default.Check, null, modifier = Modifier.size(17.dp)); Spacer(Modifier.width(5.dp)); Text("Confirm & Trust", fontSize = 12.sp) } }
     } }
@@ -502,7 +512,7 @@ private fun PermissionItem(icon: ImageVector, title: String, subtitle: String, g
 @Composable
 private fun Settings(state: ReleaseUiState, onAutoStartChanged: (Boolean) -> Unit, onDarkModeChanged: (Boolean) -> Unit, onManageTrustedPcs: () -> Unit, onPrivacyPolicy: () -> Unit) {
     PageHeader("Settings", state.pairedPcName ?: "No PC paired", statusColor = if (state.connected) Primary else TextMuted)
-    SurfaceCard { Column(Modifier.padding(16.dp)) { Row(verticalAlignment = Alignment.CenterVertically) { IconBox(Icons.Default.Bolt, false); Column(Modifier.weight(1f).padding(start = 12.dp)) { Row(verticalAlignment = Alignment.CenterVertically) { Text("Background Service", fontSize = 15.sp, fontWeight = FontWeight.SemiBold); Spacer(Modifier.width(8.dp)); StatusPill(if (state.serviceRunning) "RUNNING" else "STOPPED") }; Text("Keep Echo available after leaving the app", color = TextMuted, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp)) }; Switch(checked = state.autoStartEnabled, onCheckedChange = onAutoStartChanged) }; HorizontalDivider(Modifier.padding(vertical = 14.dp), color = Outline); Text(if (state.serviceRunning) "Runtime active — use Home to stop Echo" else "Runtime stopped — use Home to start Echo", color = TextMuted, fontSize = 11.sp) } }
+    SurfaceCard { Column(Modifier.padding(16.dp)) { Row(verticalAlignment = Alignment.CenterVertically) { IconBox(Icons.Default.Bolt, false); Column(Modifier.weight(1f).padding(start = 12.dp)) { Row(verticalAlignment = Alignment.CenterVertically) { Text("Background Service", fontSize = 15.sp, fontWeight = FontWeight.SemiBold); Spacer(Modifier.width(8.dp)); StatusPill(if (state.serviceRunning) "RUNNING" else "STOPPED") }; Text("Keep Echo available after leaving the app", color = TextMuted, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp)) }; Switch(checked = state.autoStartEnabled, onCheckedChange = onAutoStartChanged) }; HorizontalDivider(Modifier.padding(vertical = 14.dp), color = Outline); Text(if (state.serviceRunning) "Runtime active — use Home to stop Echo" else "Runtime stopped — use Home to start Echo", color = TextMuted, fontSize = 11.sp); if (!state.batteryOptimizationIgnored) Text("Enable Background Service & Battery in Access before turning this on.", color = Color(0xFFFFC857), fontSize = 11.sp, lineHeight = 16.sp, modifier = Modifier.padding(top = 8.dp)) } }
     SettingsGroup("UI") { SettingToggle(Icons.Default.DarkMode, state.darkMode, onDarkModeChanged) }
     SettingsGroup("BEHAVIOR") { SettingRow(Icons.Default.Devices, "Manage Trusted PCs", if (state.trustedPcs.isEmpty()) "None" else "${state.trustedPcs.size} linked", onManageTrustedPcs) }
     val context = LocalContext.current
