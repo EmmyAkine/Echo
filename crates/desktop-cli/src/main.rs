@@ -6,10 +6,11 @@
 
 mod commands;
 
-use commands::{parse_shell_command, ShellCommand};
+use commands::{parse_shell_command, show_phone_notification_command, ShellCommand};
 use desktop_core::identity::{FileIdentityStore, FileKeyStore};
 use desktop_core::local_control::{self, ControlCommand};
 use desktop_core::EchoApp;
+use protocol::Packet;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -148,6 +149,20 @@ async fn main() {
                 2
             }
         },
+        Some("--notify") | Some("--send-notification") => {
+            if args.len() != 3 {
+                eprintln!("usage: desktop-cli --notify <title> <body>");
+                2
+            } else {
+                match show_phone_notification_command(&args[1], &args[2]) {
+                    Ok(command) => dispatch(command, json_output, false),
+                    Err(error) => {
+                        eprintln!("{error}");
+                        2
+                    }
+                }
+            }
+        }
         Some("--transfer-status")
         | Some("--transfer-pause")
         | Some("--transfer-resume")
@@ -310,6 +325,9 @@ fn command_name(command: &ControlCommand) -> &'static str {
         ControlCommand::TransferPause { .. } => "transfer pause",
         ControlCommand::TransferResume { .. } => "transfer resume",
         ControlCommand::TransferCancel { .. } => "transfer cancel",
+        ControlCommand::SendPacket {
+            packet: Packet::ShowPhoneNotification { .. },
+        } => "notify",
         _ => "command",
     }
 }
@@ -843,7 +861,7 @@ fn transfer_progress_key(line: &str) -> Option<&str> {
 }
 
 fn print_shell_help() {
-    let help = "commands:\n  list <remote-path>\n  pull <remote-path> [local-path]\n  push <local-path> [remote-path]\n  status\n  transfer <status|pause|resume|cancel> <transfer-id>\n  help\n  quit";
+    let help = "commands:\n  list <remote-path>\n  pull <remote-path> [local-path]\n  push <local-path> [remote-path]\n  notify <title> <body>\n  status\n  transfer <status|pause|resume|cancel> <transfer-id>\n  help\n  quit";
     println!("{}", colorize_human_output(help, colors_enabled()));
 }
 
@@ -861,6 +879,7 @@ fn print_help() {
     println!("       desktop-cli --list <remote-path>");
     println!("       desktop-cli --pull <remote-path> [local-path]");
     println!("       desktop-cli --push <local-path> [remote-path]");
+    println!("       desktop-cli --notify <title> <body>");
     println!("       add --background for non-blocking transfers");
     println!("       desktop-cli --json <command> ...");
     println!("       desktop-cli --transfer-status <transfer-id>");

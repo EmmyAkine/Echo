@@ -80,5 +80,31 @@
         ));
     }
 
+    #[test]
+    fn phone_notification_packet_round_trips_through_local_control() {
+        let command = ControlCommand::SendPacket {
+            packet: Packet::ShowPhoneNotification {
+                id: "desktop-cli:test".to_owned(),
+                app_name: "Echo Desktop".to_owned(),
+                title: "Test notification".to_owned(),
+                body: "Hello from the CLI".to_owned(),
+            },
+        };
+        let parsed = ControlCommand::parse(&command.to_line()).unwrap();
+        assert!(matches!(
+            parsed,
+            ControlCommand::SendPacket {
+                packet: Packet::ShowPhoneNotification {
+                    id,
+                    app_name,
+                    title,
+                    body,
+                }
+            } if id == "desktop-cli:test"
+                && app_name == "Echo Desktop"
+                && title == "Test notification"
+                && body == "Hello from the CLI"
+        ));
+    }
 
 

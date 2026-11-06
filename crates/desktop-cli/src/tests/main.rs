@@ -3,7 +3,8 @@
 //! These tests intentionally remain close to the CLI implementation while
 //! keeping the executable entrypoint focused on runtime orchestration.
 
-    use super::*;
+use super::*;
+use crate::commands::shell_words;
 
     #[test]
     fn shell_words_preserves_quoted_windows_paths() {
@@ -126,5 +127,4 @@
         assert!(output.contains("2.50 MB/s | ETA 2s"));
         assert!(!output.contains("5242880 / 10485760 bytes"));
     }
-
 
