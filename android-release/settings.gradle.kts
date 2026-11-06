@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "Echo Release"
+rootProject.name = "Echo"
 include(":app")

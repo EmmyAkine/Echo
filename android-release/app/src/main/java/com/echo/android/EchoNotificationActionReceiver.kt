@@ -17,7 +17,7 @@ class EchoNotificationActionReceiver : BroadcastReceiver() {
     }
 
     companion object {
-        const val ACTION_STOP_ECHO = "com.echo.release.action.STOP_ECHO"
-        const val ACTION_START_ECHO = "com.echo.release.action.START_ECHO"
+        const val ACTION_STOP_ECHO = "com.echo.android.action.STOP_ECHO"
+        const val ACTION_START_ECHO = "com.echo.android.action.START_ECHO"
     }
 }

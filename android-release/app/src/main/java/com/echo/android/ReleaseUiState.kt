@@ -1,4 +1,4 @@
-package com.echo.release
+package com.echo.android
 
 /** State exposed by the release UI until the production Echo runtime is wired in. */
 data class ReleaseUiState(

@@ -63,7 +63,7 @@ object ProductivityProvider {
         }
 
         val builder = NotificationCompat.Builder(context, PHONE_NOTIFICATION_CHANNEL)
-            .setSmallIcon(com.echo.release.R.drawable.ic_echo_notification)
+        .setSmallIcon(com.echo.android.R.drawable.ic_echo_notification)
             .setContentTitle(contentTitle)
             .setContentText(contentBody)
             .setStyle(NotificationCompat.BigTextStyle().bigText(contentBody))

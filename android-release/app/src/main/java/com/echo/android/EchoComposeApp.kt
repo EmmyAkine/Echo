@@ -1,4 +1,4 @@
-package com.echo.release
+package com.echo.android
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn

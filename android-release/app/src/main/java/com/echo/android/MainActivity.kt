@@ -1,4 +1,4 @@
-package com.echo.release
+package com.echo.android
 
 import android.Manifest
 import android.content.BroadcastReceiver

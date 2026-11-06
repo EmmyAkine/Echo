@@ -19,7 +19,6 @@ import android.os.IBinder
 import android.content.pm.ServiceInfo
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import com.echo.release.MainActivity
 import java.util.concurrent.atomic.AtomicBoolean
 
 class EchoService : Service() {
@@ -140,7 +139,7 @@ class EchoService : Service() {
             NotificationCompat.Builder(this, EVENT_CHANNEL)
                 .setContentTitle(title)
                 .setContentText(text)
-                .setSmallIcon(com.echo.release.R.drawable.ic_echo_notification)
+                .setSmallIcon(com.echo.android.R.drawable.ic_echo_notification)
                 .setAutoCancel(true)
                 .setContentIntent(mainIntent("HOME"))
                 .build()
@@ -150,9 +149,9 @@ class EchoService : Service() {
 
     private fun notification(text: String): Notification {
         val builder = NotificationCompat.Builder(this, CHANNEL)
-            .setContentTitle(getString(com.echo.release.R.string.app_name))
+            .setContentTitle(getString(com.echo.android.R.string.app_name))
             .setContentText(text)
-            .setSmallIcon(com.echo.release.R.drawable.ic_echo_notification)
+            .setSmallIcon(com.echo.android.R.drawable.ic_echo_notification)
             .setOngoing(true)
             .setContentIntent(mainIntent("HOME"))
         if (connected) {
@@ -199,8 +198,8 @@ class EchoService : Service() {
         private const val EVENT_CHANNEL = "echo_events"
         private const val NOTIFICATION_ID = 1001
         private const val EVENT_NOTIFICATION_ID = 1002
-        const val ACTION_ECHO_STOPPED = "com.echo.release.action.ECHO_STOPPED"
-        const val ACTION_ECHO_STARTED = "com.echo.release.action.ECHO_STARTED"
+        const val ACTION_ECHO_STOPPED = "com.echo.android.action.ECHO_STOPPED"
+        const val ACTION_ECHO_STARTED = "com.echo.android.action.ECHO_STARTED"
         private const val HEALTH_CHECK_JOB_ID = 2001
         private const val HEALTH_CHECK_INTERVAL_MS = 15 * 60 * 1000L
         private val running = AtomicBoolean(false)
@@ -291,9 +290,9 @@ class EchoService : Service() {
 
         private fun stoppedNotification(context: Context): Notification =
             NotificationCompat.Builder(context, CHANNEL)
-                .setContentTitle(context.getString(com.echo.release.R.string.app_name))
+                .setContentTitle(context.getString(com.echo.android.R.string.app_name))
                 .setContentText("Echo is stopped")
-                .setSmallIcon(com.echo.release.R.drawable.ic_echo_notification)
+            .setSmallIcon(com.echo.android.R.drawable.ic_echo_notification)
                 .setOngoing(false)
                 .setAutoCancel(false)
                 .setOnlyAlertOnce(true)

@@ -5,11 +5,11 @@ plugins {
 }
 
 android {
-    namespace = "com.echo.release"
+    namespace = "com.echo.android"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.echo.release"
+        applicationId = "com.echo.android"
         minSdk = 24
         targetSdk = 36
         versionCode = 1
