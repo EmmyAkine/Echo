@@ -32,6 +32,8 @@ android-app/gradle-8.7-bin/
 crates/desktop-gui/echo_device_id
 crates/desktop-gui/echo_device_key
 crates/desktop-gui/echo_trust.json
+# Tauri may be launched with the frontend directory as its working directory.
+crates/desktop-gui/frontend/echo_device_*
 
 # Accidental nested frontend output from npm prefix invocations
 crates/desktop-gui/frontend/crates/

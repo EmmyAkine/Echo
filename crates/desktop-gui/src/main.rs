@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Echo desktop application.
 //!
 //! Tauri owns the native window and Fluent UI owns presentation. This Rust

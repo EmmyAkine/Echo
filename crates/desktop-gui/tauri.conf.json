@@ -27,7 +27,13 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
-    "icon": []
+    "targets": ["nsis"],
+    "icon": [],
+    "externalBin": ["../../target/release/echo-cli"],
+    "windows": {
+      "nsis": {
+        "installerHooks": "nsis/path.nsh"
+      }
+    }
   }
 }
