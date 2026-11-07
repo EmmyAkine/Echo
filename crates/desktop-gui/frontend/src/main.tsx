@@ -1,4 +1,4 @@
-import { StrictMode, useEffect, useRef, useState, type ReactNode } from "react";
+import { Component, StrictMode, useEffect, useRef, useState, type ErrorInfo, type KeyboardEvent, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -100,6 +100,7 @@ type EchoEvent = {
   telemetry?: DeviceTelemetry;
   quick_action?: QuickAction;
   action_success?: boolean;
+  received_at?: number;
 };
 
 const tabs: { id: View; label: string; icon: typeof Home24Regular }[] = [
@@ -159,6 +160,23 @@ const useStyles = makeStyles({
   panelTitle: { marginBottom: "12px", fontSize: "24px", fontWeight: 600 },
 });
 
+class AppErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error("Echo desktop renderer failed", error, info);
+  }
+
+  render() {
+    if (this.state.error) return <main className="renderer-error" role="alert"><h1>Echo needs to restart</h1><p>The desktop interface hit an unexpected error. Restart Echo to reconnect safely.</p><code>{this.state.error.message}</code></main>;
+    return this.props.children;
+  }
+}
+
 function App() {
   const styles = useStyles();
   const [view, setView] = useState<View>("overview");
@@ -166,15 +184,20 @@ function App() {
   const [events, setEvents] = useState<EchoEvent[]>([]);
   const [notifications, setNotifications] = useState<NotificationData[]>([]);
   const [pairing, setPairing] = useState<EchoEvent | null>(null);
+  const [pairingAction, setPairingAction] = useState<"confirm_pairing" | "reject_pairing" | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [telemetry, setTelemetry] = useState<DeviceTelemetry | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
+  const [pendingQuickAction, setPendingQuickAction] = useState<QuickAction | null>(null);
   const [pairingQr, setPairingQr] = useState<PairingQr | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [clipboardSync, setClipboardSyncState] = useState(
     () => window.localStorage.getItem("echo.clipboardSync") === "true",
   );
   const [clipboardSyncReady, setClipboardSyncReady] = useState(false);
+  const rejectPairingRef = useRef<HTMLButtonElement | null>(null);
+  const confirmPairingRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     void invoke<PairingQrTarget>("pairing_qr")
@@ -198,6 +221,7 @@ function App() {
       if (cancelled) cleanup(); else unlistenTelemetry = cleanup;
     });
     void listen<QuickActionResult>("echo://quick-action-result", (event) => {
+      setPendingQuickAction(null);
       if (event.payload.success) {
         setActionMessage(event.payload.message);
         setError(null);
@@ -208,10 +232,11 @@ function App() {
       if (cancelled) cleanup(); else unlistenAction = cleanup;
     });
     listen<EchoEvent>("echo://event", (event) => {
-      setEvents((current) => [event.payload, ...current].slice(0, 80));
-      if (event.payload.kind === "notification-posted" && event.payload.notification_id) {
-        const incoming: NotificationData = {
-          id: event.payload.notification_id,
+      const receivedEvent = { ...event.payload, received_at: Date.now() };
+      setEvents((current) => [receivedEvent, ...current].slice(0, 80));
+      if (receivedEvent.kind === "notification-posted" && receivedEvent.notification_id) {
+        const notification: NotificationData = {
+          id: receivedEvent.notification_id,
           package_name: event.payload.package_name ?? "",
           app_name: event.payload.app_name ?? event.payload.package_name ?? "Notification",
           title: event.payload.title ?? "",
@@ -221,7 +246,7 @@ function App() {
           can_reply: event.payload.can_reply ?? false,
           actions: event.payload.notification_actions ?? [],
         };
-        setNotifications((current) => newestNotificationsFirst([incoming, ...current.filter((item) => item.id !== incoming.id)]));
+        setNotifications((current) => newestNotificationsFirst([notification, ...current.filter((item) => item.id !== notification.id)]));
       }
       if (event.payload.kind === "notification-dismissed" && event.payload.notification_id) {
         setNotifications((current) => current.filter((item) => item.id !== event.payload.notification_id));
@@ -231,6 +256,11 @@ function App() {
       }
       if (event.payload.kind === "error" && !event.payload.path) setError(event.payload.message);
       if (event.payload.kind === "pairing-required") setPairing(event.payload);
+      if (event.payload.kind === "pairing-confirmed" || event.payload.kind === "pairing-rejected") {
+        setPairing(null);
+        setPairingAction(null);
+        setActionMessage(event.payload.kind === "pairing-confirmed" ? "Device pairing confirmed." : "Pairing request rejected.");
+      }
       if (event.payload.state) setStatus((current) => current ? { ...current, state: event.payload.state! } : current);
     }).then((cleanup) => {
       if (cancelled) cleanup(); else unlisten = cleanup;
@@ -267,7 +297,14 @@ function App() {
   }, [clipboardSync, clipboardSyncReady]);
 
   async function pair(action: "confirm_pairing" | "reject_pairing") {
-    try { await invoke(action); setPairing(null); } catch (reason) { setError(String(reason)); }
+    setPairingAction(action);
+    try {
+      await invoke(action);
+      setActionMessage(action === "confirm_pairing" ? "Confirming the pairing on Echo Phone…" : "Rejecting the pairing request…");
+    } catch (reason) {
+      setPairingAction(null);
+      setError(String(reason));
+    }
   }
 
   const connected = status?.state === "Connected";
@@ -286,10 +323,24 @@ function App() {
 
   async function runQuickAction(action: QuickAction) {
     setActionMessage(null);
+    setPendingQuickAction(action);
     try {
       await invoke("trigger_quick_action", { action });
     } catch (reason) {
+      setPendingQuickAction(null);
       setError(String(reason));
+    }
+  }
+
+  function handlePairingKeyDown(event: KeyboardEvent) {
+    if (!pairing || pairingAction) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      void pair("reject_pairing");
+    }
+    if (event.key === "Tab") {
+      event.preventDefault();
+      (event.shiftKey ? confirmPairingRef : rejectPairingRef).current?.focus();
     }
   }
 
@@ -304,38 +355,39 @@ function App() {
           state={status?.state ?? "Starting"}
           telemetry={telemetry}
           actionMessage={actionMessage}
+          pendingAction={pendingQuickAction}
           onRestart={() => void invoke<string>("restart_connection")
             .then(() => setError(null))
             .catch((reason) => setError(String(reason)))}
           onAction={(action) => void runQuickAction(action)}
         />
         <section className={styles.notifications}><RecentNotifications styles={styles} notifications={notifications} connected={connected} onError={setError} onRemove={(id) => setNotifications((current) => current.filter((item) => item.id !== id))} onClear={() => setNotifications([])} /></section>
-        <div className={styles.sidebarFooter}>
-          <Button appearance="subtle" icon={<Settings24Regular />} className={styles.footerButton} onClick={() => setView("settings")}>Settings</Button>
-          <Button appearance="subtle" icon={<QuestionCircle24Regular />} className={styles.footerButton} onClick={() => setView("help")}>Help &amp; Support</Button>
-        </div>
       </aside>
       <main className={styles.workspace}>
         <nav className={styles.tabs} aria-label="Echo sections">
           {tabs.map((tab) => { const Icon = tab.icon; return <button key={tab.id} className={`${styles.tab} ${view === tab.id ? styles.tabActive : ""}`} onClick={() => setView(tab.id)} aria-current={view === tab.id ? "page" : undefined}><Icon />{tab.label}</button>; })}
-          <Button appearance="subtle" icon={<MoreHorizontal24Regular />} aria-label="More options" className="more-button" />
+          <div className="more-menu-anchor">
+            <Button appearance="subtle" icon={<MoreHorizontal24Regular />} aria-label="More options" aria-expanded={moreOpen} aria-controls="more-options-menu" className="more-button" onClick={() => setMoreOpen((open) => !open)} />
+            {moreOpen && <div id="more-options-menu" className="more-menu" role="menu"><button role="menuitem" onClick={() => { setView("settings"); setMoreOpen(false); }}><Settings24Regular />Settings</button><button role="menuitem" onClick={() => { setView("help"); setMoreOpen(false); }}><QuestionCircle24Regular />Help &amp; support</button></div>}
+          </div>
         </nav>
         <div className={`${styles.content} content-shell`}>
           {error && <MessageBar intent="error" className="message"><MessageBarBody>{error}</MessageBarBody></MessageBar>}
-          {loading ? <div className="loading"><Spinner label="Starting Echo" /></div> : renderView(view, styles, status, events, connected, deviceId, setView, clipboardSync, setClipboardSyncState, pairingQr)}
+          {loading ? <div className="loading"><Spinner label="Starting Echo" /></div> : renderView(view, styles, status, events, connected, deviceId, setView, clipboardSync, setClipboardSyncState, pairingQr, telemetry)}
         </div>
       </main>
-      {pairing && <div className="pairing-overlay"><Card className="pairing-card"><div className="pairing-icon">!</div><Title1>Confirm this device</Title1><Text>Compare the code on both screens before trusting the connection.</Text><div className="pairing-code">{pairing.pairing_code}</div><Caption1>{pairing.fingerprint}</Caption1><div className="pairing-actions"><Button appearance="secondary" onClick={() => pair("reject_pairing")}>Reject</Button><Button appearance="primary" onClick={() => pair("confirm_pairing")}>Confirm</Button></div></Card></div>}
+      {pairing && <div className="pairing-overlay" role="presentation"><Card className="pairing-card" role="dialog" aria-modal="true" aria-labelledby="pairing-title" aria-describedby="pairing-description" onKeyDown={handlePairingKeyDown}><div className="pairing-icon" aria-hidden="true">!</div><Title1 id="pairing-title">Confirm this device</Title1><Text id="pairing-description">Compare this six-digit code with the code on Echo Phone. Only confirm when both codes match.</Text><div className="pairing-code" aria-label={`Pairing code ${pairing.pairing_code}`}>{pairing.pairing_code}</div><Caption1 className="pairing-fingerprint">Peer fingerprint: {pairing.fingerprint}</Caption1><div className="pairing-actions"><Button ref={rejectPairingRef} appearance="secondary" disabled={pairingAction !== null} onClick={() => void pair("reject_pairing")}>{pairingAction === "reject_pairing" ? "Rejecting…" : "Reject"}</Button><Button ref={confirmPairingRef} appearance="primary" autoFocus disabled={pairingAction !== null} onClick={() => void pair("confirm_pairing")}>{pairingAction === "confirm_pairing" ? "Confirming…" : "Confirm"}</Button></div></Card></div>}
     </FluentProvider>
   );
 }
 
-function DeviceStatusCard({ styles, connected, state, telemetry, actionMessage, onRestart, onAction }: {
+function DeviceStatusCard({ styles, connected, state, telemetry, actionMessage, pendingAction, onRestart, onAction }: {
   styles: ReturnType<typeof useStyles>;
   connected: boolean;
   state: string;
   telemetry: DeviceTelemetry | null;
   actionMessage: string | null;
+  pendingAction: QuickAction | null;
   onRestart: () => void;
   onAction: (action: QuickAction) => void;
 }) {
@@ -359,23 +411,24 @@ function DeviceStatusCard({ styles, connected, state, telemetry, actionMessage, 
       {telemetry && telemetry.sim_signals.length === 0 && <span className="sim-signal telemetry-muted"><CellularData124Regular /><small>No SIM signal</small></span>}
     </div>
     <div className="quick-actions">
-      <Button appearance="subtle" className={telemetry?.do_not_disturb_enabled ? "quick-action-selected" : undefined} icon={<Prohibited20Regular />} aria-label="Toggle Do Not Disturb" aria-pressed={telemetry?.do_not_disturb_enabled ?? false} title={telemetry?.do_not_disturb_enabled ? "Do Not Disturb is enabled" : "Do Not Disturb is disabled"} disabled={!connected} onClick={() => onAction("toggle_do_not_disturb")} />
-      <Button appearance="subtle" className={soundSelected ? "quick-action-selected" : undefined} icon={<Speaker220Regular />} aria-label="Cycle sound profile" aria-pressed={soundSelected} title={`Sound profile: ${telemetry?.sound_profile ?? "unknown"}`} disabled={!connected} onClick={() => onAction("cycle_sound_profile")} />
-      <Button appearance="subtle" className={telemetry?.media_playing ? "quick-action-selected" : undefined} icon={<MusicNote220Regular />} aria-label="Play or pause phone media" aria-pressed={telemetry?.media_playing ?? false} title={telemetry?.media_playing ? "Phone media is playing" : "Phone media is paused"} disabled={!connected} onClick={() => onAction("toggle_media_controls")} />
-      <Button appearance="subtle" className={telemetry?.find_phone_active ? "quick-action-selected" : undefined} icon={<Phone20Regular />} aria-label="Find my phone" aria-pressed={telemetry?.find_phone_active ?? false} title={telemetry?.find_phone_active ? "Find My Phone is ringing" : "Find My Phone is inactive"} disabled={!connected} onClick={() => onAction("find_my_phone")} />
+      <Button appearance="subtle" className={telemetry?.do_not_disturb_enabled ? "quick-action-selected" : undefined} icon={<Prohibited20Regular />} aria-label="Toggle Do Not Disturb" aria-pressed={telemetry?.do_not_disturb_enabled ?? false} title={telemetry?.do_not_disturb_enabled ? "Do Not Disturb is enabled" : "Do Not Disturb is disabled"} disabled={!connected || pendingAction !== null} onClick={() => onAction("toggle_do_not_disturb")} />
+      <Button appearance="subtle" className={soundSelected ? "quick-action-selected" : undefined} icon={<Speaker220Regular />} aria-label="Cycle sound profile" aria-pressed={soundSelected} title={`Sound profile: ${telemetry?.sound_profile ?? "unknown"}`} disabled={!connected || pendingAction !== null} onClick={() => onAction("cycle_sound_profile")} />
+      <Button appearance="subtle" className={telemetry?.media_playing ? "quick-action-selected" : undefined} icon={<MusicNote220Regular />} aria-label="Play or pause phone media" aria-pressed={telemetry?.media_playing ?? false} title={telemetry?.media_playing ? "Phone media is playing" : "Phone media is paused"} disabled={!connected || pendingAction !== null} onClick={() => onAction("toggle_media_controls")} />
+      <Button appearance="subtle" className={telemetry?.find_phone_active ? "quick-action-selected" : undefined} icon={<Phone20Regular />} aria-label="Find my phone" aria-pressed={telemetry?.find_phone_active ?? false} title={telemetry?.find_phone_active ? "Find My Phone is ringing" : "Find My Phone is inactive"} disabled={!connected || pendingAction !== null} onClick={() => onAction("find_my_phone")} />
     </div>
+    {pendingAction && <Caption1 className="quick-action-result" role="status">Sending command to Echo Phone…</Caption1>}
     {actionMessage && <Caption1 className="quick-action-result">{actionMessage}</Caption1>}
   </div>;
 }
 
-function renderView(view: View, styles: ReturnType<typeof useStyles>, status: Status | null, events: EchoEvent[], connected: boolean, deviceId: string, setView: (view: View) => void, clipboardSync: boolean, setClipboardSync: (enabled: boolean) => void, pairingQr: PairingQr | null) {
+function renderView(view: View, styles: ReturnType<typeof useStyles>, status: Status | null, events: EchoEvent[], connected: boolean, deviceId: string, setView: (view: View) => void, clipboardSync: boolean, setClipboardSync: (enabled: boolean) => void, pairingQr: PairingQr | null, telemetry: DeviceTelemetry | null) {
   if (view === "files") return <FilesView styles={styles} connected={connected} events={events} />;
   if (view === "messages") return <MessagesView styles={styles} connected={connected} />;
   if (view === "calls") return <CallsView styles={styles} connected={connected} />;
   if (view === "activity") return <ActivityView styles={styles} events={events} />;
-  if (view === "settings") return <SimplePanel styles={styles} title="Settings"><div className="setting-row"><Text>Desktop device ID</Text><Caption1>{status?.device_id ?? "Unavailable"}</Caption1></div><div className="setting-row"><Text>Certificate fingerprint</Text><Caption1 className="fingerprint">{status?.fingerprint ?? "Unavailable"}</Caption1></div><PairingQrCard qr={pairingQr} /><div className="setting-row clipboard-setting"><div><Text weight="semibold">Cross-device copy and paste</Text><Caption1>Synchronize plain text while Echo is connected.</Caption1></div><Switch checked={clipboardSync} onChange={(_, data) => setClipboardSync(data.checked)} /></div><div className="clipboard-help"><Clipboard20Regular /><div><Text weight="semibold">Android background access</Text><Caption1>Android 10+ may restrict background clipboard reads and writes. For a development device, run both commands and restart Echo on the phone:</Caption1><code>adb shell appops set --uid com.echo.android READ_CLIPBOARD allow{"\n"}adb shell appops set --uid com.echo.android WRITE_CLIPBOARD allow</code><Caption1>Availability still depends on the Android build and OEM policy.</Caption1></div></div></SimplePanel>;
-  if (view === "help") return <SimplePanel styles={styles} title="Help & Support">Echo connects to your phone over the local Wi-Fi network. Pairing always requires confirmation on both devices.</SimplePanel>;
-  return <OverviewView styles={styles} events={events} connected={connected} deviceId={deviceId} onOpenFiles={() => setView("files")} />;
+  if (view === "settings") return <SettingsView styles={styles} status={status} clipboardSync={clipboardSync} setClipboardSync={setClipboardSync} pairingQr={pairingQr} />;
+  if (view === "help") return <HelpView styles={styles} status={status} connected={connected} />;
+  return <OverviewView styles={styles} events={events} connected={connected} deviceId={deviceId} telemetry={telemetry} onOpenFiles={() => setView("files")} />;
 }
 
 function PairingQrCard({ qr }: { qr: PairingQr | null }) {
@@ -389,8 +442,13 @@ function PairingQrCard({ qr }: { qr: PairingQr | null }) {
   </section>;
 }
 
-function OverviewView({ styles, events, connected, deviceId, onOpenFiles }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[]; connected: boolean; deviceId: string; onOpenFiles: () => void }) {
-  return <div className="tab-scroll"><section className={styles.hero}><div className="connection-illustration" aria-hidden="true"><div className="monitor"><div /></div><div className="connection-dots"><i /><i /><i /></div><div className="phone"><span /><b /></div></div><h2 className={styles.heroTitle}>{connected ? "Echo Phone is connected" : "Waiting for Echo Phone"}</h2><Text className={styles.heroText}>{connected ? "Your phone is ready. Open files, check messages, or see recent activity from your device." : "Keep Echo open while the connection is being established."}</Text><Button icon={<FolderOpen24Regular />} className={styles.primaryAction} onClick={onOpenFiles}>Open files</Button></section><div className="overview-device"><div className="device-footer"><span>Device {deviceId}</span><span>Wi-Fi</span></div></div><section className={styles.section}><h3 className={styles.sectionTitle}>Recent activity</h3><ActivityList styles={styles} events={events} /></section><section className={styles.section}><h3 className={styles.sectionTitle}>Now playing</h3><Text className={styles.muted}>No media playing on Echo Phone.</Text></section></div>;
+function OverviewView({ styles, events, connected, deviceId, telemetry, onOpenFiles }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[]; connected: boolean; deviceId: string; telemetry: DeviceTelemetry | null; onOpenFiles: () => void }) {
+  const mediaSummary = !connected
+    ? "Connect Echo Phone to see its current media state."
+    : telemetry?.media_playing
+      ? "Media is currently playing on Echo Phone. Use the media control in the device panel to pause it."
+      : "No media is playing on Echo Phone.";
+  return <div className="tab-scroll"><section className={styles.hero}><div className="connection-illustration" aria-hidden="true"><div className="monitor"><div /></div><div className="connection-dots"><i /><i /><i /></div><div className="phone"><span /><b /></div></div><h2 className={styles.heroTitle}>{connected ? "Echo Phone is connected" : "Waiting for Echo Phone"}</h2><Text className={styles.heroText}>{connected ? "Your phone is ready. Open files, check messages, or see recent activity from your device." : "Keep Echo open while the connection is being established."}</Text><Button icon={<FolderOpen24Regular />} className={styles.primaryAction} onClick={onOpenFiles}>Open files</Button></section><div className="overview-device"><div className="device-footer"><span>Device {deviceId}</span><span>{telemetry?.wifi_connected ? "Wi-Fi connected" : "Network status unavailable"}</span></div></div><section className={styles.section}><h3 className={styles.sectionTitle}>Recent activity</h3><ActivityList styles={styles} events={events} /></section><section className={styles.section}><h3 className={styles.sectionTitle}>Now playing</h3><Text className={styles.muted}>{mediaSummary}</Text></section></div>;
 }
 
 type RemotePath = string & { readonly __remotePath: unique symbol };
@@ -425,7 +483,7 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [thumbnail, setThumbnail] = useState<string | null>(null);
-  const [transfer, setTransfer] = useState<{ id?: string; name?: string; done: number; total: number; paused: boolean } | null>(null);
+  const [transfer, setTransfer] = useState<{ id?: string; name?: string; done: number; total: number; paused: boolean; startedAt: number; sampleAt: number; sampleBytes: number; bytesPerSecond?: number } | null>(null);
   const activeTransferId = useRef<string | null>(null);
   const canceledTransferIds = useRef<Set<string>>(new Set());
   const [pushBusy, setPushBusy] = useState(false);
@@ -479,7 +537,8 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
     }
     setPushBusy(true);
     activeTransferId.current = null;
-    setTransfer({ name: fileName, done: 0, total: 0, paused: false });
+    const now = Date.now();
+    setTransfer({ name: fileName, done: 0, total: 0, paused: false, startedAt: now, sampleAt: now, sampleBytes: 0 });
     setMessage(null);
     try {
       await invoke("push_file", { path: localPath, remotePath: target });
@@ -580,12 +639,24 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
     const progress = latestTransferEvent?.kind === "transfer-progress" ? latestTransferEvent : undefined;
     if (progress?.transfer_id && progress.bytes_done !== undefined && progress.bytes_total !== undefined && activeTransferId.current === progress.transfer_id && !canceledTransferIds.current.has(progress.transfer_id)) {
       activeTransferId.current = progress.transfer_id ?? null;
-      setTransfer((current) => ({ id: progress.transfer_id, name: current?.name, done: progress.bytes_done!, total: progress.bytes_total!, paused: current?.paused ?? false }));
+      setTransfer((current) => {
+        const now = Date.now();
+        const sampleAt = current?.sampleAt ?? now;
+        const sampleBytes = current?.sampleBytes ?? 0;
+        const elapsedSeconds = Math.max((now - sampleAt) / 1000, 0.001);
+        const bytesPerSecond = progress.bytes_done! >= sampleBytes
+          ? (progress.bytes_done! - sampleBytes) / elapsedSeconds
+          : current?.bytesPerSecond;
+        return { id: progress.transfer_id, name: current?.name, done: progress.bytes_done!, total: progress.bytes_total!, paused: current?.paused ?? false, startedAt: current?.startedAt ?? now, sampleAt: now, sampleBytes: progress.bytes_done!, bytesPerSecond };
+      });
     }
     const started = latestTransferEvent?.kind === "transfer-started" ? latestTransferEvent : undefined;
     if (started?.transfer_id) {
       activeTransferId.current = started.transfer_id;
-      setTransfer((current) => ({ id: started.transfer_id, name: started.path ?? current?.name, done: 0, total: started.bytes_total ?? current?.total ?? 0, paused: current?.paused ?? false }));
+      setTransfer((current) => {
+        const now = Date.now();
+        return { id: started.transfer_id, name: started.path ?? current?.name, done: 0, total: started.bytes_total ?? current?.total ?? 0, paused: current?.paused ?? false, startedAt: current?.startedAt ?? now, sampleAt: now, sampleBytes: 0 };
+      });
     }
     const complete = latestTransferEvent?.kind === "transfer-complete" ? latestTransferEvent : undefined;
     if (complete && complete.transfer_id && !canceledTransferIds.current.has(complete.transfer_id) && activeTransferId.current === complete.transfer_id) {
@@ -621,13 +692,13 @@ function FilesView({ styles, connected, events }: { styles: ReturnType<typeof us
     {message && <MessageBar intent={message.startsWith("File uploaded successfully") || message.startsWith("pull started") || message.startsWith("Transfer complete") ? "success" : "error"} className="message"><MessageBarBody>{message}</MessageBarBody><Button className="message-dismiss" appearance="subtle" icon={<Dismiss24Regular />} aria-label="Dismiss message" title="Dismiss message" onClick={() => setMessage(null)} /></MessageBar>}
     {thumbnail && <div className="thumbnail-preview"><Button className="preview-close" appearance="subtle" icon={<Dismiss24Regular />} aria-label="Close preview" title="Close preview" onClick={() => setThumbnail(null)} /><img src={thumbnail} alt="Remote file preview" /></div>}
     <div className={`file-table${dropActive ? " drop-active" : ""}`} role="table" aria-label="Remote files">
-      <div className="file-row file-heading" role="row"><span>Name</span><span>Size</span><span>Modified</span><span>Actions</span></div>
-      <div className="file-table-body">
-        {entries.map((entry) => { const target = childRemotePath(currentPath, entry.name); return <div className="file-row" role="row" key={entry.name}><button className="file-name" onClick={() => navigateToEntry(entry)} onDoubleClick={() => { if (target && !entry.is_dir) void downloadRemote(target); }}>{entry.is_dir ? <Folder24Regular /> : <DocumentFolder24Regular />}{entry.name}</button><span>{entry.is_dir ? "Folder" : formatBytes(entry.size_bytes)}</span><span>{formatDate(entry.modified_unix)}</span><span className="file-actions">{target && !entry.is_dir && <><Button appearance="primary" icon={<ArrowDownload24Regular />} onClick={() => void downloadRemote(target)}>Download</Button><Button appearance="subtle" onClick={() => void requestThumbnail(target)}>Preview</Button></>}</span></div>; })}
+      <div role="rowgroup"><div className="file-row file-heading" role="row"><span role="columnheader">Name</span><span role="columnheader">Size</span><span role="columnheader">Modified</span><span role="columnheader">Actions</span></div></div>
+      <div className="file-table-body" role="rowgroup">
+        {entries.map((entry) => { const target = childRemotePath(currentPath, entry.name); return <div className="file-row" role="row" key={entry.name}><span role="cell"><button className="file-name" onClick={() => navigateToEntry(entry)} onDoubleClick={() => { if (target && !entry.is_dir) void downloadRemote(target); }}>{entry.is_dir ? <Folder24Regular /> : <DocumentFolder24Regular />}{entry.name}</button></span><span role="cell">{entry.is_dir ? "Folder" : formatBytes(entry.size_bytes)}</span><span role="cell">{formatDate(entry.modified_unix)}</span><span role="cell" className="file-actions">{target && !entry.is_dir && <><Button appearance="primary" icon={<ArrowDownload24Regular />} onClick={() => void downloadRemote(target)}>Download</Button><Button appearance="subtle" onClick={() => void requestThumbnail(target)}>Preview</Button></>}</span></div>; })}
       </div>
       {!busy && entries.length === 0 && <div className="file-empty">This folder is empty or has not been loaded yet.</div>}
     </div>
-    {transfer && <div className="transfer-status"><div className="transfer-copy"><span>{transfer.name ? `${transfer.name} - ` : ""}{transfer.total ? `Transfer ${transfer.paused ? "paused" : "in progress"}: ${formatBytes(transfer.done)} / ${formatBytes(transfer.total)}` : "Negotiating transfer..."}</span>{transfer.total ? <ProgressBar value={Math.min(transfer.done / transfer.total, 1)} /> : <ProgressBar />}</div><span className="transfer-controls"><Button appearance="subtle" icon={transfer.paused ? <Play24Regular /> : <Pause24Regular />} aria-label={transfer.paused ? "Continue transfer" : "Pause transfer"} title={transfer.paused ? "Continue transfer" : "Pause transfer"} onClick={() => void controlTransfer(transfer.paused ? "resume_transfer" : "pause_transfer")} /><Button appearance="subtle" icon={<Dismiss24Regular />} aria-label="Cancel transfer" title="Cancel transfer" onClick={() => void controlTransfer("cancel_transfer")} /></span></div>}
+    {transfer && <div className="transfer-status"><div className="transfer-copy"><span>{transfer.name ? `${transfer.name} - ` : ""}{transfer.total ? `${transfer.paused ? "Paused" : "Sending to phone"}: ${formatBytes(transfer.done)} / ${formatBytes(transfer.total)}` : "Negotiating transfer..."}</span>{transfer.total && !transfer.paused && <small>{formatTransferRate(transfer.bytesPerSecond)}{transfer.bytesPerSecond && transfer.done < transfer.total ? ` · About ${formatTransferEta((transfer.total - transfer.done) / transfer.bytesPerSecond)} remaining` : ""}</small>}{transfer.total ? <ProgressBar value={Math.min(transfer.done / transfer.total, 1)} /> : <ProgressBar />}</div><span className="transfer-controls"><Button appearance="subtle" icon={transfer.paused ? <Play24Regular /> : <Pause24Regular />} aria-label={transfer.paused ? "Continue transfer" : "Pause transfer"} title={transfer.paused ? "Continue transfer" : "Pause transfer"} onClick={() => void controlTransfer(transfer.paused ? "resume_transfer" : "pause_transfer")} /><Button appearance="subtle" icon={<Dismiss24Regular />} aria-label="Cancel transfer" title="Cancel transfer" onClick={() => void controlTransfer("cancel_transfer")} /></span></div>}
   </section>;
 
   async function controlTransfer(command: "pause_transfer" | "resume_transfer" | "cancel_transfer") {
@@ -665,6 +736,18 @@ function formatBytes(bytes: number) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function formatTransferRate(bytesPerSecond?: number) {
+  if (!bytesPerSecond || !Number.isFinite(bytesPerSecond)) return "Calculating speed…";
+  return `${formatBytes(bytesPerSecond)}/s`;
+}
+
+function formatTransferEta(seconds: number) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "a moment";
+  if (seconds < 60) return `${Math.ceil(seconds)}s`;
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}m ${Math.ceil(seconds % 60)}s`;
+}
+
 function formatDate(timestamp: number) {
   if (!timestamp) return "-";
   return new Date(timestamp * 1000).toLocaleDateString();
@@ -675,8 +758,18 @@ function formatTime(timestamp: number) {
   return new Date(timestamp * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+function formatRelativeTime(timestamp?: number) {
+  if (!timestamp) return "Just now";
+  const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  if (seconds < 10) return "Just now";
+  if (seconds < 60) return `${seconds}s ago`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ago`;
+  return `${Math.floor(minutes / 60)}h ago`;
+}
+
 function newestNotificationsFirst(notifications: NotificationData[]) {
-  return [...notifications].sort((left, right) => right.timestamp_unix - left.timestamp_unix);
+  return [...notifications].sort((left, right) => right.timestamp_unix - left.timestamp_unix).slice(0, 50);
 }
 
 function mergeSmsThreads(current: SmsThreadSummary[], incoming: SmsThreadSummary[]) {
@@ -986,11 +1079,14 @@ function CallsView({ styles, connected }: { styles: ReturnType<typeof useStyles>
   const [calls, setCalls] = useState<CallLogEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [callScrollTop, setCallScrollTop] = useState(0);
+  const [filter, setFilter] = useState<"all" | CallLogEntry["direction"]>("all");
   const callRowHeight = 96;
   const overscan = 6;
   const visibleRows = 12;
+  const filteredCalls = filter === "all" ? calls : calls.filter((call) => call.direction === filter);
   const firstVisibleCall = Math.max(0, Math.floor(callScrollTop / callRowHeight) - overscan);
-  const lastVisibleCall = Math.min(calls.length, firstVisibleCall + visibleRows + overscan * 2);
+  const lastVisibleCall = Math.min(filteredCalls.length, firstVisibleCall + visibleRows + overscan * 2);
+  const missedCalls = calls.filter((call) => call.direction === "missed").length;
   useEffect(() => {
     let cancelled = false;
     let refreshInFlight = false;
@@ -1039,61 +1135,98 @@ function CallsView({ styles, connected }: { styles: ReturnType<typeof useStyles>
     };
   }, [connected]);
   return <div className="tab-scroll"><section className={`${styles.panel} calls-panel`}>
-    <div className="productivity-header"><div><h2 className={styles.panelTitle}>Calls</h2><Text className={styles.muted}>Call history from Echo Phone.</Text></div></div>
+    <div className="productivity-header"><div><h2 className={styles.panelTitle}>Calls</h2><Text className={styles.muted}>A private, read-only call history from Echo Phone.</Text></div></div>
     {error && <MessageBar intent="error" className="message"><MessageBarBody>{error}</MessageBarBody></MessageBar>}
     <div className="calls-layout">
       <div className="call-log-container">
-        <div className="call-list calls-list-scroll" onScroll={(event) => setCallScrollTop(event.currentTarget.scrollTop)}>
-          <div className="call-list-inner" style={{ height: `${Math.max(calls.length * callRowHeight, 1)}px` }}>{calls.slice(firstVisibleCall, lastVisibleCall).map((call, offset) => { const index = firstVisibleCall + offset; return <div className={`call-row${call.direction === "missed" ? " missed" : ""}`} style={{ top: `${index * callRowHeight}px` }} key={`${call.number}-${call.timestamp_unix}-${index}`}><div><strong>{call.contact_name || call.number || "Unknown number"}</strong>{call.contact_name && <span className="call-number">{call.number}</span>}<span>{call.direction === "missed" ? "Missed call" : call.direction === "outgoing" ? `Outgoing call · ${call.duration_seconds}s` : `Incoming call · ${call.duration_seconds}s`}</span></div><small>{formatDate(call.timestamp_unix)}</small></div>; })}</div>
-          {calls.length === 0 && <div className="file-empty">No call history.</div>}
+        <div className="call-log-header"><div className="call-filters" aria-label="Filter call history">{(["all", "missed", "incoming", "outgoing"] as const).map((item) => <Button key={item} appearance={filter === item ? "primary" : "subtle"} size="small" aria-pressed={filter === item} onClick={() => { setFilter(item); setCallScrollTop(0); }}>{item === "all" ? "All calls" : item[0].toUpperCase() + item.slice(1)}</Button>)}</div><Caption1>{filteredCalls.length} {filteredCalls.length === 1 ? "call" : "calls"}</Caption1></div>
+        <div className="call-list calls-list-scroll" role="list" aria-label="Call history" onScroll={(event) => setCallScrollTop(event.currentTarget.scrollTop)}>
+          <div className="call-list-inner" style={{ height: `${Math.max(filteredCalls.length * callRowHeight, 1)}px` }}>{filteredCalls.slice(firstVisibleCall, lastVisibleCall).map((call, offset) => { const index = firstVisibleCall + offset; return <div className={`call-row${call.direction === "missed" ? " missed" : ""}`} role="listitem" style={{ top: `${index * callRowHeight}px` }} key={`${call.number}-${call.timestamp_unix}-${index}`}><div><strong>{call.contact_name || call.number || "Unknown number"}</strong>{call.contact_name && <span className="call-number">{call.number}</span>}<span>{call.direction === "missed" ? "Missed call" : call.direction === "outgoing" ? `Outgoing call · ${call.duration_seconds}s` : `Incoming call · ${call.duration_seconds}s`}</span></div><small>{formatDate(call.timestamp_unix)}</small></div>; })}</div>
+          {filteredCalls.length === 0 && <div className="file-empty">{calls.length === 0 ? "No call history has been synchronized yet." : "No calls match this filter."}</div>}
         </div>
       </div>
-      <Card className="dialer-skeleton">
+      <Card className="call-summary">
         <Call24Filled className="dialer-icon" />
-        <Text weight="semibold">Dialing and answering calls coming soon.</Text>
-        <Button disabled>Make a call</Button>
+        <Text weight="semibold">Call history at a glance</Text>
+        <div className="call-summary-metrics"><span><strong>{calls.length}</strong> synced calls</span><span><strong>{missedCalls}</strong> missed calls</span></div>
+        <Text size={200}>Echo does not answer, place, or record calls. It keeps the controls on your phone and gives you a private view of the history you already have.</Text>
+        <Caption1>{connected ? "Live updates are enabled while Echo Phone is connected." : "Reconnect Echo Phone to refresh this history."}</Caption1>
       </Card>
     </div>
   </section></div>;
 }
 
-function ActivityView({ styles, events }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[] }) { return <div className="tab-scroll"><section><h2 className={styles.panelTitle}>Activity</h2><ActivityList styles={styles} events={events} /></section></div>; }
-function ActivityList({ styles, events }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[] }) { return <div className={styles.activity}>{events.slice(0, 8).map((event, index) => { const item = activityItem(event); const Icon = item.icon; return <div className={styles.activityRow} key={`${event.message}-${index}`}><div className={styles.activityIcon}><Icon /></div><div className={styles.activityCopy}><span className={styles.activityTitle}>{item.title}</span><span className={styles.activityDetail}>{item.detail}</span></div><span className={styles.activityTime}>{index === 0 ? "Just now" : `${index} min ago`}</span></div>; })}{events.length === 0 && <Caption1 className={styles.muted}>Nothing new</Caption1>}</div>; }
+function ActivityView({ styles, events }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[] }) { return <div className="tab-scroll"><section><h2 className={styles.panelTitle}>Activity</h2><Text className={styles.muted}>Recent connection, phone, and transfer activity for this Echo session.</Text><ActivityList styles={styles} events={events} /></section></div>; }
+function ActivityList({ styles, events, limit = 8 }: { styles: ReturnType<typeof useStyles>; events: EchoEvent[]; limit?: number }) { return <div className={styles.activity}>{events.slice(0, limit).map((event, index) => { const item = activityItem(event); const Icon = item.icon; return <div className={styles.activityRow} key={`${event.message}-${event.received_at ?? index}`}><div className={styles.activityIcon}><Icon /></div><div className={styles.activityCopy}><span className={styles.activityTitle}>{item.title}</span><span className={styles.activityDetail}>{item.detail}</span></div><span className={styles.activityTime}>{formatRelativeTime(event.received_at)}</span></div>; })}{events.length === 0 && <Caption1 className={styles.muted}>Nothing new</Caption1>}</div>; }
 function RecentNotifications({ styles, notifications, connected, onError, onRemove, onClear }: { styles: ReturnType<typeof useStyles>; notifications: NotificationData[]; connected: boolean; onError: (message: string) => void; onRemove: (id: string) => void; onClear: () => void }) {
-  async function clearAll() {
-    try { await invoke("clear_notifications"); onClear(); } catch (reason) { onError(String(reason)); }
+  const [clearing, setClearing] = useState(false);
+  const [scrolling, setScrolling] = useState(false);
+  const scrollIdleTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => {
+    if (scrollIdleTimer.current !== undefined) window.clearTimeout(scrollIdleTimer.current);
+  }, []);
+  function showScrollbar() {
+    setScrolling(true);
+    if (scrollIdleTimer.current !== undefined) window.clearTimeout(scrollIdleTimer.current);
+    scrollIdleTimer.current = window.setTimeout(() => setScrolling(false), 700);
   }
-  return <><div className="notification-section-header"><span className={styles.sectionLabel}>Recent notifications</span>{notifications.length > 0 && <Button appearance="subtle" size="small" disabled={!connected} onClick={clearAll}>Clear all</Button>}</div>{notifications.length === 0 ? <p className={styles.empty}>Nothing new</p> : <div className={styles.notificationList}>{notifications.map((notification) => <NotificationCard key={notification.id} styles={styles} notification={notification} connected={connected} onError={onError} onRemove={onRemove} />)}</div>}</>;
+  async function clearAll() {
+    setClearing(true);
+    try { await invoke("clear_notifications"); onClear(); } catch (reason) { onError(String(reason)); } finally { setClearing(false); }
+  }
+  return <><div className="notification-section-header"><span className={styles.sectionLabel}>Recent notifications</span>{notifications.length > 0 && <Button appearance="subtle" size="small" disabled={!connected || clearing} onClick={() => void clearAll()}>{clearing ? "Clearing…" : "Clear all"}</Button>}</div>{notifications.length === 0 ? <p className={styles.empty}>Nothing new</p> : <div className={`${styles.notificationList} notification-list ${scrolling ? "is-scrolling" : ""}`} onScroll={showScrollbar}>{notifications.map((notification) => <NotificationCard key={notification.id} styles={styles} notification={notification} connected={connected} onError={onError} onRemove={onRemove} />)}</div>}</>;
 }
 
 function NotificationCard({ styles, notification, connected, onError, onRemove }: { styles: ReturnType<typeof useStyles>; notification: NotificationData; connected: boolean; onError: (message: string) => void; onRemove: (id: string) => void }) {
   const [reply, setReply] = useState("");
+  const [pending, setPending] = useState(false);
   async function run(command: string, args: Record<string, unknown>) {
-    try { await invoke(command, args); } catch (reason) { onError(String(reason)); }
+    setPending(true);
+    try { await invoke(command, args); return true; } catch (reason) { onError(String(reason)); return false; } finally { setPending(false); }
   }
   async function sendReply() {
     if (!reply.trim()) return;
-    await run("reply_notification", { id: notification.id, text: reply });
-    setReply("");
+    if (await run("reply_notification", { id: notification.id, text: reply })) setReply("");
   }
   async function dismiss() {
+    setPending(true);
     try { await invoke("dismiss_notification", { id: notification.id }); onRemove(notification.id); }
-    catch (reason) { onError(String(reason)); }
+    catch (reason) { onError(String(reason)); } finally { setPending(false); }
   }
   return <Card className={styles.notificationCard}>
     <div className={styles.notificationHeader}>
       {notification.app_icon_base64 ? <img className={styles.notificationIcon} src={`data:image/png;base64,${notification.app_icon_base64}`} alt="" /> : <div className={`${styles.notificationIcon} notification-icon-placeholder`} aria-hidden="true">{notification.app_name.slice(0, 1).toUpperCase()}</div>}
       <span className={styles.notificationHeaderText}>{notification.app_name}</span>
       <span className={styles.notificationTime}>{formatTime(notification.timestamp_unix)}</span>
-      <Button appearance="subtle" size="small" icon={<Dismiss24Regular />} disabled={!connected} aria-label="Dismiss notification" title="Dismiss notification" onClick={dismiss} />
+      <Button appearance="subtle" size="small" icon={<Dismiss24Regular />} disabled={!connected || pending} aria-label="Dismiss notification" title="Dismiss notification" onClick={() => void dismiss()} />
     </div>
     {notification.title && <span className={styles.notificationTitle}>{notification.title}</span>}
     {notification.body && <span className={styles.notificationBody}>{notification.body}</span>}
-    {notification.can_reply && <div className={styles.notificationReply}><Input className="notification-reply-input" value={reply} placeholder="Enter a message" disabled={!connected} onChange={(_, data) => setReply(data.value)} onKeyDown={(event) => { if (event.key === "Enter") void sendReply(); }} contentAfter={<Button appearance="transparent" size="small" icon={<Send20Filled />} disabled={!connected || !reply.trim()} aria-label="Send reply" title="Send reply" onClick={sendReply} />} /></div>}
-    {notification.actions.length > 0 && <div className={styles.notificationActions}>{notification.actions.map((action) => <Button key={action.action_id} size="small" appearance="outline" disabled={!connected} onClick={() => run("execute_notification_action", { id: notification.id, actionId: action.action_id })}>{action.title}</Button>)}</div>}
+    {notification.can_reply && <div className={styles.notificationReply}><Input className="notification-reply-input" value={reply} placeholder="Enter a message" disabled={!connected || pending} onChange={(_, data) => setReply(data.value)} onKeyDown={(event) => { if (event.key === "Enter") void sendReply(); }} contentAfter={<Button appearance="transparent" size="small" icon={<Send20Filled />} disabled={!connected || pending || !reply.trim()} aria-label="Send reply" title="Send reply" onClick={() => void sendReply()} />} /></div>}
+    {notification.actions.length > 0 && <div className={styles.notificationActions}>{notification.actions.map((action) => <Button key={action.action_id} size="small" appearance="outline" disabled={!connected || pending} onClick={() => void run("execute_notification_action", { id: notification.id, actionId: action.action_id })}>{action.title}</Button>)}</div>}
   </Card>;
 }
-function SimplePanel({ styles, title, children }: { styles: ReturnType<typeof useStyles>; title: string; children: ReactNode }) { return <section className={styles.panel}><h2 className={styles.panelTitle}>{title}</h2><Text className={styles.muted}>{children}</Text></section>; }
+function SettingsView({ styles, status, clipboardSync, setClipboardSync, pairingQr }: { styles: ReturnType<typeof useStyles>; status: Status | null; clipboardSync: boolean; setClipboardSync: (enabled: boolean) => void; pairingQr: PairingQr | null }) {
+  return <div className="tab-scroll"><section className={styles.panel}>
+    <h2 className={styles.panelTitle}>Settings</h2>
+    <Text className={styles.muted}>Control how this PC identifies itself and how Echo shares information with your phone.</Text>
+    <div className="settings-group"><h3>Desktop identity</h3><div className="setting-row"><Text>Connection status</Text><Caption1>{status?.state ?? "Starting"}</Caption1></div><div className="setting-row"><Text>Desktop device ID</Text><Caption1>{status?.device_id ?? "Unavailable"}</Caption1></div><div className="setting-row"><Text>Certificate fingerprint</Text><Caption1 className="fingerprint">{status?.fingerprint ?? "Unavailable"}</Caption1></div></div>
+    <div className="settings-group"><h3>Pair a phone</h3><Text className={styles.muted}>On Echo Phone, choose Add a new PC and scan this code. Always compare the six-digit code before confirming a pairing.</Text><PairingQrCard qr={pairingQr} /></div>
+    <div className="settings-group"><h3>Clipboard</h3><div className="setting-row clipboard-setting"><div><Text weight="semibold">Cross-device copy and paste</Text><Caption1>Synchronize plain text only while Echo Phone is connected.</Caption1></div><Switch checked={clipboardSync} onChange={(_, data) => setClipboardSync(data.checked)} /></div><div className="clipboard-help"><Clipboard20Regular /><div><Text weight="semibold">Android background access</Text><Caption1>Android 10+ may restrict background clipboard reads and writes. For a development device, run both commands and restart Echo on the phone:</Caption1><code>adb shell appops set --uid com.echo.android READ_CLIPBOARD allow{"\n"}adb shell appops set --uid com.echo.android WRITE_CLIPBOARD allow</code><Caption1>Availability still depends on the Android build and OEM policy.</Caption1></div></div></div>
+  </section></div>;
+}
+
+function HelpView({ styles, status, connected }: { styles: ReturnType<typeof useStyles>; status: Status | null; connected: boolean }) {
+  return <div className="tab-scroll"><section className={styles.panel}>
+    <h2 className={styles.panelTitle}>Help &amp; support</h2>
+    <Text className={styles.muted}>A concise guide to getting a reliable and secure Echo connection.</Text>
+    <div className="help-grid">
+      <Card className="help-card"><h3>Connection</h3><ol><li>Keep both devices on the same local network.</li><li>Open Echo on your phone and allow its foreground service to run.</li><li>Use the connection status in the sidebar to see discovery, connection, or reconnecting state.</li></ol><Caption1>Current desktop state: {status?.state ?? "Starting"}</Caption1></Card>
+      <Card className="help-card"><h3>Pairing safely</h3><ol><li>Start pairing from Echo Phone.</li><li>Compare the six-digit code on both devices.</li><li>Confirm only when the codes match; reject anything unexpected.</li></ol><Caption1>Pairing uses a trusted-device check, not just your Wi-Fi network.</Caption1></Card>
+      <Card className="help-card"><h3>What Echo can do</h3><p>Browse and transfer files, show notifications, sync supported SMS and call history, offer phone quick actions, and optionally synchronize plain-text clipboard data.</p><Caption1>{connected ? "Echo Phone is connected and ready for supported actions." : "Reconnect Echo Phone before requesting live data."}</Caption1></Card>
+    </div>
+  </section></div>;
+}
 
 function activityItem(event: EchoEvent) {
   if (event.kind === "sms-threads") return { icon: Chat24Regular, title: "Messages updated", detail: event.message };
@@ -1113,4 +1246,4 @@ function activityItem(event: EchoEvent) {
   return { icon: Chat24Regular, title: "Echo activity", detail: event.message.replace(/^.*?\}\s*/, "") || "An event was received." };
 }
 
-createRoot(document.getElementById("root")!).render(<StrictMode><App /></StrictMode>);
+createRoot(document.getElementById("root")!).render(<StrictMode><AppErrorBoundary><App /></AppErrorBoundary></StrictMode>);
