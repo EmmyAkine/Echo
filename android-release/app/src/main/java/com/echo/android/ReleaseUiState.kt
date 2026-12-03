@@ -19,7 +19,7 @@ data class ReleaseUiState(
     val selectedFileName: String? = null,
     val transferProgress: Int = 0,
     val transferActive: Boolean = false,
-    val transferHistory: List<String> = emptyList(),
+    val transferHistory: List<ReceivedFile> = emptyList(),
     val serviceRunning: Boolean = false,
     val autoStartEnabled: Boolean = false,
     val darkMode: Boolean = true,
@@ -41,6 +41,13 @@ data class TrustedPc(
     val displayName: String,
     val deviceId: String?,
     val pairedAt: Long,
+)
+
+data class ReceivedFile(
+    val displayName: String,
+    val absolutePath: String,
+    val sizeBytes: Long,
+    val completedAt: Long,
 )
 
 enum class ReleaseScreen(val label: String) {

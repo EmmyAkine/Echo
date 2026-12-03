@@ -4,22 +4,29 @@
 //! contributors without requiring them to read the application bootstrap.
 
 use super::*;
+use crate::storage::{persist_clipboard_sync_setting, DeviceFeatureSettings, DesktopSettings};
+use std::collections::VecDeque;
 
 pub(crate) async fn run_runtime(
     core: Arc<EchoApp>,
     status: Arc<Mutex<ConnectionState>>,
+    connected_device_name: Arc<Mutex<Option<String>>>,
+    connected_device_id: Arc<Mutex<Option<Uuid>>>,
     pending_pairing: Arc<Mutex<Option<UiEvent>>>,
     notifications: Arc<NotificationStore>,
     productivity: Arc<ProductivityStore>,
     clipboard_enabled: Arc<AtomicBool>,
+    clipboard_configured: Arc<AtomicBool>,
     clipboard_suppression: Arc<Mutex<Option<String>>>,
+    cli_control_enabled: Arc<AtomicBool>,
+    settings: Arc<Mutex<DesktopSettings>>,
     command_tx: tokio::sync::mpsc::UnboundedSender<GuiCommand>,
     mut command_rx: tokio::sync::mpsc::UnboundedReceiver<GuiCommand>,
     app_handle: tauri::AppHandle,
     telemetry_logs_enabled: bool,
 ) {
     let subscribers = Subscribers::default();
-    if let Err(error) = start_control_server(command_tx.clone(), subscribers.clone()) {
+    if let Err(error) = start_control_server(command_tx.clone(), subscribers.clone(), cli_control_enabled) {
         tracing::error!(%error, "GUI local control server could not start");
         emit_log(&app_handle, format!("Local control unavailable: {error}"));
         return;
@@ -27,10 +34,11 @@ pub(crate) async fn run_runtime(
 
     // IPC commands and CLI commands share this same runtime command queue.
     let mut events = core.subscribe();
-    let mut run_task = core.start_connection();
+    let mut run_task = Some(core.start_connection());
     let mut current_status = ConnectionState::Idle;
     let mut push_state: Option<PushState> = None;
     let mut pull_state: Option<PullState> = None;
+    let mut queued_phone_pulls: VecDeque<String> = VecDeque::new();
     let mut list_state: Option<ListState> = None;
     let mut refresh_call_log_on_connected = false;
     let mut refresh_sms_threads_on_connected = false;
@@ -38,22 +46,76 @@ pub(crate) async fn run_runtime(
 
     loop {
         tokio::select! {
-            _ = &mut run_task => break,
+            _ = async {
+                match &mut run_task {
+                    Some(task) => { let _ = task.await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                run_task = None;
+                current_status = ConnectionState::Disconnected("connection attempt ended".to_owned());
+                if let Ok(mut value) = status.lock() { *value = current_status.clone(); }
+            },
             command = command_rx.recv() => {
                 let Some(command) = command else { break; };
-                if let GuiCommand::RestartConnection { response } = &command {
-                    if matches!(current_status, ConnectionState::Connected) {
-                        let _ = response.send(local_control::response_ok("already connected"));
-                        continue;
-                    }
+                if let GuiCommand::ConnectDevice { device_id, response } = &command {
+                    let _ = core.send_goodbye();
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                     core.reject_pairing();
-                    run_task.abort();
-                    let _ = (&mut run_task).await;
+                    if let Some(task) = run_task.take() {
+                        task.abort();
+                        let _ = task.await;
+                    }
+                    if let Ok(mut pairing) = pending_pairing.lock() { *pairing = None; }
+                    if let Ok(mut name) = connected_device_name.lock() { *name = None; }
+                    if let Ok(mut value) = connected_device_id.lock() { *value = None; }
+                    current_status = ConnectionState::Idle;
+                    if let Ok(mut value) = status.lock() { *value = current_status.clone(); }
+                    emit_log(&app_handle, format!("Connecting to selected mobile device {device_id}…"));
+                    run_task = Some(core.start_connection_to(Some(*device_id)));
+                    let _ = response.send(local_control::response_ok("targeted connection started"));
+                    continue;
+                }
+                if let GuiCommand::RestartConnection { response } = &command {
+                    let _ = core.send_goodbye();
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    core.reject_pairing();
+                    if let Some(task) = run_task.take() {
+                        task.abort();
+                        let _ = task.await;
+                    }
                     if let Ok(mut pairing) = pending_pairing.lock() { *pairing = None; }
                     current_status = ConnectionState::Idle;
                     if let Ok(mut value) = status.lock() { *value = ConnectionState::Idle; }
-                    run_task = core.start_connection();
+                    run_task = Some(core.start_connection());
                     let _ = response.send(local_control::response_ok("connection lifecycle restarted"));
+                    continue;
+                }
+                if let GuiCommand::SetConnectionEnabled { enabled, response } = &command {
+                    if *enabled {
+                        if run_task.is_none() {
+                            current_status = ConnectionState::Idle;
+                            if let Ok(mut value) = status.lock() { *value = ConnectionState::Idle; }
+                            run_task = Some(core.start_connection());
+                            let _ = response.send(local_control::response_ok("connection lifecycle resumed"));
+                        } else {
+                            let _ = response.send(local_control::response_ok("connection lifecycle is already running"));
+                        }
+                    } else {
+                        let _ = core.send_goodbye();
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        core.reject_pairing();
+                        if let Some(task) = run_task.take() {
+                            task.abort();
+                            let _ = task.await;
+                        }
+                        if let Ok(mut pairing) = pending_pairing.lock() { *pairing = None; }
+                        if let Ok(mut name) = connected_device_name.lock() { *name = None; }
+                        if let Ok(mut value) = connected_device_id.lock() { *value = None; }
+                        current_status = ConnectionState::Disconnected("Disconnected by you".to_owned());
+                        if let Ok(mut value) = status.lock() { *value = current_status.clone(); }
+                        let _ = response.send(local_control::response_ok("connection lifecycle stopped"));
+                    }
                     continue;
                 }
                 let previous_push_id = push_state.as_ref().map(|state| state.transfer_id);
@@ -73,16 +135,9 @@ pub(crate) async fn run_runtime(
                 Ok(event) => {
                     match &event {
                         Event::ShareFileRequested { path } => {
-                            let (response, _ignored) = std_mpsc::channel();
-                            start_pull(
-                                &core,
-                                path.clone(),
-                                None,
-                                response,
-                                &mut pull_state,
-                                false,
-                            );
-                            tracing::info!(remote_path = %path, "phone share handed to existing pull flow");
+                            queued_phone_pulls.push_back(path.clone());
+                            start_next_phone_pull(&core, &mut queued_phone_pulls, &mut pull_state);
+                            tracing::info!(remote_path = %path, queued = queued_phone_pulls.len(), "phone share handed to existing pull queue");
                         }
                         Event::NotificationPosted { id, package_name, app_name, title, body, timestamp_unix, app_icon_base64, can_reply, actions } => {
                             let notification = protocol::NotificationPostedData {
@@ -91,7 +146,8 @@ pub(crate) async fn run_runtime(
                                 app_icon_base64: app_icon_base64.clone(), can_reply: *can_reply, actions: actions.clone(),
                             };
                             if let Err(error) = notifications.upsert(&notification) { tracing::warn!(%error, "notification cache update failed"); }
-                            show_native_notification(&app_handle, id, app_name, title, body);
+                            let preferences = settings.lock().map(|value| value.clone()).unwrap_or_default();
+                            show_native_notification(&app_handle, id, app_name, title, body, &preferences);
                         }
                         Event::NotificationDismissed { id } => {
                             if let Err(error) = notifications.remove(id) { tracing::warn!(%error, "notification cache removal failed"); }
@@ -100,6 +156,8 @@ pub(crate) async fn run_runtime(
                             if let Err(error) = notifications.replace_snapshot(snapshot) { tracing::warn!(%error, "notification cache reconciliation failed"); }
                         }
                         Event::PeerIdentityValidated { device_id, fingerprint } => {
+                            if let Ok(mut value) = connected_device_id.lock() { *value = Some(*device_id); }
+                            apply_device_features(*device_id, &settings, &clipboard_enabled, &clipboard_configured);
                             let source_scope = format!(
                                 "{}:{}",
                                 device_id,
@@ -240,6 +298,20 @@ pub(crate) async fn run_runtime(
                         }
                         _ => {}
                     }
+                    if let Event::PeerIdentityValidated { device_id, .. } = &event {
+                        if let Ok(mut name) = connected_device_name.lock() {
+                            *name = core.trusted_device_name(*device_id);
+                        }
+                    }
+                    if let Event::DeviceInfoReceived { device_id, name, .. } = &event {
+                        let name = name.trim();
+                        if !name.is_empty() {
+                            core.update_trusted_device_name(*device_id, name);
+                            if let Ok(mut connected_name) = connected_device_name.lock() {
+                                *connected_name = Some(name.to_owned());
+                            }
+                        }
+                    }
                     if let Event::StateChanged { to, .. } = &event {
                         current_status = to.clone();
                         if let Ok(mut value) = status.lock() { *value = to.clone(); }
@@ -266,6 +338,9 @@ pub(crate) async fn run_runtime(
                     } else if let Event::Disconnected { reason } = &event {
                         current_status = ConnectionState::Disconnected(reason.clone());
                         if let Ok(mut value) = status.lock() { *value = current_status.clone(); }
+                        if let Ok(mut name) = connected_device_name.lock() { *name = None; }
+                        if let Ok(mut value) = connected_device_id.lock() { *value = None; }
+                        queued_phone_pulls.clear();
                     }
                     apply_push_event(&core, &event, &mut push_state);
                     if let Some(progress) = push_progress_event(&event, &push_state) {
@@ -278,6 +353,7 @@ pub(crate) async fn run_runtime(
                         broadcast_event(&subscribers, &progress);
                     }
                     apply_pull_event(&event, &mut pull_state);
+                    start_next_phone_pull(&core, &mut queued_phone_pulls, &mut pull_state);
                     apply_list_event(&event, &mut list_state);
                     emit_event(
                         &app_handle,
@@ -296,6 +372,55 @@ pub(crate) async fn run_runtime(
     }
 }
 
+fn start_next_phone_pull(
+    core: &EchoApp,
+    queued_phone_pulls: &mut VecDeque<String>,
+    pull_state: &mut Option<PullState>,
+) {
+    if pull_state.is_some() {
+        return;
+    }
+    while let Some(path) = queued_phone_pulls.pop_front() {
+        let (response, _ignored) = std_mpsc::channel();
+        start_pull(core, path.clone(), None, response, pull_state, false);
+        if pull_state.is_some() {
+            break;
+        }
+        tracing::warn!(remote_path = %path, "queued phone share could not be started");
+    }
+}
+
+fn apply_device_features(
+    device_id: uuid::Uuid,
+    settings: &Arc<Mutex<DesktopSettings>>,
+    clipboard_enabled: &Arc<AtomicBool>,
+    clipboard_configured: &Arc<AtomicBool>,
+) {
+    let Ok(mut preferences) = settings.lock() else {
+        tracing::warn!(%device_id, "could not lock settings while applying device features");
+        return;
+    };
+    let key = device_id.to_string();
+    let features = preferences
+        .device_features
+        .entry(key)
+        .or_insert_with(DeviceFeatureSettings::default)
+        .clone();
+    preferences.notifications_sync = features.notifications_sync;
+    preferences.messages = features.messages;
+    preferences.calls = features.calls;
+    preferences.files = features.files;
+    preferences.audio = features.audio;
+    clipboard_enabled.store(features.clipboard_sync, Ordering::Relaxed);
+    clipboard_configured.store(true, Ordering::Relaxed);
+    if let Err(error) = persist_clipboard_sync_setting(features.clipboard_sync) {
+        tracing::warn!(%device_id, %error, "could not persist active device clipboard setting");
+    }
+    if let Err(error) = crate::storage::persist_desktop_settings(&preferences) {
+        tracing::warn!(%device_id, %error, "could not persist active device feature settings");
+    }
+}
+
 fn queue_runtime_packet(
     command_tx: &tokio::sync::mpsc::UnboundedSender<GuiCommand>,
     packet: Packet,
@@ -310,6 +435,7 @@ fn queue_runtime_packet(
 pub(crate) fn start_control_server(
     command_tx: tokio::sync::mpsc::UnboundedSender<GuiCommand>,
     subscribers: Subscribers,
+    cli_control_enabled: Arc<AtomicBool>,
 ) -> std::io::Result<thread::JoinHandle<()>> {
     let listener = std::net::TcpListener::bind(local_control::CONTROL_ADDR)?;
     let auth_token = local_control::register_owner("desktop-gui")?;
@@ -320,8 +446,9 @@ pub(crate) fn start_control_server(
                 let command_tx = command_tx.clone();
                 let subscribers = subscribers.clone();
                 let auth_token = auth_token.clone();
+                let cli_control_enabled = cli_control_enabled.clone();
                 let _ = thread::spawn(move || {
-                    handle_control_stream(stream, command_tx, subscribers, &auth_token)
+                    handle_control_stream(stream, command_tx, subscribers, &auth_token, &cli_control_enabled)
                 });
             }
         })?)
@@ -332,6 +459,7 @@ pub(crate) fn handle_control_stream(
     command_tx: tokio::sync::mpsc::UnboundedSender<GuiCommand>,
     subscribers: Subscribers,
     auth_token: &str,
+    cli_control_enabled: &AtomicBool,
 ) {
     let mut line = String::new();
     let response = match stream.try_clone() {
@@ -342,6 +470,9 @@ pub(crate) fn handle_control_stream(
             Ok(0) => local_control::response_err("empty command"),
             Ok(_) if line.len() > local_control::MAX_CONTROL_LINE_BYTES => {
                 local_control::response_err("control command exceeds maximum size")
+            }
+            Ok(_) if !cli_control_enabled.load(Ordering::Relaxed) => {
+                local_control::response_err("local CLI control is disabled in Settings")
             }
             Ok(_) => match local_control::parse_authenticated_line(&line) {
                 Ok((token, _command_line)) if token != auth_token => {
@@ -445,6 +576,8 @@ pub(crate) fn handle_command(
         GuiCommand::StartPull { .. } => true,
         GuiCommand::TransferControl { .. } => true,
         GuiCommand::RestartConnection { .. } => false,
+        GuiCommand::ConnectDevice { .. } => false,
+        GuiCommand::SetConnectionEnabled { .. } => false,
     };
     if requires_phone && !matches!(status, ConnectionState::Connected) {
         let response = match command {
@@ -452,7 +585,9 @@ pub(crate) fn handle_command(
             | GuiCommand::PushBytes { response, .. }
             | GuiCommand::StartPull { response, .. }
             | GuiCommand::TransferControl { response, .. }
-            | GuiCommand::RestartConnection { response } => response,
+            | GuiCommand::ConnectDevice { response, .. }
+            | GuiCommand::RestartConnection { response }
+            | GuiCommand::SetConnectionEnabled { response, .. } => response,
         };
         let _ = response.send(local_control::response_err(&format!(
             "phone is not actively connected; state={}",
@@ -461,9 +596,19 @@ pub(crate) fn handle_command(
         return;
     }
     match command {
+        GuiCommand::ConnectDevice { response, .. } => {
+            let _ = response.send(local_control::response_err(
+                "targeted connection must be handled by the runtime",
+            ));
+        }
         GuiCommand::RestartConnection { response } => {
             let _ = response.send(local_control::response_err(
                 "connection restart must be handled by the runtime",
+            ));
+        }
+        GuiCommand::SetConnectionEnabled { response, .. } => {
+            let _ = response.send(local_control::response_err(
+                "connection toggle must be handled by the runtime",
             ));
         }
         GuiCommand::PushBytes {

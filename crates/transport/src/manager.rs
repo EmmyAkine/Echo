@@ -21,7 +21,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{broadcast, mpsc};
@@ -37,9 +37,29 @@ pub enum HeartbeatLogMode {
 }
 
 static HEARTBEAT_LOG_MODE: AtomicU8 = AtomicU8::new(HeartbeatLogMode::Full as u8);
+static RECEIVE_DIRECTORY: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
 
 pub fn set_heartbeat_log_mode(mode: HeartbeatLogMode) {
     HEARTBEAT_LOG_MODE.store(mode as u8, Ordering::Relaxed);
+}
+
+/// Sets the destination for newly received files in this process.
+///
+/// Desktop settings call this when the user chooses a folder, rather than
+/// mutating `ECHO_RECEIVE_DIR` at runtime. That makes the change immediate and
+/// avoids the process-wide environment mutation that Rust correctly marks as
+/// unsafe in concurrent programs.
+pub fn set_receive_directory(path: Option<PathBuf>) {
+    let directory = RECEIVE_DIRECTORY.get_or_init(|| RwLock::new(None));
+    if let Ok(mut configured) = directory.write() {
+        *configured = path;
+    }
+}
+
+fn configured_receive_directory() -> Option<PathBuf> {
+    RECEIVE_DIRECTORY
+        .get()
+        .and_then(|directory| directory.read().ok().and_then(|configured| configured.clone()))
 }
 
 fn heartbeat_log_mode() -> HeartbeatLogMode {
@@ -157,7 +177,11 @@ fn computer_telemetry() -> protocol::ComputerTelemetry {
 
 #[cfg(windows)]
 fn wifi_telemetry() -> (bool, Option<u32>) {
-    let output = std::process::Command::new("netsh")
+    use std::os::windows::process::CommandExt;
+
+    let mut command = std::process::Command::new("netsh");
+    command.creation_flags(0x08000000);
+    let output = command
         .args(["wlan", "show", "interfaces"])
         .output();
     let Ok(output) = output else {
@@ -253,8 +277,8 @@ fn lock_workstation() -> Result<String, String> {
 }
 
 fn incoming_transfer_paths(path: &str) -> std::io::Result<(PathBuf, PathBuf)> {
-    let base = std::env::var_os("ECHO_RECEIVE_DIR")
-        .map(PathBuf::from)
+    let base = configured_receive_directory()
+        .or_else(|| std::env::var_os("ECHO_RECEIVE_DIR").map(PathBuf::from))
         .unwrap_or_else(default_receive_dir);
     std::fs::create_dir_all(&base)?;
     let name = PathBuf::from(path)
@@ -288,6 +312,7 @@ pub struct ConnectionManager {
     tls: Arc<ClientConfig>,
     pairing: PairingContext,
     local_device_info: Option<Packet>,
+    target_device_id: Option<Uuid>,
     active_outgoing: Option<Arc<Mutex<Option<mpsc::UnboundedSender<Packet>>>>>,
     active_transfer: Option<Arc<Mutex<Option<mpsc::UnboundedSender<Packet>>>>>,
 }
@@ -455,6 +480,7 @@ impl ConnectionManager {
             tls,
             pairing,
             local_device_info: None,
+            target_device_id: None,
             active_outgoing: None,
             active_transfer: None,
         }
@@ -465,6 +491,14 @@ impl ConnectionManager {
     /// must be sent on the established connection so the phone can label it.
     pub fn with_local_device_info(mut self, info: Packet) -> Self {
         self.local_device_info = Some(info);
+        self
+    }
+
+    /// Restrict discovery to one already-paired device. A targeted lifecycle
+    /// is used by the Settings Connect action so another trusted phone cannot
+    /// win the first discovery reply.
+    pub fn with_target_device_id(mut self, device_id: Option<Uuid>) -> Self {
+        self.target_device_id = device_id;
         self
     }
 
@@ -494,7 +528,7 @@ impl ConnectionManager {
     /// failure, a refused pairing, or a failed connect all fall back to
     /// `Discovering` and the loop re-probes — repeated non-clean attempts use
     /// the exponential backoff from [`backoff_delay`]. This is what keeps a
-    /// phone link alive when a negotiation attempt is refused or a connection
+    /// connection alive when a negotiation attempt is refused or a connection
     /// silently stalls: neither side treats "it didn't work this time" as
     /// terminal; both go back to discovery.
     pub async fn run(&mut self, event_tx: broadcast::Sender<Event>) {
@@ -555,11 +589,16 @@ impl ConnectionManager {
                 tokio::time::sleep(delay).await;
             }
 
-            let (requester, info) = match self.discover(&socket).await {
+            let (requester, info) = match self.discover(&socket, &event_tx).await {
                 Some(found) => found,
                 // Unreachable in practice: `discover` probes until a reply
                 // arrives. Kept for type-safety; re-probe if it ever fires.
                 None => {
+                    if let Some(target) = self.target_device_id {
+                        let message = format!("could not find the selected device {target} within 90 seconds; ensure Echo is running on the phone and both devices are on the same Wi-Fi network");
+                        let _ = event_tx.send(Event::ErrorReceived { message });
+                        return;
+                    }
                     tracing::error!("discovery unexpectedly returned nothing; re-probing");
                     attempt += 1;
                     continue;
@@ -674,6 +713,8 @@ impl ConnectionManager {
         targets: &[SocketAddr],
         window: Duration,
         local_fp: &[u8; 32],
+        target_device_id: Option<Uuid>,
+        event_tx: &broadcast::Sender<Event>,
     ) -> Option<(SocketAddr, PeerInfo)> {
         for target in targets {
             if let Err(e) = discovery::broadcast_discovery(socket, *target, local_fp).await {
@@ -693,6 +734,11 @@ impl ConnectionManager {
                     capabilities,
                 }) = protocol::decode_frame(&buf[..n])
                 {
+                    if target_device_id.is_some_and(|target| target != device_id) {
+                        tracing::debug!(%device_id, ?target_device_id, "discovery reply is not the selected device");
+                        return None;
+                    }
+                    tracing::info!(%device_id, %name, "TEMP: deserialized discovery DeviceInfo packet");
                     tracing::info!(
                         %device_id,
                         %name,
@@ -702,6 +748,16 @@ impl ConnectionManager {
                         ?capabilities,
                         "discovered device"
                     );
+                    // Discovery is where the desktop first learns the phone's
+                    // name. Forward it through the ordinary event stream so
+                    // consumers (including the connection card) do not have
+                    // to wait for a second DeviceInfo packet over TCP.
+                    let _ = event_tx.send(Event::DeviceInfoReceived {
+                        device_id,
+                        name: name.clone(),
+                        platform,
+                        capabilities,
+                    });
                     Some((
                         from,
                         PeerInfo {
@@ -723,14 +779,29 @@ impl ConnectionManager {
     }
 
     /// Broadcast a discovery probe every 2s until a `DeviceInfo` reply arrives.
-    async fn discover(&self, socket: &UdpSocket) -> Option<(SocketAddr, PeerInfo)> {
+    async fn discover(
+        &self,
+        socket: &UdpSocket,
+        event_tx: &broadcast::Sender<Event>,
+    ) -> Option<(SocketAddr, PeerInfo)> {
         let targets = Self::discover_targets();
+        let deadline = self
+            .target_device_id
+            .map(|_| tokio::time::Instant::now() + Duration::from_secs(90));
         loop {
+            let window = deadline
+                .map(|limit| limit.saturating_duration_since(tokio::time::Instant::now()).min(Duration::from_secs(2)))
+                .unwrap_or(Duration::from_secs(2));
+            if window.is_zero() {
+                return None;
+            }
             if let Some(found) = Self::probe_once(
                 socket,
                 &targets,
-                Duration::from_secs(2),
+                window,
                 &self.pairing.local_fp,
+                self.target_device_id,
+                event_tx,
             )
             .await
             {

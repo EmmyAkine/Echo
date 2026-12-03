@@ -1,0 +1,9 @@
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@drawable/ic_echo_icon_background" />
+    <item
+        android:top="18dp"
+        android:bottom="18dp"
+        android:start="18dp"
+        android:end="18dp"
+        android:drawable="@mipmap/ic_echo_mark" />
+</layer-list>

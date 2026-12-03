@@ -16,7 +16,12 @@ object EchoBridge {
         setHeartbeatLogging(false)
     }
 
-    external fun startEchoService(storagePath: String, listener: EchoStatusListener, context: Context)
+    external fun startEchoService(
+        storagePath: String,
+        deviceName: String,
+        listener: EchoStatusListener,
+        context: Context,
+    )
     external fun stopEchoService()
     external fun requestSharePull(remotePath: String)
     external fun listTrustedDevices(storagePath: String): String

@@ -96,6 +96,74 @@ impl EchoApp {
         self.local_fp
     }
 
+    /// Return the persisted display name for a trusted peer device.
+    pub fn trusted_device_name(&self, device_id: Uuid) -> Option<String> {
+        FileTrustStore::new(self.trust_path.clone())
+            .entries()
+            .into_iter()
+            .find(|(_, record)| record.device_id == Some(device_id))
+            .filter(|(_, record)| !record.display_name.trim().is_empty())
+            .map(|(_, record)| record.display_name)
+    }
+
+    /// Return every trusted mobile device together with its persisted display
+    /// name. The desktop settings UI uses this to scope feature switches to a
+    /// specific paired device instead of treating them as global toggles.
+    pub fn trusted_devices(&self) -> Vec<(Uuid, String)> {
+        let mut devices = std::collections::BTreeMap::<Uuid, String>::new();
+        for (_, record) in FileTrustStore::new(self.trust_path.clone()).entries() {
+            let Some(device_id) = record.device_id else {
+                continue;
+            };
+            let name = record.display_name.trim();
+            devices
+                .entry(device_id)
+                .and_modify(|existing| {
+                    if existing.trim().is_empty() && !name.is_empty() {
+                        *existing = name.to_owned();
+                    }
+                })
+                .or_insert_with(|| name.to_owned());
+        }
+        devices.into_iter().collect()
+    }
+
+    /// Keep the stored human-readable trusted-peer name in sync with the
+    /// peer's latest DeviceInfo advertisement.
+    pub fn update_trusted_device_name(&self, device_id: Uuid, display_name: &str) {
+        let display_name = display_name.trim();
+        if display_name.is_empty() {
+            return;
+        }
+
+        let store = FileTrustStore::new(self.trust_path.clone());
+        if let Some((fingerprint, _)) = store
+            .entries()
+            .into_iter()
+            .find(|(_, record)| record.device_id == Some(device_id))
+        {
+            store.rename_hex(&fingerprint, display_name);
+        }
+    }
+
+    /// Forget one paired peer so its next connection must go through pairing again.
+    pub fn forget_trusted_device(&self, device_id: Uuid) -> bool {
+        let store = FileTrustStore::new(self.trust_path.clone());
+        let fingerprints: Vec<String> = store
+            .entries()
+            .into_iter()
+            .filter(|(_, record)| record.device_id == Some(device_id))
+            .map(|(fingerprint, _)| fingerprint)
+            .collect();
+        if fingerprints.is_empty() {
+            return false;
+        }
+        for fingerprint in fingerprints {
+            store.forget_hex(&fingerprint);
+        }
+        true
+    }
+
     /// The underlying identity store, for callers needing the raw trait (e.g.
     /// the phone-role simulator advertising this device's UUID).
     pub fn identity_store(&self) -> &dyn IdentityStore {
@@ -172,16 +240,30 @@ impl EchoApp {
         })
     }
 
+    /// Ask the active phone session to close cleanly before the desktop stops
+    /// its lifecycle. Dropping the task alone leaves the phone waiting for a
+    /// heartbeat timeout and makes the connection toggle look cosmetic.
+    pub fn send_goodbye(&self) -> bool {
+        Self::send_from_slot(&self.active_outgoing, protocol::Packet::Goodbye).is_ok()
+    }
+
     /// Start the unified connection lifecycle (discover → connect → heartbeat,
     /// with M7-style reconnection) on a new task, returning its join handle so
     /// the caller can drive the pairing stdin loop beside it.
     pub fn start_connection(&self) -> tokio::task::JoinHandle<()> {
+        self.start_connection_to(None)
+    }
+
+    /// Start the connection lifecycle while optionally restricting discovery
+    /// to one trusted device UUID.
+    pub fn start_connection_to(&self, target_device_id: Option<Uuid>) -> tokio::task::JoinHandle<()> {
         let mut pairing = self.fresh_pairing();
         pairing.control = self.control.clone();
         let mut manager = transport::manager::ConnectionManager::new(
             self.tls_client.clone(),
             pairing,
         )
+        .with_target_device_id(target_device_id)
         .with_local_device_info(self.local_device_info())
         .with_active_outgoing(self.active_outgoing.clone())
         .with_active_transfer(self.active_transfer.clone());

@@ -4,6 +4,7 @@
 //! contributors without requiring them to read the application bootstrap.
 
 use super::*;
+use crate::storage::load_desktop_settings;
 
 pub(crate) fn start_push(
     core: &EchoApp,
@@ -141,6 +142,9 @@ pub(crate) fn start_push_source(
 }
 
 pub(crate) fn default_download_dir() -> PathBuf {
+    if let Some(path) = load_desktop_settings().received_files_location {
+        return PathBuf::from(path);
+    }
     let downloads = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
@@ -150,6 +154,9 @@ pub(crate) fn default_download_dir() -> PathBuf {
 }
 
 pub(crate) fn incoming_receive_dir() -> PathBuf {
+    if let Some(path) = load_desktop_settings().received_files_location {
+        return PathBuf::from(path);
+    }
     std::env::var_os("ECHO_RECEIVE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Echo Rust workspace notices</title>
+  <style>
+    body { margin: 0; padding: 32px; background: #17191d; color: #e8ece9; font: 15px/1.55 system-ui, sans-serif; }
+    main { max-width: 1080px; margin: 0 auto; }
+    h1 { margin-top: 0; font-size: 30px; }
+    h2 { margin-top: 36px; padding-top: 18px; border-top: 1px solid #3b4148; font-size: 21px; }
+    h3 { margin-top: 26px; font-size: 17px; }
+    a { color: #63dca2; }
+    pre { overflow-x: auto; white-space: pre-wrap; padding: 16px; border: 1px solid #3b4148; border-radius: 8px; background: #0f1114; }
+    @media (prefers-color-scheme: light) { body { background: #fff; color: #18231d; } h2 { border-color: #c8d4cc; } pre { border-color: #c8d4cc; background: #f4f8f5; } }
+  </style>
+</head>
+<body><main>
+  <h1>Echo Rust workspace notices</h1>
+  <p>This report was generated from the Rust workspace dependency graph. Each package is listed under the license text that applies to it.</p>
+  <h2>License overview</h2>
+  <ul>{{#each overview}}<li><a href="#{{id}}">{{name}}</a> ({{count}})</li>{{/each}}</ul>
+  <h2>License texts</h2>
+  {{#each licenses}}
+    {{#if first_of_kind}}<h3 id="{{id}}">{{name}}</h3>{{/if}}
+    <p><strong>{{name}}</strong> — used by:</p>
+    <ul>{{#each used_by}}<li><a href="{{#if crate.repository}}{{crate.repository}}{{else}}https://crates.io/crates/{{crate.name}}{{/if}}">{{crate.name}} {{crate.version}}</a></li>{{/each}}</ul>
+    <pre>{{text}}</pre>
+  {{/each}}
+</main></body>
+</html>

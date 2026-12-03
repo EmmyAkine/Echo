@@ -1,0 +1,8 @@
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item
+        android:top="21dp"
+        android:bottom="21dp"
+        android:start="21dp"
+        android:end="21dp"
+        android:drawable="@mipmap/ic_echo_mark" />
+</layer-list>

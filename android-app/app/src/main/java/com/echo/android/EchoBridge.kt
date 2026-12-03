@@ -41,7 +41,7 @@ object EchoBridge {
      * lifecycle lines Rust logs to Logcat. Returns immediately; the role runs
      * on its own Rust thread until [stopEchoService] is called.
      */
-    external fun startEchoService(storagePath: String, listener: EchoStatusListener, context: android.content.Context)
+    external fun startEchoService(storagePath: String, deviceName: String, listener: EchoStatusListener, context: android.content.Context)
 
     /** Stop the running phone role. */
     external fun stopEchoService()

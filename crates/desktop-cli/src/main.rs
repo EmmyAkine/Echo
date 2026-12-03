@@ -98,7 +98,7 @@ async fn main() {
                 true,
             ),
             None => {
-                eprintln!("usage: desktop-cli --list <remote-path>");
+                eprintln!("usage: echo-cli --list <remote-path>");
                 2
             }
         },
@@ -123,7 +123,7 @@ async fn main() {
                 )
             }
             None => {
-                eprintln!("usage: desktop-cli --push <local-file>");
+                eprintln!("usage: echo-cli --push <local-file>");
                 2
             }
         },
@@ -145,13 +145,13 @@ async fn main() {
                 )
             }
             None => {
-                eprintln!("usage: desktop-cli --pull <remote-path> [local-path]");
+                eprintln!("usage: echo-cli --pull <remote-path> [local-path]");
                 2
             }
         },
         Some("--notify") | Some("--send-notification") => {
             if args.len() != 3 {
-                eprintln!("usage: desktop-cli --notify <title> <body>");
+                eprintln!("usage: echo-cli --notify <title> <body>");
                 2
             } else {
                 match show_phone_notification_command(&args[1], &args[2]) {
@@ -186,7 +186,7 @@ async fn main() {
             },
             _ => {
                 eprintln!(
-                    "usage: desktop-cli {} <transfer-id>",
+                    "usage: echo-cli {} <transfer-id>",
                     args.first()
                         .map(String::as_str)
                         .unwrap_or("--transfer-status")
@@ -875,19 +875,19 @@ fn print_prompt() {
 }
 
 fn print_help() {
-    println!("usage: desktop-cli --status");
-    println!("       desktop-cli --list <remote-path>");
-    println!("       desktop-cli --pull <remote-path> [local-path]");
-    println!("       desktop-cli --push <local-path> [remote-path]");
-    println!("       desktop-cli --notify <title> <body>");
+    println!("usage: echo-cli --status");
+    println!("       echo-cli --list <remote-path>");
+    println!("       echo-cli --pull <remote-path> [local-path]");
+    println!("       echo-cli --push <local-path> [remote-path]");
+    println!("       echo-cli --notify <title> <body>");
     println!("       add --background for non-blocking transfers");
-    println!("       desktop-cli --json <command> ...");
-    println!("       desktop-cli --transfer-status <transfer-id>");
-    println!("       desktop-cli --transfer-pause <transfer-id>");
-    println!("       desktop-cli --transfer-resume <transfer-id>");
-    println!("       desktop-cli --transfer-cancel <transfer-id>");
-    println!("       desktop-cli --shell");
-    println!("       desktop-cli --simulate-phone");
+    println!("       echo-cli --json <command> ...");
+    println!("       echo-cli --transfer-status <transfer-id>");
+    println!("       echo-cli --transfer-pause <transfer-id>");
+    println!("       echo-cli --transfer-resume <transfer-id>");
+    println!("       echo-cli --transfer-cancel <transfer-id>");
+    println!("       echo-cli --shell");
+    println!("       echo-cli --simulate-phone");
 }
 
 async fn simulate_phone(app: &EchoApp) {

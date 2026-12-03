@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Received desktop files are normally written to shared Download, while
+         older builds and staged share files may live in app-private storage. -->
+    <external-path name="external_storage" path="." />
+    <cache-path name="app_cache" path="." />
+    <files-path name="app_files" path="." />
+    <external-files-path name="app_external_files" path="." />
+</paths>

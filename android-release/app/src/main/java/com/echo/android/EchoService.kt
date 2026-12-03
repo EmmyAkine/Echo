@@ -14,8 +14,10 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.IBinder
+import android.provider.Settings
 import android.content.pm.ServiceInfo
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -50,6 +52,10 @@ class EchoService : Service() {
         val backgroundServiceEnabled = canUseBackgroundService(this)
         syncHealthCheckSchedule(this)
         stopping.set(false)
+        connected = false
+        pcName = null
+        connectedState = false
+        connectedPcName = null
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
             .putBoolean(PREF_HEALTH_CHECK_ARMED, true)
             .apply()
@@ -70,7 +76,8 @@ class EchoService : Service() {
             // had already stopped, making the UI appear to come back to life.
             synchronized(lifecycleLock) {
                 if (stopping.get()) return@synchronized
-                EchoBridge.startEchoService(filesDir.absolutePath, EchoLog, this)
+                val deviceName = advertisedDeviceName()
+                EchoBridge.startEchoService(filesDir.absolutePath, deviceName, EchoLog, this)
                 if (!stopping.get()) {
                     DeviceIntegration.start(this)
                 } else {
@@ -94,6 +101,20 @@ class EchoService : Service() {
         super.onDestroy()
     }
 
+    /**
+     * Advertise the user-assigned Android device name (the name surfaced by
+     * Wi-Fi/Bluetooth settings), not the manufacturer model identifier.
+     */
+    private fun advertisedDeviceName(): String {
+        val friendlyName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
+            Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)
+        } else {
+            null
+        }
+        return friendlyName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: Build.MODEL.trim().ifBlank { "Echo Phone" }
+    }
+
     private fun handleStatus(line: String) {
         val normalized = line.lowercase()
         when {
@@ -104,6 +125,7 @@ class EchoService : Service() {
             normalized.startsWith("disconnected") -> {
                 connected = false
                 connectedState = false
+                connectedPcName = null
                 updateNotification("Disconnected")
             }
             normalized.startsWith("connected") || normalized.contains("connected to") -> {
@@ -114,6 +136,7 @@ class EchoService : Service() {
             }
             normalized.startsWith("peer_info") -> {
                 pcName = Regex("name=(.+)$").find(line)?.groupValues?.get(1)?.trim()
+                connectedPcName = pcName
                 val name = pcName
                 val fingerprint = pendingPeerFingerprint
                 if (!name.isNullOrBlank() && !fingerprint.isNullOrBlank()) {
@@ -125,7 +148,11 @@ class EchoService : Service() {
                 }
                 if (connected) updateNotification("Connected${pcName?.let { " to $it" } ?: ""}")
             }
-            normalized.startsWith("transfer_complete") -> notifyEvent("File received", "A file was received from your PC")
+            normalized.startsWith("transfer_received") -> {
+                val path = Regex("\\bpath=(.+)$").find(line)?.groupValues?.get(1)?.trim()
+                val name = path?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "File"
+                notifyEvent("File received", "$name was received from your PC")
+            }
             normalized.startsWith("share pull requested") -> notifyEvent("File queued", "Echo queued the shared file for your PC")
         }
     }
@@ -139,7 +166,8 @@ class EchoService : Service() {
             NotificationCompat.Builder(this, EVENT_CHANNEL)
                 .setContentTitle(title)
                 .setContentText(text)
-                .setSmallIcon(com.echo.android.R.drawable.ic_echo_notification)
+                .setSmallIcon(com.echo.android.R.drawable.ic_echo_status_mark)
+                .setLargeIcon(BitmapFactory.decodeResource(resources, com.echo.android.R.mipmap.ic_echo_installer))
                 .setAutoCancel(true)
                 .setContentIntent(mainIntent("HOME"))
                 .build()
@@ -151,7 +179,8 @@ class EchoService : Service() {
         val builder = NotificationCompat.Builder(this, CHANNEL)
             .setContentTitle(getString(com.echo.android.R.string.app_name))
             .setContentText(text)
-            .setSmallIcon(com.echo.android.R.drawable.ic_echo_notification)
+            .setSmallIcon(com.echo.android.R.drawable.ic_echo_status_mark)
+            .setLargeIcon(BitmapFactory.decodeResource(resources, com.echo.android.R.mipmap.ic_echo_installer))
             .setOngoing(true)
             .setContentIntent(mainIntent("HOME"))
         if (connected) {
@@ -205,8 +234,10 @@ class EchoService : Service() {
         private val running = AtomicBoolean(false)
         @Volatile private var activeInstance: EchoService? = null
         @Volatile private var connectedState = false
+        @Volatile private var connectedPcName: String? = null
         fun isRunning(): Boolean = running.get()
         fun isConnected(): Boolean = connectedState
+        fun connectedPcName(): String? = connectedPcName
 
         fun isBackgroundServiceEnabled(context: Context): Boolean = context
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -259,8 +290,10 @@ class EchoService : Service() {
         }
         fun markPeerDisconnected() {
             connectedState = false
+            connectedPcName = null
             activeInstance?.let { service ->
                 service.connected = false
+                service.pcName = null
                 service.updateNotification("Disconnected")
             }
         }
@@ -292,7 +325,8 @@ class EchoService : Service() {
             NotificationCompat.Builder(context, CHANNEL)
                 .setContentTitle(context.getString(com.echo.android.R.string.app_name))
                 .setContentText("Echo is stopped")
-            .setSmallIcon(com.echo.android.R.drawable.ic_echo_notification)
+            .setSmallIcon(com.echo.android.R.drawable.ic_echo_status_mark)
+            .setLargeIcon(BitmapFactory.decodeResource(context.resources, com.echo.android.R.mipmap.ic_echo_installer))
                 .setOngoing(false)
                 .setAutoCancel(false)
                 .setOnlyAlertOnce(true)

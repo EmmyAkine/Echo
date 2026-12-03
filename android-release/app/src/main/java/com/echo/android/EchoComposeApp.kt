@@ -105,6 +105,9 @@ fun EchoComposeApp(
     onAutoStartChanged: (Boolean) -> Unit = {},
     onDarkModeChanged: (Boolean) -> Unit = {},
     onClearTransferHistory: () -> Unit = {},
+    onOpenReceivedFile: (ReceivedFile) -> Unit = {},
+    onOpenReceivedFileLocation: (ReceivedFile) -> Unit = {},
+    onShareReceivedFile: (ReceivedFile) -> Unit = {},
     onPrivacyPolicy: () -> Unit = {},
 ) {
     val palette = if (state.darkMode) DarkPalette else LightPalette
@@ -136,8 +139,8 @@ fun EchoComposeApp(
                             verticalArrangement = Arrangement.spacedBy(20.dp),
                         ) {
                             when (destination) {
-                                ReleaseScreen.HOME -> Home(state, onSelectFile, onLock, onUnavailableAction, onNavigate, onStartService, onStopEcho)
-                                ReleaseScreen.TRANSFERS -> Transfers(state, onSelectFile, onUnavailableAction, onClearTransferHistory)
+                                ReleaseScreen.HOME -> Home(state, onSelectFile, onLock, onUnavailableAction, onNavigate, onStartService, onStopEcho, onOpenReceivedFile, onOpenReceivedFileLocation, onShareReceivedFile)
+                                ReleaseScreen.TRANSFERS -> Transfers(state, onSelectFile, onUnavailableAction, onClearTransferHistory, onOpenReceivedFile, onOpenReceivedFileLocation, onShareReceivedFile)
                                 ReleaseScreen.PAIRING -> Pairing(state, onStartPairing, onScanQr, onAcceptPairing, onConfirmPairing, onRejectPairing, onForgetTrustedPc)
                                 ReleaseScreen.PERMISSIONS -> Permissions(state, onPermissions, onRequestNotifications, onNotificationAccessSettings, onFileAccess, onBatterySettings, onClipboardSyncChanged, onSmsChanged, onCallLogAccess)
                                 ReleaseScreen.SETTINGS -> Settings(state, onAutoStartChanged, onDarkModeChanged, onManageTrustedPcs = { onNavigate(ReleaseScreen.PAIRING) }, onPrivacyPolicy)
@@ -200,9 +203,10 @@ private fun BottomNav(selected: ReleaseScreen, onNavigate: (ReleaseScreen) -> Un
 }
 
 @Composable
-private fun Home(state: ReleaseUiState, onSelectFile: () -> Unit, onLock: () -> Unit, onUnavailableAction: () -> Unit, onNavigate: (ReleaseScreen) -> Unit, onStartService: () -> Unit, onStopEcho: () -> Unit) {
+private fun Home(state: ReleaseUiState, onSelectFile: () -> Unit, onLock: () -> Unit, onUnavailableAction: () -> Unit, onNavigate: (ReleaseScreen) -> Unit, onStartService: () -> Unit, onStopEcho: () -> Unit, onOpenReceivedFile: (ReceivedFile) -> Unit, onOpenReceivedFileLocation: (ReceivedFile) -> Unit, onShareReceivedFile: (ReceivedFile) -> Unit) {
     var showConnectionInfo by remember { mutableStateOf(false) }
-    AppHeader(state.pairedPcName, statusColor = if (state.connected) Primary else TextMuted, onInfo = { showConnectionInfo = true }, onManage = { onNavigate(ReleaseScreen.SETTINGS) })
+    var selectedHistoryFile by remember { mutableStateOf<ReceivedFile?>(null) }
+    AppHeader(connectedPcLabel(state), statusColor = if (state.connected) Primary else TextMuted, onInfo = { showConnectionInfo = true }, onManage = { onNavigate(ReleaseScreen.SETTINGS) })
     ConnectionCard(state, onAction = { if (!state.serviceRunning) onStartService() else onStopEcho() })
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         ActionTile(Modifier.weight(1f), Icons.Default.Lock, "Lock PC", "Secure workstation", true, onClick = { if (state.connected) onLock() else onUnavailableAction() })
@@ -214,7 +218,7 @@ private fun Home(state: ReleaseUiState, onSelectFile: () -> Unit, onLock: () -> 
         if (state.transferHistory.isEmpty()) {
             Text("No recent activity", color = TextMuted, fontSize = 12.sp, modifier = Modifier.padding(16.dp))
         } else {
-            Column(Modifier.padding(horizontal = 16.dp)) { state.transferHistory.take(3).forEach { ActivityRow(it) } }
+            Column(Modifier.padding(horizontal = 16.dp)) { state.transferHistory.take(3).forEach { ReceivedFileRow(it) { selectedHistoryFile = it } } }
         }
     }
     if (showConnectionInfo) {
@@ -223,12 +227,21 @@ private fun Home(state: ReleaseUiState, onSelectFile: () -> Unit, onLock: () -> 
             title = { Text("Connection details") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(state.pairedPcName ?: "No PC connected", fontWeight = FontWeight.SemiBold)
+                    Text(connectedPcLabel(state), fontWeight = FontWeight.SemiBold)
                     Text(if (state.connected) "Connected over local Wi-Fi" else "No active connection", color = TextMuted)
                     Text(if (state.connected) "Echo is ready for remote controls and file transfers." else "Connect a trusted PC to enable remote controls and transfers.", color = TextMuted)
                 }
             },
             confirmButton = { TextButton(onClick = { showConnectionInfo = false }) { Text("Done") } },
+        )
+    }
+    selectedHistoryFile?.let { file ->
+        ReceivedFileActionsSheet(
+            file = file,
+            onDismiss = { selectedHistoryFile = null },
+            onOpen = { onOpenReceivedFile(file); selectedHistoryFile = null },
+            onOpenLocation = { onOpenReceivedFileLocation(file); selectedHistoryFile = null },
+            onShare = { onShareReceivedFile(file); selectedHistoryFile = null },
         )
     }
 }
@@ -345,13 +358,69 @@ private fun TransferCard(file: String, progress: Int, active: Boolean, compact: 
     } }
 }
 
-@Composable
-private fun ActivityRow(title: String) { Row(Modifier.fillMaxWidth().padding(vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) { Dot(TextMuted); Text(title, color = TextPrimary, fontSize = 12.sp, modifier = Modifier.weight(1f).padding(start = 10.dp), maxLines = 1, overflow = TextOverflow.Ellipsis); Text("Recent", color = TextMuted, fontSize = 10.sp) } }
+private fun connectedPcLabel(state: ReleaseUiState): String =
+    state.pairedPcName ?: if (state.connected) "Connected PC" else "No PC paired"
+
+private fun formatFileSize(sizeBytes: Long): String = when {
+    sizeBytes < 1_024L -> "$sizeBytes B"
+    sizeBytes < 1_024L * 1_024L -> "${sizeBytes / 1_024L} KB"
+    else -> String.format("%.1f MB", sizeBytes / (1_024f * 1_024f))
+}
 
 @Composable
-private fun Transfers(state: ReleaseUiState, onSelectFile: () -> Unit, onUnavailableAction: () -> Unit, onClearTransferHistory: () -> Unit) {
+private fun ReceivedFileRow(file: ReceivedFile, onMore: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Default.InsertDriveFile, contentDescription = null, tint = TextMuted, modifier = Modifier.size(24.dp))
+        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+            Text(file.displayName, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("Received • ${formatFileSize(file.sizeBytes)}", color = TextMuted, fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
+        }
+        IconButton(onClick = onMore, modifier = Modifier.size(34.dp)) {
+            Icon(Icons.Default.MoreVert, contentDescription = "File options", tint = TextMuted, modifier = Modifier.size(20.dp))
+        }
+    }
+}
+
+@Composable
+@OptIn(ExperimentalMaterial3Api::class)
+private fun ReceivedFileActionsSheet(file: ReceivedFile, onDismiss: () -> Unit, onOpen: () -> Unit, onOpenLocation: () -> Unit, onShare: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Surface, contentColor = TextPrimary) {
+        Column(Modifier.fillMaxWidth().padding(bottom = 20.dp)) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.InsertDriveFile, contentDescription = null, tint = TextMuted, modifier = Modifier.size(30.dp))
+                Column(Modifier.padding(start = 14.dp)) {
+                    Text(file.displayName, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("Received • ${formatFileSize(file.sizeBytes)}", color = TextMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 3.dp))
+                }
+            }
+            HorizontalDivider(color = Outline)
+            ListItem(
+                headlineContent = { Text("Open") },
+                leadingContent = { Icon(Icons.Default.OpenInNew, contentDescription = null) },
+                modifier = Modifier.clickable(onClick = onOpen),
+            )
+            ListItem(
+                headlineContent = { Text("Open file location") },
+                leadingContent = { Icon(Icons.Default.FolderOpen, contentDescription = null) },
+                modifier = Modifier.clickable(onClick = onOpenLocation),
+            )
+            ListItem(
+                headlineContent = { Text("Share") },
+                leadingContent = { Icon(Icons.Default.Share, contentDescription = null) },
+                modifier = Modifier.clickable(onClick = onShare),
+            )
+        }
+    }
+}
+
+@Composable
+private fun Transfers(state: ReleaseUiState, onSelectFile: () -> Unit, onUnavailableAction: () -> Unit, onClearTransferHistory: () -> Unit, onOpenReceivedFile: (ReceivedFile) -> Unit, onOpenReceivedFileLocation: (ReceivedFile) -> Unit, onShareReceivedFile: (ReceivedFile) -> Unit) {
     var selectedTab by remember { mutableStateOf("All") }
-    PageHeader("Transfers", "${state.pairedPcName ?: "No PC paired"}  •  ${if (state.connected) "Connected" else "Disconnected"}", statusColor = if (state.connected) Primary else TextMuted) { Button(onClick = { if (state.connected) onSelectFile() else onUnavailableAction() }, contentPadding = PaddingValues(horizontal = 14.dp), modifier = Modifier.height(34.dp)) { Icon(Icons.Default.Add, null, Modifier.size(15.dp)); Spacer(Modifier.width(4.dp)); Text("Send", fontSize = 12.sp) } }
+    var selectedHistoryFile by remember { mutableStateOf<ReceivedFile?>(null) }
+    PageHeader("Transfers", "${connectedPcLabel(state)}  •  ${if (state.connected) "Connected" else "Disconnected"}", statusColor = if (state.connected) Primary else TextMuted) { Button(onClick = { if (state.connected) onSelectFile() else onUnavailableAction() }, contentPadding = PaddingValues(horizontal = 14.dp), modifier = Modifier.height(34.dp)) { Icon(Icons.Default.Add, null, Modifier.size(15.dp)); Spacer(Modifier.width(4.dp)); Text("Send", fontSize = 12.sp) } }
     Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         listOf("All", "Active", "History").forEach { tab ->
             Text(tab, color = if (selectedTab == tab) TextPrimary else TextMuted, modifier = Modifier.clickable { selectedTab = tab }.background(if (selectedTab == tab) Surface else Color.Transparent, RoundedCornerShape(6.dp)).padding(horizontal = 12.dp, vertical = 7.dp), fontSize = 13.sp)
@@ -365,15 +434,30 @@ private fun Transfers(state: ReleaseUiState, onSelectFile: () -> Unit, onUnavail
     }
     if (selectedTab != "Active") {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text("RECENT HISTORY", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium); TextButton(onClick = onClearTransferHistory, contentPadding = PaddingValues(0.dp)) { Text("Clear", color = if (state.transferHistory.isEmpty()) TextMuted else Primary, fontSize = 11.sp) } }
-        SurfaceCard { if (state.transferHistory.isEmpty()) Text("No transfer history", color = TextMuted, fontSize = 12.sp, modifier = Modifier.padding(16.dp)) else Column(Modifier.padding(horizontal = 16.dp)) { state.transferHistory.take(5).forEach { ActivityRow(it) } } }
+        SurfaceCard {
+            if (state.transferHistory.isEmpty()) {
+                Text("No received files yet", color = TextMuted, fontSize = 12.sp, modifier = Modifier.padding(16.dp))
+            } else {
+                Column(Modifier.padding(horizontal = 16.dp)) { state.transferHistory.take(5).forEach { ReceivedFileRow(it) { selectedHistoryFile = it } } }
+            }
+        }
     }
     Text("Tip: Send files anytime using the Android Share menu.", color = TextMuted.copy(alpha = .65f), fontSize = 11.sp, modifier = Modifier.fillMaxWidth().padding(top = 12.dp), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+    selectedHistoryFile?.let { file ->
+        ReceivedFileActionsSheet(
+            file = file,
+            onDismiss = { selectedHistoryFile = null },
+            onOpen = { onOpenReceivedFile(file); selectedHistoryFile = null },
+            onOpenLocation = { onOpenReceivedFileLocation(file); selectedHistoryFile = null },
+            onShare = { onShareReceivedFile(file); selectedHistoryFile = null },
+        )
+    }
 }
 
 @Composable
 private fun Pairing(state: ReleaseUiState, onStartPairing: () -> Unit, onScanQr: () -> Unit, onAcceptPairing: () -> Unit, onConfirmPairing: () -> Unit, onRejectPairing: () -> Unit, onForgetTrustedPc: (TrustedPc) -> Unit) {
     var helpOpen by remember { mutableStateOf(false) }
-    PageHeader("Manage Trusted PCs", state.pairedPcName ?: "No PC paired", statusColor = if (state.connected) Primary else TextMuted) {
+    PageHeader("Manage Trusted PCs", connectedPcLabel(state), statusColor = if (state.connected) Primary else TextMuted) {
         IconButton(onClick = { helpOpen = true }) { Icon(Icons.AutoMirrored.Filled.HelpOutline, contentDescription = "Pairing help", tint = TextMuted) }
     }
     when {

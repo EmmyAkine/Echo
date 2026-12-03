@@ -911,7 +911,16 @@ pub(crate) async fn handle_phone_connection(
                         Ok(()) => {
                             tracing::info!(%transfer_id, ?transfer.final_path, "incoming file complete");
                             let _ = conn.send(Packet::FileComplete { transfer_id });
-                            report(status, &format!("TRANSFER_COMPLETE {transfer_id}"));
+                            // The Android UI needs the completed file itself, not an
+                            // opaque transport UUID. Keep the path last so its spaces
+                            // can be read losslessly by the platform status bridge.
+                            report(
+                                status,
+                                &format!(
+                                    "TRANSFER_RECEIVED transfer_id={transfer_id} path={}",
+                                    transfer.final_path.display()
+                                ),
+                            );
                         }
                         Err(e) => {
                             let reason = format!("failed to finalize incoming file: {e}");

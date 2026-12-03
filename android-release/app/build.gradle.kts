@@ -1,7 +1,11 @@
+import com.github.jk1.license.render.JsonReportRenderer
+import com.github.jk1.license.render.ReportRenderer
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose") version "2.0.21"
+    id("com.github.jk1.dependency-license-report") version "3.1.5"
 }
 
 android {
@@ -46,4 +50,12 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.8.2")
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
+}
+
+licenseReport {
+    configurations = arrayOf("releaseRuntimeClasspath")
+    outputDir = layout.buildDirectory.dir("reports/dependency-license").get().asFile.absolutePath
+    renderers = arrayOf<ReportRenderer>(
+        JsonReportRenderer("echo-android.json", false),
+    )
 }

@@ -1,7 +1,7 @@
 //! Shared application state and event payloads used by the desktop GUI.
 
 use crate::db::ProductivityStore;
-use crate::storage::NotificationStore;
+use crate::storage::{DesktopSettings, NotificationStore};
 use desktop_core::local_control::ControlCommand;
 use desktop_core::EchoApp;
 use serde::Serialize;
@@ -18,16 +18,30 @@ pub(crate) struct AppState {
     pub(crate) core: Arc<EchoApp>,
     pub(crate) command_tx: tokio::sync::mpsc::UnboundedSender<GuiCommand>,
     pub(crate) status: Arc<Mutex<ConnectionState>>,
+    pub(crate) connected_device_name: Arc<Mutex<Option<String>>>,
+    pub(crate) connected_device_id: Arc<Mutex<Option<uuid::Uuid>>>,
     pub(crate) pending_pairing: Arc<Mutex<Option<UiEvent>>>,
     pub(crate) notifications: Arc<NotificationStore>,
     pub(crate) productivity: Arc<ProductivityStore>,
     pub(crate) clipboard_enabled: Arc<AtomicBool>,
     pub(crate) clipboard_configured: Arc<AtomicBool>,
+    pub(crate) cli_control_enabled: Arc<AtomicBool>,
+    pub(crate) settings: Arc<Mutex<DesktopSettings>>,
 }
 
 /// Commands sent from Tauri and the local-control server to the runtime.
 pub(crate) enum GuiCommand {
+    ConnectDevice {
+        device_id: Uuid,
+        response: std_mpsc::Sender<String>,
+    },
     RestartConnection {
+        response: std_mpsc::Sender<String>,
+    },
+    /// Stops or resumes this desktop's connection lifecycle without changing
+    /// the Echo service running on the phone.
+    SetConnectionEnabled {
+        enabled: bool,
         response: std_mpsc::Sender<String>,
     },
     Control {
@@ -100,6 +114,7 @@ pub(crate) struct ListState {
 pub(crate) struct UiEvent {
     pub(crate) kind: String,
     pub(crate) message: String,
+    pub(crate) device_name: Option<String>,
     pub(crate) state: Option<String>,
     pub(crate) pairing_code: Option<String>,
     pub(crate) fingerprint: Option<String>,

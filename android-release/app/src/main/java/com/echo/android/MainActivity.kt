@@ -2,6 +2,7 @@ package com.echo.android
 
 import android.Manifest
 import android.content.BroadcastReceiver
+import android.content.ClipData
 import android.content.ComponentName
 import android.content.Intent
 import android.content.IntentFilter
@@ -11,7 +12,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.PowerManager
+import android.provider.DocumentsContract
 import android.provider.Settings
+import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -25,6 +28,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.echo.android.EchoBridge
 import com.echo.android.DeviceIntegration
 import com.echo.android.EchoLog
@@ -102,9 +106,8 @@ class MainActivity : ComponentActivity() {
         refreshPermissionState()
     }
 
-    private val filePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri ?: return@registerForActivityResult
-        stageFile(uri)
+    private val filePicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) stageFiles(uris)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -152,6 +155,9 @@ class MainActivity : ComponentActivity() {
                 onAutoStartChanged = ::setAutoStartEnabled,
                 onDarkModeChanged = ::setDarkModeEnabled,
                 onClearTransferHistory = ::clearTransferHistory,
+                onOpenReceivedFile = ::openReceivedFile,
+                onOpenReceivedFileLocation = ::openReceivedFileLocation,
+                onShareReceivedFile = ::shareReceivedFile,
                 onPrivacyPolicy = { showPrivacyPolicy = true },
                 onStartPairing = { openPairingMode() },
                 onScanQr = ::startQrScanner,
@@ -227,8 +233,7 @@ class MainActivity : ComponentActivity() {
             EchoService.setBackgroundServiceEnabled(this, false)
             state = state.copy(autoStartEnabled = false)
         }
-        val running = EchoService.isRunning() && !stopRequested
-        state = state.copy(serviceRunning = running, connected = running && EchoService.isConnected())
+        refreshConnectionSnapshot()
     }
 
     override fun onStart() {
@@ -290,6 +295,20 @@ class MainActivity : ComponentActivity() {
             batteryOptimizationIgnored = power.isIgnoringBatteryOptimizations(packageName),
             smsPermissionsGranted = smsPermissionsGranted,
             callLogPermissionGranted = callLogPermissionGranted,
+        )
+    }
+
+    /** Rehydrate a running service after this activity missed its peer-info event. */
+    private fun refreshConnectionSnapshot() {
+        val running = EchoService.isRunning() && !stopRequested
+        val connected = running && EchoService.isConnected()
+        val liveName = EchoService.connectedPcName()
+            ?: state.pairedPcName
+            ?: state.trustedPcs.singleOrNull()?.displayName
+        state = state.copy(
+            serviceRunning = running,
+            connected = connected,
+            pairedPcName = if (connected) liveName else state.pairedPcName,
         )
     }
 
@@ -460,27 +479,124 @@ class MainActivity : ComponentActivity() {
         EchoBridge.setSmsEnabled(state.smsEnabled && state.smsPermissionsGranted)
     }
 
-    private fun loadTransferHistory(prefs: android.content.SharedPreferences): List<String> = runCatching {
+    private fun loadTransferHistory(prefs: android.content.SharedPreferences): List<ReceivedFile> = runCatching {
         val stored = JSONArray(prefs.getString(EchoService.PREF_TRANSFER_HISTORY, "[]"))
         buildList {
             for (index in 0 until stored.length()) {
-                stored.optString(index).takeIf { it.isNotBlank() }?.let(::add)
+                val item = stored.optJSONObject(index) ?: continue
+                val name = item.optString("displayName").trim()
+                val path = item.optString("absolutePath").trim()
+                if (name.isNotEmpty() && path.isNotEmpty()) {
+                    add(
+                        ReceivedFile(
+                            displayName = name,
+                            absolutePath = path,
+                            sizeBytes = item.optLong("sizeBytes", 0L),
+                            completedAt = item.optLong("completedAt", 0L),
+                        ),
+                    )
+                }
             }
         }
     }.getOrDefault(emptyList())
 
-    private fun saveTransferHistory(history: List<String>) {
+    private fun saveTransferHistory(history: List<ReceivedFile>) {
         val stored = JSONArray()
-        history.take(20).forEach(stored::put)
+        history.take(20).forEach { file ->
+            stored.put(
+                JSONObject()
+                    .put("displayName", file.displayName)
+                    .put("absolutePath", file.absolutePath)
+                    .put("sizeBytes", file.sizeBytes)
+                    .put("completedAt", file.completedAt),
+            )
+        }
         getSharedPreferences(EchoService.PREFS_NAME, MODE_PRIVATE).edit()
             .putString(EchoService.PREF_TRANSFER_HISTORY, stored.toString())
             .apply()
     }
 
-    private fun appendTransferHistory(label: String) {
-        val history = (listOf(label) + state.transferHistory.filterNot { it == label }).take(20)
+    private fun appendTransferHistory(file: ReceivedFile) {
+        val history = (listOf(file) + state.transferHistory.filterNot { it.absolutePath == file.absolutePath }).take(20)
         state = state.copy(transferHistory = history)
         saveTransferHistory(history)
+    }
+
+    private fun openReceivedFile(received: ReceivedFile) {
+        val file = File(received.absolutePath)
+        if (!file.isFile) {
+            Toast.makeText(this, "This received file is no longer available", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val uri = runCatching { FileProvider.getUriForFile(this, "$packageName.fileprovider", file) }.getOrElse {
+            EchoLog.report("could not expose received file for opening: ${it.message}")
+            Toast.makeText(this, "Echo could not open this file", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val mimeType = MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(file.extension.lowercase())
+            ?: "application/octet-stream"
+        val viewIntent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, mimeType)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        viewIntent.clipData = ClipData.newRawUri(received.displayName, uri)
+        runCatching { startActivity(viewIntent) }.onFailure {
+            Toast.makeText(this, "No app can open ${received.displayName}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun openReceivedFileLocation(received: ReceivedFile) {
+        val folder = File(received.absolutePath).parentFile
+        val externalRoot = File("/storage/emulated/0")
+        if (folder == null || !folder.absolutePath.startsWith("${externalRoot.absolutePath}/")) {
+            Toast.makeText(this, "Echo cannot open this file location", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val relativePath = folder.absolutePath.removePrefix("${externalRoot.absolutePath}/")
+        val folderUri = DocumentsContract.buildDocumentUri(
+            "com.android.externalstorage.documents",
+            "primary:$relativePath",
+        )
+        val directIntent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(folderUri, DocumentsContract.Document.MIME_TYPE_DIR)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        runCatching { startActivity(directIntent) }.onFailure {
+            val picker = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                picker.putExtra(DocumentsContract.EXTRA_INITIAL_URI, folderUri)
+            }
+            runCatching { startActivity(picker) }.onFailure {
+                Toast.makeText(this, "No file manager is available", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun shareReceivedFile(received: ReceivedFile) {
+        val file = File(received.absolutePath)
+        if (!file.isFile) {
+            Toast.makeText(this, "This received file is no longer available", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val uri = runCatching { FileProvider.getUriForFile(this, "$packageName.fileprovider", file) }.getOrElse {
+            EchoLog.report("could not expose received file for sharing: ${it.message}")
+            Toast.makeText(this, "Echo could not share this file", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val mimeType = MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(file.extension.lowercase())
+            ?: "application/octet-stream"
+        val shareIntent = Intent(Intent.ACTION_SEND)
+            .setType(mimeType)
+            .putExtra(Intent.EXTRA_STREAM, uri)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            .also { it.clipData = ClipData.newRawUri(received.displayName, uri) }
+        startActivity(
+            Intent.createChooser(
+                shareIntent,
+                "Share ${received.displayName}",
+            ),
+        )
     }
 
     private fun openPairingMode(clearQrTarget: Boolean = true) {
@@ -525,12 +641,16 @@ class MainActivity : ComponentActivity() {
         val peerFingerprint = Regex("\\bpeer_fingerprint=([0-9a-fA-F]{64})\\b").find(line)?.groupValues?.get(1)
         val peerDeviceId = Regex("\\bdevice_id=([0-9a-fA-F-]{36})\\b").find(line)?.groupValues?.get(1)
         val peerName = Regex("\\bname=(.+)$").find(line)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
-        val transferId = Regex("transfer_(?:complete|failed)\\s+(\\S+)", RegexOption.IGNORE_CASE)
-            .find(line)?.groupValues?.get(1)
-        val transferHistoryEntry = when {
-            normalized.startsWith("transfer_complete") -> transferId?.take(8)?.let { "Transfer $it completed" } ?: "File transfer completed"
-            normalized.startsWith("transfer_failed") -> transferId?.take(8)?.let { "Transfer $it failed" } ?: "File transfer failed"
-            else -> null
+        val receivedPath = Regex("(?i)^TRANSFER_RECEIVED\\s+transfer_id=\\S+\\s+path=(.+)$")
+            .find(line)?.groupValues?.get(1)?.trim()
+        val transferHistoryEntry = receivedPath?.takeIf { it.isNotEmpty() }?.let { path ->
+            val file = File(path)
+            ReceivedFile(
+                displayName = file.name.ifBlank { "Received file" },
+                absolutePath = file.absolutePath,
+                sizeBytes = file.length(),
+                completedAt = System.currentTimeMillis(),
+            )
         }
         val pcTelemetry = normalized.startsWith("computer_telemetry")
         val pcWifiConnected = if (pcTelemetry) statusValue("wifi_connected")?.equals("true", ignoreCase = true) else null
@@ -599,10 +719,10 @@ class MainActivity : ComponentActivity() {
             pairingModeOpen = pairingModeOpen,
             pairingCode = pairingCode ?: state.pairingCode,
             pendingPeerFingerprint = peerFingerprint ?: state.pendingPeerFingerprint,
-            pairedPcName = state.pairedPcName ?: state.qrPairingTargetName,
-            selectedFileName = if (progress != null && state.selectedFileName == null) "File transfer" else state.selectedFileName,
-            transferProgress = progress ?: if (normalized.startsWith("transfer_complete")) 100 else state.transferProgress,
-            transferActive = if (progress != null) true else if (normalized.startsWith("transfer_complete") || normalized.startsWith("transfer_failed")) false else state.transferActive,
+            pairedPcName = EchoService.connectedPcName() ?: state.pairedPcName ?: state.qrPairingTargetName,
+            selectedFileName = transferHistoryEntry?.displayName ?: if (progress != null && state.selectedFileName == null) "File transfer" else state.selectedFileName,
+            transferProgress = progress ?: if (normalized.startsWith("transfer_complete") || normalized.startsWith("transfer_received")) 100 else state.transferProgress,
+            transferActive = if (progress != null) true else if (normalized.startsWith("transfer_complete") || normalized.startsWith("transfer_received") || normalized.startsWith("transfer_failed")) false else state.transferActive,
             pcWifiConnected = if (clearPcTelemetry) false else pcWifiConnected ?: state.pcWifiConnected,
             pcWifiLinkMbps = if (clearPcTelemetry || pcTelemetry) pcWifiLinkMbps else state.pcWifiLinkMbps,
             pcBatteryLevel = if (clearPcTelemetry || pcTelemetry) pcBatteryLevel else state.pcBatteryLevel,
@@ -647,7 +767,7 @@ class MainActivity : ComponentActivity() {
         startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
     }
 
-    private fun stageFile(uri: Uri) {
+    private fun stageFiles(uris: List<Uri>) {
         try {
             if (!EchoService.isConnected()) {
                 onUnavailableActionForShare()
@@ -655,15 +775,26 @@ class MainActivity : ComponentActivity() {
             }
             val targetDir = EchoShareLocation.directory(this)
             targetDir.mkdirs()
-            val name = displayName(uri).ifBlank { "shared-${System.currentTimeMillis()}" }
-            val target = uniqueTarget(targetDir, safeFileName(name))
-            contentResolver.openInputStream(uri)?.use { input -> target.outputStream().use { output -> input.copyTo(output) } }
-                ?: error("Could not open selected file")
             if (!EchoService.isRunning()) startEcho()
-            EchoBridge.requestSharePull(EchoShareLocation.remotePath(target))
-            EchoLog.onStatus("share pull requested: ${target.absolutePath}")
-            state = state.copy(selectedFileName = target.name, transferProgress = 0, transferActive = true, statusMessage = "File queued for PC")
-            Toast.makeText(this, "${target.name} queued for the connected PC", Toast.LENGTH_SHORT).show()
+            var staged = 0
+            var lastName = ""
+            uris.forEach { uri ->
+                runCatching {
+                    val name = displayName(uri).ifBlank { "shared-${System.currentTimeMillis()}" }
+                    val target = uniqueTarget(targetDir, safeFileName(name))
+                    contentResolver.openInputStream(uri)?.use { input -> target.outputStream().use { output -> input.copyTo(output) } }
+                        ?: error("Could not open selected file")
+                    EchoBridge.requestSharePull(EchoShareLocation.remotePath(target))
+                    EchoLog.onStatus("share pull requested: ${target.absolutePath}")
+                    staged += 1
+                    lastName = target.name
+                }.onFailure { error ->
+                    EchoLog.onStatus("could not stage selected file: ${error.message}")
+                }
+            }
+            if (staged == 0) error("Could not stage selected file(s)")
+            state = state.copy(selectedFileName = lastName, transferProgress = 0, transferActive = true, statusMessage = "$staged file(s) queued for PC")
+            Toast.makeText(this, "$staged file(s) queued for the connected PC", Toast.LENGTH_SHORT).show()
         } catch (error: Exception) {
             Toast.makeText(this, "Could not stage file: ${error.message}", Toast.LENGTH_LONG).show()
         }

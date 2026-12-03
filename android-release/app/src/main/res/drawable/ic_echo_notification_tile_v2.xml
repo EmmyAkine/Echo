@@ -1,0 +1,7 @@
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- A new drawable ID intentionally avoids OEM notification-icon caches. -->
+    <item android:drawable="@color/echo_icon_background" />
+    <item
+        android:gravity="center"
+        android:drawable="@mipmap/ic_echo_notification_mark" />
+</layer-list>

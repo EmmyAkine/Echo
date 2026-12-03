@@ -4,6 +4,7 @@
 //! contributors without requiring them to read the application bootstrap.
 
 use super::*;
+use crate::storage::DesktopSettings;
 
 pub(crate) fn native_notification_id(id: &str) -> i32 {
     let hash = id.bytes().fold(2_166_136_261_u32, |hash, byte| {
@@ -27,14 +28,30 @@ pub(crate) fn show_native_notification(
     app_name: &str,
     title: &str,
     body: &str,
+    settings: &DesktopSettings,
 ) {
+    if !settings.desktop_notifications || !settings.notifications_sync {
+        return;
+    }
+    let hide_contents = settings.privacy_mode;
     let mut notification = app
         .notification()
         .builder()
         .id(native_notification_id(id))
-        .title(native_notification_title(app_name, title))
-        .sound("Default");
-    if !body.trim().is_empty() {
+        .title(if hide_contents { "New notification from Echo Phone".to_owned() } else { native_notification_title(app_name, title) });
+    if let Some(sound) = match settings.notification_sound.as_str() {
+        "Windows Default / Subdued Chime" => Some("Default"),
+        // These use separate Windows system sound identities.  The former
+        // IM/SMS pairing can resolve to the same OEM sound scheme, making the
+        // choices indistinguishable on some machines.
+        "Soft Echo Pulse" => Some("Reminder"),
+        "Minimalist Click" => Some("IM"),
+        "None (Mute)" => None,
+        _ => Some("Default"),
+    } {
+        notification = notification.sound(sound);
+    }
+    if !hide_contents && !body.trim().is_empty() {
         notification = notification.body(body.trim());
     }
     if let Err(error) = notification.show() {
@@ -53,6 +70,7 @@ pub(crate) fn emit_transfer_started(
         UiEvent {
             kind: "transfer-started".to_owned(),
             message: "Transfer negotiation started".to_owned(),
+            device_name: None,
             state: None,
             pairing_code: None,
             fingerprint: None,
@@ -94,8 +112,11 @@ pub(crate) fn emit_event(
             Some(code.clone()),
             Some(fingerprint_text(peer_fingerprint)),
         ),
+        Event::PairingConfirmed => ("pairing-confirmed".to_owned(), None, None),
+        Event::PairingRejected => ("pairing-rejected".to_owned(), None, None),
         Event::StateChanged { .. } => ("state-changed".to_owned(), None, None),
         Event::Connected { .. } => ("connected".to_owned(), None, None),
+        Event::DeviceInfoReceived { .. } => ("device-info".to_owned(), None, None),
         Event::Disconnected { .. } => ("disconnected".to_owned(), None, None),
         Event::DirectoryListingReceived { .. } => ("directory-listing".to_owned(), None, None),
         Event::ThumbnailDataReceived { .. } => ("thumbnail-data".to_owned(), None, None),
@@ -129,6 +150,10 @@ pub(crate) fn emit_event(
     let payload = UiEvent {
         kind,
         message,
+        device_name: match event {
+            Event::DeviceInfoReceived { name, .. } => Some(name.clone()),
+            _ => None,
+        },
         state,
         pairing_code,
         fingerprint,
@@ -235,6 +260,7 @@ pub(crate) fn emit_log(app: &tauri::AppHandle, message: String) {
         UiEvent {
             kind: "log".to_owned(),
             message,
+            device_name: None,
             state: None,
             pairing_code: None,
             fingerprint: None,

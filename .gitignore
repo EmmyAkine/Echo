@@ -38,3 +38,6 @@ crates/desktop-gui/frontend/echo_device_*
 # Accidental nested frontend output from npm prefix invocations
 crates/desktop-gui/frontend/crates/
 /target-android-share
+/target-codex-received-files
+android-release/.kotlin/errors/errors-1795244894339.log
+/crates/desktop-gui/frontend/src/assets/stitch-calls-reference

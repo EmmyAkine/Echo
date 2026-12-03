@@ -1,6 +1,7 @@
 # Echo desktop CLI
 
-`desktop-cli` is a local-control client for the running `desktop-gui` process.
+`echo-cli` is the installed local-control client for the running Echo desktop
+process. Its Rust package and source binary are named `desktop-cli`.
 It does not create an Android connection, own pairing, or start a second normal
 `EchoApp` lifecycle. The GUI remains the authoritative owner of connection and
 transfer state.
@@ -12,6 +13,7 @@ cargo run -p desktop-cli -- --status
 cargo run -p desktop-cli -- --list "/storage/emulated/0"
 cargo run -p desktop-cli -- --push "C:\Users\Ada Lovelace\photo.jpg"
 cargo run -p desktop-cli -- --pull "/storage/emulated/0/photo.jpg"
+cargo run -p desktop-cli -- --notify "Echo test" "Hello from the desktop"
 cargo run -p desktop-cli -- --pull "/storage/emulated/0/photo.jpg" --background
 cargo run -p desktop-cli -- --shell
 cargo run -p desktop-cli -- --status --json
@@ -24,15 +26,16 @@ list "/storage/emulated/0/My Photos"
 push "C:\Users\Ada Lovelace\photo.jpg" "/Download/photo.jpg"
 transfer status <transfer-id>
 transfer cancel <transfer-id>
+notify "Echo test" "Hello from the desktop"
 ```
 
 Transfers can also be managed from another CLI process:
 
 ```powershell
-desktop-cli --transfer-status <transfer-id>
-desktop-cli --transfer-pause <transfer-id>
-desktop-cli --transfer-resume <transfer-id>
-desktop-cli --transfer-cancel <transfer-id>
+echo-cli --transfer-status <transfer-id>
+echo-cli --transfer-pause <transfer-id>
+echo-cli --transfer-resume <transfer-id>
+echo-cli --transfer-cancel <transfer-id>
 ```
 
 `push` and `pull` wait for completion by default and show live progress. Add
@@ -54,6 +57,17 @@ owner record and complete a real `STATUS` request before issuing commands.
 Legacy unauthenticated owner records are rejected. The token protects against
 casual local spoofing; same-user processes that can read the temporary owner
 file remain within the local-user trust boundary.
+
+## Send a notification
+
+Use the notify command to send a notification to the connected Android phone
+through the running desktop application's authenticated local-control channel:
+
+    echo-cli --notify "Build complete" "The desktop release build finished."
+
+The title and body are required. The phone must be connected, Android must allow
+Echo to post notifications, and background restrictions must not stop the
+Android service. This command does not create a second phone connection.
 
 ## Exit codes
 

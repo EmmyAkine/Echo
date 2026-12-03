@@ -32,8 +32,8 @@
     <application
         android:allowBackup="true"
         android:label="@string/app_name"
-        android:icon="@drawable/ic_echo_launcher"
-        android:roundIcon="@drawable/ic_echo_launcher"
+        android:icon="@mipmap/ic_echo_installer"
+        android:roundIcon="@mipmap/ic_echo_launcher_round"
         android:theme="@style/Theme.EchoRelease">
         <activity
             android:name=".MainActivity"
@@ -62,6 +62,15 @@
             android:name="com.echo.android.EchoService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/echo_file_paths" />
+        </provider>
         <receiver
             android:name="com.echo.android.BootReceiver"
             android:exported="true">

@@ -1,0 +1,11 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Android small icons are alpha masks. The full-colour tile is supplied
+         separately as the notification largeIcon. -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M3,5L14,5L11.5,2.5L13,1L19,7L13,13L11.5,11.5L14,9L5,9L5,11L3,11ZM21,19L10,19L12.5,21.5L11,23L5,17L11,11L12.5,12.5L10,15L19,15L19,13L21,13Z" />
+</vector>

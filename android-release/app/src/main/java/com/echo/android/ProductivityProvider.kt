@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.provider.CallLog
 import android.provider.Telephony
@@ -63,7 +64,8 @@ object ProductivityProvider {
         }
 
         val builder = NotificationCompat.Builder(context, PHONE_NOTIFICATION_CHANNEL)
-        .setSmallIcon(com.echo.android.R.drawable.ic_echo_notification)
+        .setSmallIcon(com.echo.android.R.drawable.ic_echo_status_mark)
+            .setLargeIcon(BitmapFactory.decodeResource(context.resources, com.echo.android.R.mipmap.ic_echo_installer))
             .setContentTitle(contentTitle)
             .setContentText(contentBody)
             .setStyle(NotificationCompat.BigTextStyle().bigText(contentBody))

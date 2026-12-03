@@ -880,6 +880,7 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_startEchoService<'local>
     mut env: JNIEnv<'local>,
     _this: JObject<'local>,
     storage_path: jstring,
+    device_name: jstring,
     listener: jobject,
     context: jobject,
 ) {
@@ -890,6 +891,23 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_startEchoService<'local>
         .get_string(&js)
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let js = unsafe { JString::from_raw(device_name) };
+    let device_name = match env.get_string(&js) {
+        Ok(value) => {
+            let name = value.to_string_lossy().into_owned();
+            if name.trim().is_empty() {
+                tracing::warn!("Android supplied an empty device name; using fallback name");
+                "Echo Phone".to_owned()
+            } else {
+                tracing::info!(%name, "Android supplied DeviceInfo name");
+                name
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Could not read Android device name; using fallback name");
+            "Echo Phone".to_owned()
+        }
+    };
     let status = build_status_sink(&mut env, listener);
     let thumbnail_vm = env.get_java_vm().ok().map(Arc::new);
     let context = if context.is_null() {
@@ -898,12 +916,13 @@ pub extern "system" fn Java_com_echo_android_EchoBridge_startEchoService<'local>
         let local = unsafe { JObject::from_raw(context) };
         env.new_global_ref(local).ok()
     };
-    start_phone_role(path, status, thumbnail_vm, context);
+    start_phone_role(path, device_name, status, thumbnail_vm, context);
 }
 
 /// Spawn a thread that runs the shared phone role until shutdown fires.
 fn start_phone_role(
     storage_path: String,
+    device_name: String,
     status: Option<StatusSink>,
     thumbnail_vm: Option<Arc<JavaVM>>,
     productivity_context: Option<GlobalRef>,
@@ -1008,7 +1027,7 @@ fn start_phone_role(
             };
             rt.block_on(transport::phone::run_phone_with_providers(
                 &identity,
-                "Echo Phone",
+                &device_name,
                 tls_server,
                 rx,
                 status,

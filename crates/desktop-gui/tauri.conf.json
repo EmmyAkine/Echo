@@ -28,7 +28,10 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
-    "icon": [],
+    "icon": ["icons/icon.ico"],
+    "resources": {
+      "resources/licence/": "licence/"
+    },
     "externalBin": ["../../target/release/echo-cli"],
     "windows": {
       "nsis": {

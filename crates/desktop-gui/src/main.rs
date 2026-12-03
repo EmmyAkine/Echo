@@ -33,10 +33,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::thread;
-use storage::{load_clipboard_sync_setting, persist_clipboard_sync_setting, NotificationStore};
+use storage::{load_clipboard_sync_setting, load_desktop_settings, persist_clipboard_sync_setting, NotificationStore};
 use tauri::{Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
-use transport::{ConnectionState, Event};
+use transport::{manager::set_receive_directory, ConnectionState, Event};
 use uuid::Uuid;
 
 fn main() {
@@ -50,7 +50,14 @@ fn main() {
     };
     transport::manager::set_heartbeat_log_mode(heartbeat_mode);
     let telemetry_logs_enabled = !args.iter().any(|arg| arg == "--no-telemetry-logs");
+    let log_directory = storage::echo_data_dir().join("logs");
+    if let Err(error) = std::fs::create_dir_all(&log_directory) {
+        eprintln!("Echo diagnostic log directory could not be created: {error}");
+    }
+    let log_appender = tracing_appender::rolling::daily(&log_directory, "echo.log");
+    let (log_writer, _log_guard) = tracing_appender::non_blocking(log_appender);
     tracing_subscriber::fmt()
+        .with_writer(log_writer)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -71,6 +78,8 @@ fn main() {
 
     let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
     let status = Arc::new(Mutex::new(ConnectionState::Idle));
+    let connected_phone_name = Arc::new(Mutex::new(None));
+    let connected_phone_id = Arc::new(Mutex::new(None));
     let pending_pairing_state = Arc::new(Mutex::new(None));
     let notifications = match NotificationStore::open() {
         Ok(store) => Arc::new(store),
@@ -95,15 +104,30 @@ fn main() {
         "clipboard sync setting loaded"
     );
     let clipboard_suppression = Arc::new(Mutex::new(None));
+    let loaded_settings = load_desktop_settings();
+    set_receive_directory(
+        loaded_settings
+            .received_files_location
+            .as_deref()
+            .map(PathBuf::from),
+    );
+    let settings = Arc::new(Mutex::new(loaded_settings));
+    let cli_control_enabled = Arc::new(AtomicBool::new(
+        settings.lock().map(|value| value.cli_control_enabled).unwrap_or(true),
+    ));
     let state = AppState {
         core: core.clone(),
         command_tx,
         status: status.clone(),
+        connected_device_name: connected_phone_name.clone(),
+        connected_device_id: connected_phone_id.clone(),
         pending_pairing: pending_pairing_state.clone(),
         notifications: notifications.clone(),
         productivity: productivity.clone(),
         clipboard_enabled: clipboard_enabled.clone(),
-        clipboard_configured,
+        clipboard_configured: clipboard_configured.clone(),
+        cli_control_enabled: cli_control_enabled.clone(),
+        settings: settings.clone(),
     };
 
     tauri::Builder::default()
@@ -113,6 +137,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             desktop_status,
             device_info,
+            connected_device_name,
             pairing_qr,
             pending_pairing,
             request_directory,
@@ -128,8 +153,20 @@ fn main() {
             request_device_telemetry,
             trigger_quick_action,
             restart_connection,
+            set_connection_enabled,
+            connect_device,
+            remove_connected_device,
             set_clipboard_sync,
             clipboard_sync_enabled,
+            desktop_settings,
+            paired_devices,
+            update_desktop_settings,
+            cli_status,
+            repair_cli_path,
+            open_cli_docs,
+            open_third_party_notices,
+            prepare_feedback_report,
+            open_discord_invite,
             cached_notifications,
             dismiss_notification,
             clear_notifications,
@@ -145,6 +182,9 @@ fn main() {
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
+            if let Err(error) = sync_third_party_notices(&app_handle) {
+                tracing::warn!(%error, "generated third-party notices were not installed");
+            }
             let notification_action_handle = app_handle.clone();
             app.notification().on_action(move |_| {
                 if let Some(window) = notification_action_handle.get_webview_window("main") {
@@ -170,11 +210,16 @@ fn main() {
                     runtime.block_on(run_runtime(
                         core,
                         status,
+                        connected_phone_name,
+                        connected_phone_id,
                         pending_pairing,
                         notifications,
                         productivity,
                         clipboard_enabled,
+                        clipboard_configured,
                         clipboard_suppression,
+                        cli_control_enabled,
+                        settings,
                         command_tx,
                         command_rx,
                         app_handle,

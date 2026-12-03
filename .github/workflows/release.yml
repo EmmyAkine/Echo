@@ -23,11 +23,20 @@ jobs:
         run: |
           chmod +x ./gradlew
           ./gradlew assembleRelease
+      - name: Generate Android dependency license report
+        working-directory: android-release
+        run: ./gradlew --no-daemon generateLicenseReport
       - name: Upload Android release artifact
         uses: actions/upload-artifact@v4
         with:
           name: echo-android-apk
           path: android-release/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+      - name: Upload Android license report
+        uses: actions/upload-artifact@v4
+        with:
+          name: echo-android-license-report
+          path: android-release/app/build/reports/dependency-license/
           if-no-files-found: error
 
   build-desktop:
@@ -36,6 +45,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-about
+        run: cargo install cargo-about --version 0.9.3 --locked --features cli
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -49,6 +60,13 @@ jobs:
       - name: Install frontend dependencies
         working-directory: crates/desktop-gui/frontend
         run: npm ci
+      - name: Download Android license report
+        uses: actions/download-artifact@v4
+        with:
+          name: echo-android-license-report
+          path: android-release/app/build/reports/dependency-license
+      - name: Generate complete third-party notices
+        run: node scripts/generate-third-party-notices.mjs
       - name: Build NSIS installer
         working-directory: crates/desktop-gui/frontend
         run: npm run tauri build

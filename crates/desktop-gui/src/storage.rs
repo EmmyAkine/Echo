@@ -1,6 +1,8 @@
 //! Local persistence used by the desktop GUI.
 
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -14,6 +16,102 @@ pub(crate) fn echo_data_dir() -> PathBuf {
 
 fn clipboard_sync_setting_path() -> PathBuf {
     echo_data_dir().join("clipboard-sync.enabled")
+}
+
+fn desktop_settings_path() -> PathBuf {
+    echo_data_dir().join("settings.json")
+}
+
+fn default_cli_control_enabled() -> bool {
+    true
+}
+
+/// Preferences that have a real desktop-side effect and survive app restarts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DeviceFeatureSettings {
+    pub(crate) notifications_sync: bool,
+    pub(crate) messages: bool,
+    pub(crate) calls: bool,
+    pub(crate) files: bool,
+    pub(crate) clipboard_sync: bool,
+    pub(crate) audio: bool,
+}
+
+impl Default for DeviceFeatureSettings {
+    fn default() -> Self {
+        Self {
+            notifications_sync: true,
+            messages: true,
+            calls: true,
+            files: true,
+            clipboard_sync: false,
+            audio: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DesktopSettings {
+    pub(crate) desktop_notifications: bool,
+    pub(crate) notification_sound: String,
+    pub(crate) privacy_mode: bool,
+    pub(crate) launch_on_startup: bool,
+    pub(crate) theme: String,
+    #[serde(default = "default_cli_control_enabled")]
+    pub(crate) cli_control_enabled: bool,
+    pub(crate) notifications_sync: bool,
+    pub(crate) messages: bool,
+    pub(crate) calls: bool,
+    pub(crate) files: bool,
+    pub(crate) audio: bool,
+    #[serde(default)]
+    pub(crate) device_features: BTreeMap<String, DeviceFeatureSettings>,
+    pub(crate) received_files_location: Option<String>,
+}
+
+impl Default for DesktopSettings {
+    fn default() -> Self {
+        Self {
+            desktop_notifications: true,
+            notification_sound: "Windows Default / Subdued Chime".to_owned(),
+            privacy_mode: false,
+            launch_on_startup: false,
+            theme: "System".to_owned(),
+            cli_control_enabled: true,
+            notifications_sync: true,
+            messages: true,
+            calls: true,
+            files: true,
+            audio: true,
+            device_features: BTreeMap::new(),
+            received_files_location: None,
+        }
+    }
+}
+
+pub(crate) fn load_desktop_settings() -> DesktopSettings {
+    let path = desktop_settings_path();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|error| {
+            tracing::warn!(path = %path.display(), %error, "desktop settings could not be decoded");
+            DesktopSettings::default()
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DesktopSettings::default(),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "desktop settings could not be loaded");
+            DesktopSettings::default()
+        }
+    }
+}
+
+pub(crate) fn persist_desktop_settings(settings: &DesktopSettings) -> Result<(), String> {
+    let path = desktop_settings_path();
+    let directory = path.parent().ok_or_else(|| "settings path has no parent directory".to_owned())?;
+    std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    let body = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
+    std::fs::write(path, body).map_err(|error| error.to_string())
 }
 
 /// Loads the persisted clipboard-sync preference, if one exists.

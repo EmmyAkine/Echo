@@ -459,7 +459,8 @@ async fn read_loop<S>(
     loop {
         match read_frame(&mut read_half).await {
             Ok(Some(packet)) => {
-                if let Packet::DeviceInfo { device_id, .. } = &packet {
+                if let Packet::DeviceInfo { device_id, name, .. } = &packet {
+                    tracing::info!(%device_id, %name, "TEMP: deserialized peer DeviceInfo packet");
                     *peer_device_id.write().await = Some(*device_id);
                 }
                 if let Some(event) = translate(packet, *peer_device_id.read().await) {
