@@ -12,6 +12,8 @@ crates/desktop-gui/gen/
 
 # Android build artifacts
 *.apk
+*.jks
+*.keystore
 .gradle/
 local.properties
 **/build/

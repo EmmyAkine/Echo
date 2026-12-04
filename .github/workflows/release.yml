@@ -11,6 +11,7 @@ permissions:
 jobs:
   build-android:
     runs-on: ubuntu-latest
+    environment: release
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -18,8 +19,26 @@ jobs:
           distribution: temurin
           java-version: "17"
           cache: gradle
-      - name: Build release APK
+      - name: Restore Android release keystore
         working-directory: android-release
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:ANDROID_KEYSTORE_BASE64)) {
+            throw "ANDROID_KEYSTORE_BASE64 is not configured in the release environment."
+          }
+          [IO.File]::WriteAllBytes(
+            (Join-Path $PWD "echo-release.jks"),
+            [Convert]::FromBase64String($env:ANDROID_KEYSTORE_BASE64)
+          )
+      - name: Build signed release APK
+        working-directory: android-release
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ github.workspace }}/android-release/echo-release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x ./gradlew
           ./gradlew assembleRelease
@@ -38,6 +57,11 @@ jobs:
           name: echo-android-license-report
           path: android-release/app/build/reports/dependency-license/
           if-no-files-found: error
+      - name: Remove Android release keystore
+        if: always()
+        working-directory: android-release
+        shell: pwsh
+        run: Remove-Item -LiteralPath echo-release.jks -Force -ErrorAction SilentlyContinue
 
   build-desktop:
     needs: build-android

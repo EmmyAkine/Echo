@@ -84,7 +84,7 @@ import "@fontsource/plus-jakarta-sans/latin-500.css";
 import "@fontsource/plus-jakarta-sans/latin-600.css";
 import "@fontsource/plus-jakarta-sans/latin-700.css";
 import "./styles.css";
-import releaseNotesMarkdown from "../../../../docs/RELEASE_NOTES_0.1.0.md?raw";
+import releaseNotesMarkdown from "../../../../docs/RELEASE_NOTES_0.1.1.md?raw";
 import { aboutDocumentBodies, type AboutDocument } from "./aboutDocuments";
 import { troubleshootingGuides, troubleshootingGuidesById, type TroubleshootingGuide, type TroubleshootingGuideId } from "./troubleshootingGuides";
 
@@ -741,7 +741,7 @@ function AboutDocumentDialog({ document, onClose }: { document: AboutDocument; o
     services: { title: "Services Agreement", Icon: FileText, body: aboutDocumentBodies.services },
     privacy: { title: "Privacy Statement", Icon: Shield, body: aboutDocumentBodies.privacy },
     notices: { title: "Third-Party Notices & Open Source", Icon: Package, body: aboutDocumentBodies.notices },
-    release_notes: { title: "Echo 0.1.0 Release Notes", Icon: Package, body: <ReleaseNotesContent /> },
+    release_notes: { title: "Echo 0.1.1 Release Notes", Icon: Package, body: <ReleaseNotesContent /> },
   };
   const { title, Icon, body } = copy[document];
   const releaseNotes = document === "release_notes";

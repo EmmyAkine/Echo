@@ -18,7 +18,7 @@ export const aboutDocumentBodies: Record<LegalAboutDocument, ReactNode> = {
     <p>This in-app summary does not replace the full licence text distributed with Echo.</p>
   </>,
   services: <>
-    <p><strong>Effective for Echo 0.1.0.</strong> Echo provides local, device-to-device companion features for the devices you choose to pair.</p>
+    <p><strong>Effective for Echo 0.1.1.</strong> Echo provides local, device-to-device companion features for the devices you choose to pair.</p>
     <h4>What Echo provides</h4>
     <ul>
       <li>Discovery and encrypted communication between a trusted Android phone and Windows PC on a reachable local network.</li>
@@ -38,11 +38,11 @@ export const aboutDocumentBodies: Record<LegalAboutDocument, ReactNode> = {
     <h4>Disconnecting and removing access</h4>
     <p>You can stop the connection, disable features, or remove a paired device from Settings. Removing a device prevents future trusted reconnections until you pair it again. Files already saved outside Echo&apos;s application storage are not automatically deleted when a device is removed.</p>
     <h4>Changes and preview status</h4>
-    <p>Echo 0.1.0 is a public preview. Features, permissions, supported Android behavior, and packaging may change in later releases. This page describes the current product behavior and is not a promise that every feature will be available on every device.</p>
+    <p>Echo 0.1.1 is a public preview. Features, permissions, supported Android behavior, and packaging may change in later releases. This page describes the current product behavior and is not a promise that every feature will be available on every device.</p>
     <p>Echo is provided under the MIT License. For software warranty terms, see the licence document in this window.</p>
   </>,
   privacy: <>
-    <p><strong>Echo is designed to keep ordinary companion traffic on your own devices.</strong> This statement describes what the Echo 0.1.0 applications process when you enable their features.</p>
+    <p><strong>Echo is designed to keep ordinary companion traffic on your own devices.</strong> This statement describes what the Echo 0.1.1 applications process when you enable their features.</p>
     <h4>What Echo processes</h4>
     <ul>
       <li><strong>Device and pairing data:</strong> device identifiers, device names, public identity fingerprints, pairing decisions, and trusted-device records.</li>
