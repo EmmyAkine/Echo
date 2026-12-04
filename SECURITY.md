@@ -13,7 +13,7 @@ desktop loopback control socket at `127.0.0.1:7430`, pairing or trust decisions,
 or exposure of personal device data such as notifications, SMS, call history,
 or clipboard contents.
 
-Report vulnerabilities privately to [INSERT_SECURITY_EMAIL_HERE]. Include a
+Report vulnerabilities privately to [emmanueloyebamiji03@gmail.com](mailto:emmanueloyebamiji03@gmail.com). Include a
 clear description, affected version or commit, reproduction steps, and any
 proof-of-concept material needed to assess the impact. Please give maintainers
 time to investigate and coordinate a fix before public disclosure.
